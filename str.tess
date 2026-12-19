@@ -72,6 +72,20 @@ public contains = fun haystack: ptr $R1 slice U8, needle: ptr $R2 slice U8 -> Bo
 public isDigit = fun c: U8 -> Bool. c >= '0' and c <= '9'
 ;;; Returns `true` for ASCII hexadecimal digits `'0'..'9'`, `'a'..'f'`, `'A'..'F'`.
 public isHexDigit = fun c: U8 -> Bool. (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')
+;;; Convert the low 4 bits of `nibble` into a lowercase ASCII hex digit (`'0'..'9'`, `'a'..'f'`).
+public hexDigitLower = fun nibble: U8 -> U8.
+    n = nibble band 0x0F
+    if n < 10. U8 '0' + n else U8 'a' + (n - 10)
+;;; Convert the low 4 bits of `nibble` into an uppercase ASCII hex digit (`'0'..'9'`, `'A'..'F'`).
+public hexDigitUpper = fun nibble: U8 -> U8.
+    n = nibble band 0x0F
+    if n < 10. U8 '0' + n else U8 'A' + (n - 10)
+;;; Parse an ASCII hexadecimal digit `'0'..'9'`, `'a'..'f'`, `'A'..'F'` into `0..15`, or `null` if invalid.
+public parseHexDigit = fun c: U8 -> opt U8.
+    if c >= '0' and c <= '9'. c - '0'
+    else if c >= 'a' and c <= 'f'. (c - 'a') + 10
+    else if c >= 'A' and c <= 'F'. (c - 'A') + 10
+    else null
 ;;; Returns `true` for ASCII uppercase letters `'A'..'Z'`.
 public isUpper = fun c: U8 -> Bool. c >= 'A' and c <= 'Z'
 ;;; Returns `true` for ASCII lowercase letters `'a'..'z'`.
@@ -483,11 +497,7 @@ public parseHexU64 = fun s: ptr $R slice U8 -> U64
         acc = local U64 0
         i = local USize 0
         while i < s.len.
-            c = s[i]
-            digit: U64 = if c >= '0' and c <= '9'. c - '0'
-            else if c >= 'a' and c <= 'f'. (c - 'a') + 10
-            else if c >= 'A' and c <= 'F'. (c - 'A') + 10
-            else unwind ()
+            digit = U64 (parseHexDigit s[i] orelse unwind ())
             acc <- /instr/addChecked U64 (/instr/mulChecked U64 acc 16) digit
             i <- i + 1
         acc

@@ -286,14 +286,14 @@ with
                     write 'Fmt ")"
 
         match /refl/typeInfo T.
-            .struct_info _ => deriveStruct T false
-            .union_info ui => if ui.is_tagged. deriveUnion T else undefined
-            .enum_info _ => deriveEnum T
-            .newtype_info ni => match /refl/typeInfo ni.underlying.
-                .struct_info _ => deriveStruct T true
-                .union_info ui => if ui.is_tagged. deriveUnion T else undefined
-                .enum_info _ => deriveEnum T
-                .int_info _ | .float_info _ | .bool _ | .unit _ | .ptr_info _ | .opt_info _ | .newtype_info _ => deriveWrap T
+            .struct _ => deriveStruct T false
+            .union ui => if ui.is_tagged. deriveUnion T else undefined
+            .enum _ => deriveEnum T
+            .newtype ni => match /refl/typeInfo ni.underlying.
+                .struct _ => deriveStruct T true
+                .union ui => if ui.is_tagged. deriveUnion T else undefined
+                .enum _ => deriveEnum T
+                .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
                 _ => undefined
             _ => undefined
 

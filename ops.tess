@@ -1,101 +1,265 @@
-;;; Standard compile-time derivers for `/ops/Eq` and `/ops/Ord`.
-;;; Invoked inside `newtype ... with` via `/ops/Eq.derive Self` / `/ops/Ord.derive Self`
+;;; Standard operator interfaces (`/ops/*`) and compile-time derivers for `/ops/Eq` and `/ops/Ord`.
+;;;
+;;; Operator interfaces bind infix/prefix operators (`+`, `-`, `*`, `/`, `%`, `^`, `not`, `and`,
+;;; `or`, `band`, `bor`, `bxor`, `bnot`, `bshl`, `bshr`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `x[i]`)
+;;; to user-defined types, while primitive numeric, boolean, and SIMD vector instances are
+;;; synthesized automatically by the compiler.
+;;;
+;;; Derivers are invoked inside `newtype ... with` via `/ops/Eq.derive Self` / `/ops/Ord.derive Self`
 ;;; (or `/ops/deriveEq Self` / `/ops/deriveOrd Self`, with optional `use`),
 ;;; or in any lexical block via `use /ops/Eq.derive MyStruct`.
 
-private deriveStructEq = fun T: Type -> /ops/Eq T.
-    instance /ops/Eq T with [...(/refl/mapRow (/refl/fields T) (fun f. [/ops/Eq f.ty, (/ops/Eq f.ty).Result == Bool]))].
-        Effects = /refl/mapRow (/refl/fields T) (fun f. (/ops/Eq f.ty).Effects)
-        eq = fun a, b.
-            erase while f in /refl/fields T.
-                when /refl/field a f != /refl/field b f. break false
-            else
-                true
+;;; Operator interface for binary addition (`+`).
+public Add = interface Self: Type.
+    ;;; Output type of `add`.
+    Result: Type = Self
+    ;;; Adds `a` and `b`.
+    add: fun a: Self, b: Self -> Result
 
-private deriveUnionEq = fun T: Type -> /ops/Eq T.
-    instance /ops/Eq T with [...(/refl/mapRow (/refl/variants T) (fun v. [/ops/Eq v.ty, (/ops/Eq v.ty).Result == Bool]))].
-        Effects = /refl/mapRow (/refl/variants T) (fun v. (/ops/Eq v.ty).Effects)
-        eq = fun a, b.
-            erase while v in /refl/variants T.
-                when /refl/asVariant a v is val va.
-                    break (if /refl/asVariant b v is val vb. va == vb else false)
-            else
-                false
+;;; Operator interface for binary subtraction (`-`).
+public Sub = interface Self: Type.
+    ;;; Output type of `sub`.
+    Result: Type = Self
+    ;;; Subtracts `b` from `a`.
+    sub: fun a: Self, b: Self -> Result
 
-private deriveWrapEq = fun T: Type -> /ops/Eq T.
-    instance /ops/Eq T with [
-        /ops/Eq (/refl/underlying T)
-        (/ops/Eq (/refl/underlying T)).Result == Bool
-    ].
-        Effects = (/ops/Eq (/refl/underlying T)).Effects
-        eq = fun a, b.
-            /refl/convert (/refl/underlying T) a == /refl/convert (/refl/underlying T) b
+;;; Operator interface for binary multiplication (`*`).
+public Mul = interface Self: Type.
+    ;;; Output type of `mul`.
+    Result: Type = Self
+    ;;; Multiplies `a` and `b`.
+    mul: fun a: Self, b: Self -> Result
+
+;;; Operator interface for binary division (`/`).
+public Div = interface Self: Type.
+    ;;; Output type of `div`.
+    Result: Type = Self
+    ;;; Divides `a` by `b`.
+    div: fun a: Self, b: Self -> Result
+
+;;; Operator interface for remainder (`%`).
+public Rem = interface Self: Type.
+    ;;; Output type of `rem`.
+    Result: Type = Self
+    ;;; Computes the remainder of `a` divided by `b`.
+    rem: fun a: Self, b: Self -> Result
+
+;;; Operator interface for exponentiation (`^`).
+public Pow = interface Self: Type.
+    ;;; Output type of `pow`.
+    Result: Type = Self
+    ;;; Raises `a` to the power `b`.
+    pow: fun a: Self, b: Self -> Result
+
+;;; Operator interface for unary negation (`-x`).
+public Neg = interface Self: Type.
+    ;;; Output type of `neg`.
+    Result: Type = Self
+    ;;; Negates `a`.
+    neg: fun a: Self -> Result
+
+;;; Operator interface for absolute value.
+public Abs = interface Self: Type.
+    ;;; Output type of `abs`.
+    Result: Type = Self
+    ;;; Returns the absolute value of `a`.
+    abs: fun a: Self -> Result
+
+;;; Operator interface for logical negation (`not`).
+public Not = interface Self: Type.
+    ;;; Output type of `lnot`.
+    Result: Type = Self
+    ;;; Computes the logical negation of `a`.
+    lnot: fun a: Self -> Result
+
+;;; Operator interface for logical conjunction (`and`).
+public And = interface Self: Type.
+    ;;; Output type of `land`.
+    Result: Type = Self
+    ;;; Computes the logical conjunction of `a` and `b`.
+    land: fun a: Self, b: Self -> Result
+
+;;; Operator interface for logical disjunction (`or`).
+public Or = interface Self: Type.
+    ;;; Output type of `lor`.
+    Result: Type = Self
+    ;;; Computes the logical disjunction of `a` and `b`.
+    lor: fun a: Self, b: Self -> Result
+
+;;; Operator interface for bitwise AND (`band`).
+public BitAnd = interface Self: Type.
+    ;;; Output type of `bitAnd`.
+    Result: Type = Self
+    ;;; Computes the bitwise AND of `a` and `b`.
+    bitAnd: fun a: Self, b: Self -> Result
+
+;;; Operator interface for bitwise OR (`bor`).
+public BitOr = interface Self: Type.
+    ;;; Output type of `bitOr`.
+    Result: Type = Self
+    ;;; Computes the bitwise OR of `a` and `b`.
+    bitOr: fun a: Self, b: Self -> Result
+
+;;; Operator interface for bitwise XOR (`bxor`).
+public BitXor = interface Self: Type.
+    ;;; Output type of `bitXor`.
+    Result: Type = Self
+    ;;; Computes the bitwise XOR of `a` and `b`.
+    bitXor: fun a: Self, b: Self -> Result
+
+;;; Operator interface for bitwise NOT (`bnot`).
+public BitNot = interface Self: Type.
+    ;;; Output type of `bitNot`.
+    Result: Type = Self
+    ;;; Computes the bitwise NOT of `a`.
+    bitNot: fun a: Self -> Result
+
+;;; Operator interface for trapping left shift (`bshl`).
+public Shl = interface Self: Type.
+    ;;; Output type of `shl`.
+    Result: Type = Self
+    ;;; Shifts `a` left by `b`.
+    shl: fun a: Self, b: Self -> Result
+
+;;; Operator interface for trapping right shift (`bshr`).
+public Shr = interface Self: Type.
+    ;;; Output type of `shr`.
+    Result: Type = Self
+    ;;; Shifts `a` right by `b`.
+    shr: fun a: Self, b: Self -> Result
+
+;;; Operator interface for equality comparison (`==`, `!=`).
+public Eq = interface Self: Type.
+    ;;; Comparison result type (defaults to `Bool`).
+    Result: Type = Bool
+    ;;; Effects required by equality comparison (defaults to pure `[]`).
+    Effects: Row = []
+    ;;; Returns `true` when `a` and `b` are equal.
+    eq: fun a: Self, b: Self -> Result with [...Effects]
+    ;;; Returns `true` when `a` and `b` are not equal.
+    ne: fun a: Self, b: Self -> Result with [...Effects] = fun a, b. /instr/not Result (eq a b)
+with
+    ;;; Compile-time deriver for `/ops/Eq` supporting structs, tagged unions, and newtypes.
+    derive = fun T: Type -> Eq T.
+        deriveStruct = fun S: Type -> Eq S.
+            instance Eq S with [...(/refl/mapRow (/refl/fields S) (fun f. [Eq f.ty, (Eq f.ty).Result == Bool]))].
+                Effects = /refl/mapRow (/refl/fields S) (fun f. (Eq f.ty).Effects)
+                eq = fun a, b.
+                    erase while f in /refl/fields S.
+                        when (Eq f.ty).ne (/refl/field a f) (/refl/field b f). break false
+                    else
+                        true
+        deriveUnion = fun S: Type -> Eq S.
+            instance Eq S with [...(/refl/mapRow (/refl/variants S) (fun v. [Eq v.ty, (Eq v.ty).Result == Bool]))].
+                Effects = /refl/mapRow (/refl/variants S) (fun v. (Eq v.ty).Effects)
+                eq = fun a, b.
+                    erase while v in /refl/variants S.
+                        when /refl/asVariant a v is val va.
+                            break (if /refl/asVariant b v is val vb. (Eq v.ty).eq va vb else false)
+                    else
+                        false
+        deriveWrap = fun S: Type -> Eq S.
+            instance Eq S with [
+                Eq (/refl/underlying S)
+                (Eq (/refl/underlying S)).Result == Bool
+            ].
+                Effects = (Eq (/refl/underlying S)).Effects
+                eq = fun a, b.
+                    (Eq (/refl/underlying S)).eq (/refl/convert (/refl/underlying S) a) (/refl/convert (/refl/underlying S) b)
+        match /refl/typeInfo T.
+            .struct _ => deriveStruct T
+            .union ui => if ui.is_tagged. deriveUnion T else undefined
+            .newtype ni => match /refl/typeInfo ni.underlying.
+                .struct _ => deriveStruct T
+                .union ui => if ui.is_tagged. deriveUnion T else undefined
+                .enum _ | .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
+                _ => undefined
+            _ => undefined
 
 ;;; Compile-time deriver for `/ops/Eq` supporting structs, tagged unions, and newtypes.
-public deriveEq = fun T: Type -> /ops/Eq T.
-    match /refl/typeInfo T.
-        .struct_info _ => deriveStructEq T
-        .union_info ui => if ui.is_tagged. deriveUnionEq T else undefined
-        .newtype_info ni => match /refl/typeInfo ni.underlying.
-            .struct_info _ => deriveStructEq T
-            .union_info ui => if ui.is_tagged. deriveUnionEq T else undefined
-            .enum_info _ | .int_info _ | .float_info _ | .bool _ | .unit _ | .ptr_info _ | .opt_info _ | .newtype_info _ => deriveWrapEq T
+public deriveEq = fun T: Type -> Eq T. Eq.derive T
+
+;;; Operator interface for ordering comparison (`<`, `<=`, `>`, `>=`).
+public Ord = interface Self: Type with [Eq Self].
+    ;;; Effects required by ordering comparison (defaults to `(Eq Self).Effects`).
+    Effects: Row = (Eq Self).Effects
+    ;;; Returns `true` when `a` is strictly less than `b`.
+    lt: fun a: Self, b: Self -> (Eq Self).Result with [...Effects]
+    ;;; Returns `true` when `a` is strictly greater than `b`.
+    gt: fun a: Self, b: Self -> (Eq Self).Result with [...Effects] = fun a, b. lt b a
+    ;;; Returns `true` when `a` is less than or equal to `b`.
+    le: fun a: Self, b: Self -> (Eq Self).Result with [...Effects, ...(Eq Self).Effects] = fun a, b.
+        /instr/bitOr (Eq Self).Result (lt a b) ((Eq Self).eq a b)
+    ;;; Returns `true` when `a` is greater than or equal to `b`.
+    ge: fun a: Self, b: Self -> (Eq Self).Result with [...Effects, ...(Eq Self).Effects] = fun a, b.
+        /instr/bitOr (Eq Self).Result (lt b a) ((Eq Self).eq a b)
+with
+    ;;; Compile-time deriver for `/ops/Ord` supporting structs, tagged unions, and newtypes.
+    derive = fun T: Type -> Ord T.
+        deriveStruct = fun S: Type -> Ord S.
+            instance Ord S with [
+                Eq S
+                (Eq S).Result == Bool
+                ...(/refl/mapRow (/refl/fields S) (fun f. [Eq f.ty, Ord f.ty, (Eq f.ty).Result == Bool]))
+            ].
+                Effects = /refl/mapRow (/refl/fields S) (fun f. (Ord f.ty).Effects)
+                lt = fun a, b.
+                    erase while f in /refl/fields S.
+                        af = /refl/field a f
+                        bf = /refl/field b f
+                        when (Ord f.ty).lt af bf. break true
+                        when (Ord f.ty).lt bf af. break false
+                    else
+                        false
+        deriveUnion = fun S: Type -> Ord S.
+            instance Ord S with [
+                Eq S
+                (Eq S).Result == Bool
+                ...(/refl/mapRow (/refl/variants S) (fun v. [Eq v.ty, Ord v.ty, (Eq v.ty).Result == Bool]))
+            ].
+                Effects = /refl/mapRow (/refl/variants S) (fun v. (Ord v.ty).Effects)
+                lt = fun a, b.
+                    erase while v in /refl/variants S.
+                        if /refl/asVariant a v is val va.
+                            break (if /refl/asVariant b v is val vb. (Ord v.ty).lt va vb else true)
+                        else when /refl/asVariant b v is val _.
+                            break false
+                    else
+                        false
+        deriveWrap = fun S: Type -> Ord S.
+            instance Ord S with [
+                Eq S
+                (Eq S).Result == Bool
+                Eq (/refl/underlying S)
+                (Eq (/refl/underlying S)).Result == Bool
+                Ord (/refl/underlying S)
+            ].
+                Effects = (Ord (/refl/underlying S)).Effects
+                lt = fun a, b.
+                    (Ord (/refl/underlying S)).lt (/refl/convert (/refl/underlying S) a) (/refl/convert (/refl/underlying S) b)
+        match /refl/typeInfo T.
+            .struct _ => deriveStruct T
+            .union ui => if ui.is_tagged. deriveUnion T else undefined
+            .newtype ni => match /refl/typeInfo ni.underlying.
+                .struct _ => deriveStruct T
+                .union ui => if ui.is_tagged. deriveUnion T else undefined
+                .enum _ | .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
+                _ => undefined
             _ => undefined
-        _ => undefined
-
-private deriveStructOrd = fun T: Type -> /ops/Ord T.
-    instance /ops/Ord T with [
-        /ops/Eq T
-        (/ops/Eq T).Result == Bool
-        ...(/refl/mapRow (/refl/fields T) (fun f. [/ops/Eq f.ty, /ops/Ord f.ty, (/ops/Eq f.ty).Result == Bool]))
-    ].
-        Effects = /refl/mapRow (/refl/fields T) (fun f. (/ops/Ord f.ty).Effects)
-        lt = fun a, b.
-            erase while f in /refl/fields T.
-                af = /refl/field a f
-                bf = /refl/field b f
-                when af < bf. break true
-                when bf < af. break false
-            else
-                false
-
-private deriveUnionOrd = fun T: Type -> /ops/Ord T.
-    instance /ops/Ord T with [
-        /ops/Eq T
-        (/ops/Eq T).Result == Bool
-        ...(/refl/mapRow (/refl/variants T) (fun v. [/ops/Eq v.ty, /ops/Ord v.ty, (/ops/Eq v.ty).Result == Bool]))
-    ].
-        Effects = /refl/mapRow (/refl/variants T) (fun v. (/ops/Ord v.ty).Effects)
-        lt = fun a, b.
-            erase while v in /refl/variants T.
-                if /refl/asVariant a v is val va.
-                    break (if /refl/asVariant b v is val vb. va < vb else true)
-                else when /refl/asVariant b v is val _.
-                    break false
-            else
-                false
-
-private deriveWrapOrd = fun T: Type -> /ops/Ord T.
-    instance /ops/Ord T with [
-        /ops/Eq T
-        (/ops/Eq T).Result == Bool
-        /ops/Eq (/refl/underlying T)
-        (/ops/Eq (/refl/underlying T)).Result == Bool
-        /ops/Ord (/refl/underlying T)
-    ].
-        Effects = (/ops/Ord (/refl/underlying T)).Effects
-        lt = fun a, b.
-            /refl/convert (/refl/underlying T) a < /refl/convert (/refl/underlying T) b
 
 ;;; Compile-time deriver for `/ops/Ord` supporting structs, tagged unions, and newtypes.
 ;;; Requires `/ops/Eq T` in scope (derive `/ops/Eq` before `/ops/Ord`).
-public deriveOrd = fun T: Type -> /ops/Ord T.
-    match /refl/typeInfo T.
-        .struct_info _ => deriveStructOrd T
-        .union_info ui => if ui.is_tagged. deriveUnionOrd T else undefined
-        .newtype_info ni => match /refl/typeInfo ni.underlying.
-            .struct_info _ => deriveStructOrd T
-            .union_info ui => if ui.is_tagged. deriveUnionOrd T else undefined
-            .enum_info _ | .int_info _ | .float_info _ | .bool _ | .unit _ | .ptr_info _ | .newtype_info _ => deriveWrapOrd T
-            _ => undefined
-        _ => undefined
+public deriveOrd = fun T: Type -> Ord T. Ord.derive T
+
+;;; Subscript indexing interface (`x[i]`) with `getChecked` (`with [/ctrl/Reject]`) and defaulted trapping `get`.
+public Index = interface Self: Type, Idx: Type.
+    ;;; Element type returned by indexing.
+    Result: Type
+    ;;; Effects required by indexing (defaults to pure `[]`).
+    Effects: Row = []
+    ;;; Checked subscript indexing unwinding with `/ctrl/Reject` when out of bounds.
+    getChecked: fun self: Self, idx: Idx -> Result with [/ctrl/Reject, ...Effects]
+    ;;; Unchecked subscript indexing trapping when `getChecked` unwinds.
+    get: fun self: Self, idx: Idx -> Result with [...Effects] = fun self, idx.
+        getChecked self idx where
+            /ctrl/Unwind _ => unreachable

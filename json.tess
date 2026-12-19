@@ -60,19 +60,13 @@ private Span = struct {
 private isJsonSpace = fun c: U8 -> Bool.
     c == ' ' or c == '\t' or c == '\n' or c == '\r'
 
-private hexDigitVal = fun c: U8 -> opt U32.
-    if c >= '0' and c <= '9'. U32 (c - '0')
-    else if c >= 'a' and c <= 'f'. U32 (c - 'a') + 10
-    else if c >= 'A' and c <= 'F'. U32 (c - 'A') + 10
-    else null
-
 private parseHex4 = fun s: ptr $R slice U8, off: USize -> U32
     with [/mem/Read R, /ctrl/Err].
         /ctrl/assert 'InvalidJson (off + 4 <= s.len). "truncated \\uXXXX escape"
-        d0 = hexDigitVal s[off + 0] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
-        d1 = hexDigitVal s[off + 1] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
-        d2 = hexDigitVal s[off + 2] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
-        d3 = hexDigitVal s[off + 3] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape"
+        d0 = U32 (/str/parseHexDigit s[off + 0] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape")
+        d1 = U32 (/str/parseHexDigit s[off + 1] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape")
+        d2 = U32 (/str/parseHexDigit s[off + 2] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape")
+        d3 = U32 (/str/parseHexDigit s[off + 3] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape")
         (d0 * 4096) + (d1 * 256) + (d2 * 16) + d3
 
 ;;; Decode JSON string escape sequences (including `\uXXXX` and UTF-16 surrogate pairs) into `out`.
@@ -846,10 +840,6 @@ public writeInt = fun Tag: Symbol, v: I64 -> () with [/io/Out Tag].
 public writeUInt = fun Tag: Symbol, v: U64 -> () with [/io/Out Tag].
     /io/writeUInt Tag v
 
-private hexChar = fun nibble: U8 -> U8.
-    if nibble < 10. U8 '0' + nibble
-    else U8 'a' + (nibble - 10)
-
 ;;; Write a properly quoted and escaped JSON string to ambient `/io/Out Tag`.
 public writeString = fun Tag: Symbol, s: ptr $R slice U8 -> ()
     with [/mem/Read R, /io/Out Tag].
@@ -866,8 +856,8 @@ public writeString = fun Tag: Symbol, s: ptr $R slice U8 -> ()
             else if c == 0x0C. /io/write Tag "\\f"
             else if c < 0x20.
                 /io/write Tag "\\u00"
-                /io/writeByte Tag (hexChar (c bshr 4))
-                /io/writeByte Tag (hexChar (c band 0x0F))
+                /io/writeByte Tag (/str/hexDigitLower (c bshr 4))
+                /io/writeByte Tag (/str/hexDigitLower (c band 0x0F))
             else
                 /io/writeByte Tag c
             i <- i + 1

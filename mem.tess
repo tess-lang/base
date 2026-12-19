@@ -830,6 +830,54 @@ public ArenaAllocator = fun R: Region -> Type.
                     (Alloc R).resizeRaw b al n => self.resizeRaw b al n
                     (Alloc R).freeRaw b al => self.freeRaw b al
 
+private RawGrowResult = fun R: Region -> Type.
+    struct {
+        .data: opt ptr R buffer U8 = null
+        .cap: USize = 0
+    }
+
+private arrayListEnsureCapRaw = fun
+    R: Region
+    cur_data: opt ptr R buffer U8
+    cur_cap: USize
+    needed: USize
+    elem_size: USize
+    elem_align: USize
+-> RawGrowResult R with [/mem/ReadWrite R, Alloc R, /ctrl/Err].
+    max_u = /math/maxInt USize
+    new_cap = local USize (if cur_cap == 0. 16 else if cur_cap > max_u / 2. needed else cur_cap * 2)
+    while new_cap < needed.
+        new_cap <- if new_cap > max_u / 2. needed else new_cap * 2
+    when elem_size == 0.
+        out_p: opt ptr R buffer U8 = if cur_data is val _. cur_data else do
+            a = local elem_align
+            /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) a)
+        return (RawGrowResult R){ .data = out_p, .cap = new_cap }
+    new_bytes = (/instr/mulChecked USize new_cap elem_size) catch /ctrl/fail 'OutOfMemory "allocation size overflow"
+    if cur_data is val old_buf, cur_cap > 0.
+        old_bytes = cur_cap * elem_size
+        old_sl = /unsafe/eraseAction old_buf[0 ..< old_bytes]
+        when (Alloc R).resizeRaw old_sl elem_align new_bytes.
+            return (RawGrowResult R){ .data = old_buf, .cap = new_cap }
+        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
+        copy_n = if old_bytes < new_bytes. old_bytes else new_bytes
+        when copy_n > 0. /mem/move fresh[0 ..< copy_n] old_sl[0 ..< copy_n]
+        (Alloc R).freeRaw old_sl elem_align
+        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
+    else
+        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
+        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
+
+private arrayListFreeRaw = fun
+    R: Region
+    buf: ptr R buffer U8
+    cap: USize
+    elem_size: USize
+    elem_align: USize
+-> () with [Alloc R].
+    when cap > 0 and elem_size > 0.
+        (Alloc R).freeRaw (/unsafe/eraseAction buf[0 ..< cap * elem_size]) elem_align
+
 ;;; Unmanaged heap-backed growable array in region `R` using ambient `/mem/Alloc R` for growth and teardown.
 public ArrayList = fun R: Region, T: Type -> Type.
     newtype struct {
@@ -881,7 +929,8 @@ public ArrayList = fun R: Region, T: Type -> Type.
         deinit = fun self: ptr $R2 Self -> ()
             with [/mem/ReadWrite R2, Alloc R].
                 when self.data is val buf.
-                    when self.capacity > 0. free (/unsafe/eraseAction buf[0 ..< self.capacity])
+                    when self.capacity > 0.
+                        arrayListFreeRaw R (/unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) buf)) self.capacity (/refl/sizeOf T) (USize (/refl/alignOf T))
                     self.data <- null
                 self.count <- 0
                 self.capacity <- 0
@@ -896,15 +945,10 @@ public ArrayList = fun R: Region, T: Type -> Type.
         ensureCapacity = fun self: ptr $R2 Self, needed: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when needed <= self.capacity. return
-                max_u = /math/maxInt USize
-                new_cap = local USize (if self.capacity == 0. 16 else if self.capacity > max_u / 2. needed else self.capacity * 2)
-                while new_cap < needed.
-                    new_cap <- if new_cap > max_u / 2. needed else new_cap * 2
-                grown = match self.data.
-                    null => alloc R T new_cap
-                    val old_buf => realloc (/unsafe/eraseAction old_buf[0 ..< self.capacity]) new_cap
-                self.data <- grown.ptr
-                self.capacity <- new_cap
+                cur_raw: opt ptr R buffer U8 = if self.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) b) else null
+                res = arrayListEnsureCapRaw R cur_raw self.capacity needed (/refl/sizeOf T) (USize (/refl/alignOf T))
+                self.data <- if res.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer T) b) else null
+                self.capacity <- res.cap
 
         ;;; Resize the list to `new_len` elements, filling any newly added slots with `fill_val`.
         resizeFill = fun self: ptr $R2 Self, new_len: USize, fill_val: T -> ()

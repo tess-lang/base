@@ -1,4 +1,4 @@
-;;; Polymorphic shift-wrapping, bit-rotation, bit-counting, and bitflag utilities (`/bits/*`).
+;;; Polymorphic bit manipulation, alignment, endian, LEB128, and byte-cursor utilities (`/bits/*`).
 
 ;;; Wrapping left shift (`a` shifted left by `b mod bit_width`).
 public bshlWrap = fun a: $T, b: T -> T.
@@ -73,3 +73,232 @@ public writeLeU32 = fun bytes: ptr $R slice U8, off: USize, v: U32 -> () with [/
 public writeLeU64 = fun bytes: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
     writeLeU32 bytes off (/instr/castWrap U32 v)
     writeLeU32 bytes (off + 4) (/instr/castWrap U32 (v bshr 32))
+
+;;; Read a big-endian unsigned 16-bit integer from `bytes` starting at byte index `off`.
+public readBeU16 = fun bytes: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+    (U16 bytes[off] bshl 8) bor U16 bytes[off + 1]
+
+;;; Read a big-endian unsigned 32-bit integer from `bytes` starting at byte index `off`.
+public readBeU32 = fun bytes: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+    (U32 bytes[off] bshl 24)
+        bor (U32 bytes[off + 1] bshl 16)
+        bor (U32 bytes[off + 2] bshl 8)
+        bor U32 bytes[off + 3]
+
+;;; Read a big-endian unsigned 64-bit integer from `bytes` starting at byte index `off`.
+public readBeU64 = fun bytes: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+    hi = U64 (readBeU32 bytes off)
+    lo = U64 (readBeU32 bytes (off + 4))
+    (hi bshl 32) bor lo
+
+;;; Write a big-endian unsigned 16-bit integer `v` into `bytes` starting at byte index `off`.
+public writeBeU16 = fun bytes: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+    bytes[off] <- /instr/castWrap U8 (v bshr 8)
+    bytes[off + 1] <- /instr/castWrap U8 v
+
+;;; Write a big-endian unsigned 32-bit integer `v` into `bytes` starting at byte index `off`.
+public writeBeU32 = fun bytes: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+    bytes[off] <- /instr/castWrap U8 (v bshr 24)
+    bytes[off + 1] <- /instr/castWrap U8 (v bshr 16)
+    bytes[off + 2] <- /instr/castWrap U8 (v bshr 8)
+    bytes[off + 3] <- /instr/castWrap U8 v
+
+;;; Write a big-endian unsigned 64-bit integer `v` into `bytes` starting at byte index `off`.
+public writeBeU64 = fun bytes: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+    writeBeU32 bytes off (/instr/castWrap U32 (v bshr 32))
+    writeBeU32 bytes (off + 4) (/instr/castWrap U32 v)
+
+;;; Round `v` up to the next multiple of power-of-two `align` (returns `v` when `align <= 1`).
+public alignUp = fun v: $T, align: T -> T.
+    one = /instr/castWrap T 1
+    when align <= one. return v
+    mask = align - one
+    /instr/bitAnd T (v + mask) (/instr/bitNot T mask)
+
+;;; Append a little-endian unsigned 16-bit integer `v` to `out`.
+public appendLeU16 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+
+;;; Append a little-endian unsigned 32-bit integer `v` to `out`.
+public appendLeU32 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 v)
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 24))
+
+;;; Append a little-endian unsigned 64-bit integer `v` to `out`.
+public appendLeU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        appendLeU32 out (/instr/castWrap U32 v)
+        appendLeU32 out (/instr/castWrap U32 (v bshr 32))
+
+;;; Append a big-endian unsigned 16-bit integer `v` to `out`.
+public appendBeU16 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 v)
+
+;;; Append a big-endian unsigned 32-bit integer `v` to `out`.
+public appendBeU32 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U32 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append (/instr/castWrap U8 (v bshr 24))
+        out.append (/instr/castWrap U8 (v bshr 16))
+        out.append (/instr/castWrap U8 (v bshr 8))
+        out.append (/instr/castWrap U8 v)
+
+;;; Append a big-endian unsigned 64-bit integer `v` to `out`.
+public appendBeU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        appendBeU32 out (/instr/castWrap U32 (v bshr 32))
+        appendBeU32 out (/instr/castWrap U32 v)
+
+;;; Append an unsigned LEB128-encoded 64-bit integer `v_in` to `out`.
+public appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            if v != 0.
+                out.append (b bor 0x80)
+            else
+                out.append b
+                break
+
+;;; Append a signed LEB128-encoded 64-bit integer `v_in` to `out`.
+public appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        v = local v_in
+        while true.
+            b = /instr/castWrap U8 (v band 0x7F)
+            v <- v bshr 7
+            sign_set = b band 0x40 != 0
+            done = (v == 0 and not sign_set) or (v == -1 and sign_set)
+            if done.
+                out.append b
+                break
+            else
+                out.append (b bor 0x80)
+
+private readLeU16Raw = readLeU16
+private readLeU32Raw = readLeU32
+private readLeU64Raw = readLeU64
+private readBeU16Raw = readBeU16
+private readBeU32Raw = readBeU32
+private readBeU64Raw = readBeU64
+
+;;; Bounds-checked cursor for decoding binary payloads from a byte slice.
+public ByteReader = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying source byte slice.
+        .src: ptr R slice U8 = /mem/emptySlice R U8
+        ;;; Current byte offset into `src`.
+        .pos: USize = 0
+    } with
+        ;;; Create a reader positioned at byte `0` of `src`.
+        init = fun src: ptr R slice U8 -> Self.
+            Self{ .src = src, .pos = 0 }
+
+        ;;; Number of unread bytes remaining in the buffer.
+        remaining = fun self: ptr $Rs Self -> USize with [/mem/Read Rs].
+            if self.pos <= self.src.len. self.src.len - self.pos else 0
+
+        ;;; Returns `true` when all bytes have been consumed.
+        isAtEnd = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.pos >= self.src.len
+
+        ;;; Advance and return the next `n` bytes, unwinding `/ctrl/Reject` if truncated.
+        readBytes = fun self: ptr $Rs Self, n: USize -> ptr R slice U8
+            with [/mem/ReadWrite Rs, /ctrl/Reject].
+                when n > self.remaining (). unwind ()
+                start = self.pos
+                self.pos <- start + n
+                self.src[start ..< start + n]
+
+        ;;; Read one unsigned byte, unwinding `/ctrl/Reject` if at end.
+        readU8 = fun self: ptr $Rs Self -> U8
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when self.pos >= self.src.len. unwind ()
+                b = self.src[self.pos]
+                self.pos <- self.pos + 1
+                b
+
+        ;;; Read a little-endian `U16`, unwinding `/ctrl/Reject` if fewer than 2 bytes remain.
+        readLeU16 = fun self: ptr $Rs Self -> U16
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 2 > self.remaining (). unwind ()
+                v = readLeU16Raw self.src self.pos
+                self.pos <- self.pos + 2
+                v
+
+        ;;; Read a little-endian `U32`, unwinding `/ctrl/Reject` if fewer than 4 bytes remain.
+        readLeU32 = fun self: ptr $Rs Self -> U32
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 4 > self.remaining (). unwind ()
+                v = readLeU32Raw self.src self.pos
+                self.pos <- self.pos + 4
+                v
+
+        ;;; Read a little-endian `U64`, unwinding `/ctrl/Reject` if fewer than 8 bytes remain.
+        readLeU64 = fun self: ptr $Rs Self -> U64
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 8 > self.remaining (). unwind ()
+                v = readLeU64Raw self.src self.pos
+                self.pos <- self.pos + 8
+                v
+
+        ;;; Read a big-endian `U16`, unwinding `/ctrl/Reject` if fewer than 2 bytes remain.
+        readBeU16 = fun self: ptr $Rs Self -> U16
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 2 > self.remaining (). unwind ()
+                v = readBeU16Raw self.src self.pos
+                self.pos <- self.pos + 2
+                v
+
+        ;;; Read a big-endian `U32`, unwinding `/ctrl/Reject` if fewer than 4 bytes remain.
+        readBeU32 = fun self: ptr $Rs Self -> U32
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 4 > self.remaining (). unwind ()
+                v = readBeU32Raw self.src self.pos
+                self.pos <- self.pos + 4
+                v
+
+        ;;; Read a big-endian `U64`, unwinding `/ctrl/Reject` if fewer than 8 bytes remain.
+        readBeU64 = fun self: ptr $Rs Self -> U64
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                when 8 > self.remaining (). unwind ()
+                v = readBeU64Raw self.src self.pos
+                self.pos <- self.pos + 8
+                v
+
+        ;;; Decode an unsigned LEB128 integer (up to 64 bits), unwinding `/ctrl/Reject` on truncation or overflow.
+        readUleb128 = fun self: ptr $Rs Self -> U64
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                acc = local U64 0
+                shift = local U64 0
+                while true.
+                    b = self.readU8 ()
+                    when shift >= 64 or (shift == 63 and b band 0x7E != 0). unwind ()
+                    acc <- acc bor (U64 (b band 0x7F) bshl shift)
+                    when b band 0x80 == 0. return acc
+                    shift <- shift + 7
+                acc
+
+        ;;; Decode a signed LEB128 integer (up to 64 bits), unwinding `/ctrl/Reject` on truncation or overflow.
+        readSleb128 = fun self: ptr $Rs Self -> I64
+            with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
+                acc = local U64 0
+                shift = local U64 0
+                while true.
+                    b = self.readU8 ()
+                    when shift >= 64. unwind ()
+                    acc <- acc bor (U64 (b band 0x7F) bshl shift)
+                    shift <- shift + 7
+                    when b band 0x80 == 0.
+                        when shift < 64, b band 0x40 != 0.
+                            acc <- acc bor (/instr/bitNot U64 0 bshl shift)
+                        return /instr/castWrap I64 acc
+                0

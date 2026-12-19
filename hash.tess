@@ -140,14 +140,14 @@ with
                     (Hash (/refl/underlying W)).eql (/refl/convert (/refl/underlying W) a) (/refl/convert (/refl/underlying W) b)
 
         match /refl/typeInfo T.
-            .struct_info _ => deriveStruct T
-            .union_info ui => if ui.is_tagged. deriveUnion T else undefined
-            .enum_info _ => deriveEnum T
-            .newtype_info ni => match /refl/typeInfo ni.underlying.
-                .struct_info _ => deriveStruct T
-                .union_info ui => if ui.is_tagged. deriveUnion T else undefined
-                .enum_info _ => deriveEnum T
-                .int_info _ | .bool _ | .unit _ | .ptr_info _ | .newtype_info _ => deriveWrap T
+            .struct _ => deriveStruct T
+            .union ui => if ui.is_tagged. deriveUnion T else undefined
+            .enum _ => deriveEnum T
+            .newtype ni => match /refl/typeInfo ni.underlying.
+                .struct _ => deriveStruct T
+                .union ui => if ui.is_tagged. deriveUnion T else undefined
+                .enum _ => deriveEnum T
+                .int _ | .bool _ | .unit _ | .ptr _ | .newtype _ => deriveWrap T
                 _ => undefined
             _ => undefined
 

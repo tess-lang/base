@@ -13,9 +13,17 @@ public tau : Float = 6.28318530717958647692528676655900576
 ;;; Euler's number $e \approx 2.718281828459045\ldots$
 public e : Float = 2.71828182845904523536028747135266250
 
+;;; Smaller of `a` and `b`.
+public min = fun a: $T, b: T -> T.
+    /instr/min T a b
+
+;;; Larger of `a` and `b`.
+public max = fun a: $T, b: T -> T.
+    /instr/max T a b
+
 ;;; Clamp `x` to the inclusive interval `[lo, hi]`.
 public clamp = fun x: $T, lo: T, hi: T -> T.
-    /math/max lo (/math/min x hi)
+    max lo (min x hi)
 
 ;;; Absolute value of `x`.
 public abs = fun x: $T -> T.

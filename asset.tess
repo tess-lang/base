@@ -17,18 +17,6 @@ public pack_header_size : USize = 32
 ;;; Byte size of each `.tesspack` directory entry.
 public pack_entry_size : USize = 40
 
-private readU16Le = fun s: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
-    U16 s[off] bor (U16 s[off + 1] bshl 8)
-
-private readU32Le = fun s: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
-    U32 s[off] bor (U32 s[off + 1] bshl 8) bor (U32 s[off + 2] bshl 16) bor (U32 s[off + 3] bshl 24)
-
-private readU64Le = fun s: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
-    U64 (readU32Le s off) bor (U64 (readU32Le s (off + 4)) bshl 32)
-
-private isPow2U32 = fun v: U32 -> Bool.
-    v > 0 and v band (v - 1) == 0
-
 private relOffsetAddr = fun base_addr: USize, rel_off: I32 -> USize.
     if rel_off >= 0.
         base_addr + USize (/instr/castWrap U32 rel_off)
@@ -286,14 +274,14 @@ private decodeEntryAt = fun bytes: ptr $R slice U8, dir_offset: U32, idx: USize 
         kind_raw = bytes[off + 38]
         kind : PackEntryKind = if kind_raw == 1. .typed_data else .raw_bytes
         PackEntryInfo{
-            .path_hash = AssetId (readU64Le bytes off)
-            .layout_hash = readU64Le bytes (off + 8)
-            .path_offset = readU32Le bytes (off + 16)
-            .path_len = readU32Le bytes (off + 20)
-            .data_offset = readU32Le bytes (off + 24)
-            .data_size = readU32Le bytes (off + 28)
-            .root_size = readU32Le bytes (off + 32)
-            .data_align = readU16Le bytes (off + 36)
+            .path_hash = AssetId (/bits/readLeU64 bytes off)
+            .layout_hash = /bits/readLeU64 bytes (off + 8)
+            .path_offset = /bits/readLeU32 bytes (off + 16)
+            .path_len = /bits/readLeU32 bytes (off + 20)
+            .data_offset = /bits/readLeU32 bytes (off + 24)
+            .data_size = /bits/readLeU32 bytes (off + 28)
+            .root_size = /bits/readLeU32 bytes (off + 32)
+            .data_align = /bits/readLeU16 bytes (off + 36)
             .kind = kind
         }
 
@@ -315,20 +303,20 @@ public PackView = fun R: Region -> Type.
                 /ctrl/fail 'CorruptPack "tesspack buffer smaller than 32-byte header"
             unless /str/eql bytes[0 ..< 8] pack_magic.
                 /ctrl/fail 'InvalidPackMagic "invalid tesspack header magic"
-            version = readU32Le bytes 8
+            version = /bits/readLeU32 bytes 8
             when version != pack_version.
                 /ctrl/fail 'UnsupportedPackVersion "unsupported tesspack version"
-            flags = readU32Le bytes 12
+            flags = /bits/readLeU32 bytes 12
             when flags != 0.
                 /ctrl/fail 'CorruptPack "unsupported non-zero tesspack header flags"
-            entry_count = readU32Le bytes 16
-            dir_offset = readU32Le bytes 20
-            total_size = readU32Le bytes 24
-            max_align = readU32Le bytes 28
+            entry_count = /bits/readLeU32 bytes 16
+            dir_offset = /bits/readLeU32 bytes 20
+            total_size = /bits/readLeU32 bytes 24
+            max_align = /bits/readLeU32 bytes 28
 
             when USize total_size < pack_header_size or USize total_size > bytes.len.
                 /ctrl/fail 'CorruptPack "tesspack total_size out of bounds"
-            unless isPow2U32 max_align.
+            unless /math/isPowerOfTwo max_align.
                 /ctrl/fail 'CorruptPack "tesspack max_align is not a power of two"
             when USize dir_offset < pack_header_size or dir_offset % 8 != 0.
                 /ctrl/fail 'CorruptPack "tesspack directory offset is invalid or unaligned"
@@ -361,7 +349,7 @@ public PackView = fun R: Region -> Type.
                     /ctrl/fail 'CorruptPack "tesspack entry payload extends past total_size"
                 when ent.root_size > ent.data_size.
                     /ctrl/fail 'CorruptPack "tesspack entry root_size exceeds data_size"
-                unless isPow2U32 (U32 ent.data_align).
+                unless /math/isPowerOfTwo (U32 ent.data_align).
                     /ctrl/fail 'CorruptPack "tesspack entry data_align is not a power of two"
                 when ent.data_offset % U32 ent.data_align != 0.
                     /ctrl/fail 'CorruptPack "tesspack entry data_offset is not aligned to data_align"
