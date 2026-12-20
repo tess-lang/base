@@ -1,6 +1,6 @@
 # `base` — Tess Standard Base Library
 
-Official freestanding and host-layered base library for the Tess programming language (`/*` modules: `/ctrl`, `/mem`, `/ops`, `/math`, `/bits`, `/hash`, `/str`, `/unicode`, `/io`, `/fs`, `/process`, `/host`, `/time`, `/thread`, `/async`, `/json`, `/asset`, `/ext`, `/gpu`, `/c`, `/refl`, `/testing`, `/build`).
+Official freestanding and host-layered base library for the Tess programming language (`/*` modules: `/ctrl`, `/mem`, `/ops`, `/math`, `/fixed`, `/bits`, `/hash`, `/str`, `/unicode`, `/io`, `/fs`, `/process`, `/host`, `/time`, `/thread`, `/async`, `/json`, `/asset`, `/ext`, `/gpu`, `/c`, `/refl`, `/testing`, `/build`).
 
 ## Usage
 

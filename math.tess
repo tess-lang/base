@@ -1,9 +1,17 @@
-;;; Standard mathematical constants, rounding, transcendentals, SIMD vector/matrix linear algebra, and integer helpers (`/math/*`).
+;;; Cross-platform-deterministic floating-point math, canonical float wrappers (`DetF32`, `DetF64`),
+;;; SIMD vector/matrix/quaternion linear algebra, and integer helpers (`/math/*`).
+;;;
+;;; On CPU and WebAssembly targets (`x86_64`, `aarch64`, `wasm32`), floating-point operations
+;;; execute pure-Tess IEEE-754 algorithms with canonicalized quiet NaN (`0x7FC0_0000` /
+;;; `0x7FF8_0000_0000_0000`), producing bit-for-bit identical results across architectures and
+;;; libc configurations. On SPIR-V GPU targets (`.spirv32`, `.spirv64`), GPU-supported functions
+;;; dispatch directly to `/instr/*` (`GLSL.std.450`).
 ;;;
 ;;; ```tess
 ;;; a: /math/Vec3 = [1.0, 2.0, 3.0]
 ;;; n = /math/normalize a
-;;; m = /math/Mat4.fromTranslation [1.0, 0.0, -5.0]
+;;; m = /math/Mat4.translation [1.0, 0.0, -5.0]
+;;; s = /math/sin (F64 1.25)
 ;;; ```
 
 ;;; Archimedes' constant $\pi \approx 3.141592653589793\ldots$
@@ -12,82 +20,1871 @@ public pi : Float = 3.14159265358979323846264338327950288
 public tau : Float = 6.28318530717958647692528676655900576
 ;;; Euler's number $e \approx 2.718281828459045\ldots$
 public e : Float = 2.71828182845904523536028747135266250
+;;; Half pi ($\pi / 2 \approx 1.5707963267948966\ldots$).
+public frac_pi_2 : Float = 1.57079632679489661923132169163975144
+;;; Quarter pi ($\pi / 4 \approx 0.7853981633974483\ldots$).
+public frac_pi_4 : Float = 0.78539816339744830961566084581987572
+;;; Reciprocal pi ($1 / \pi \approx 0.3183098861837907\ldots$).
+public frac_1_pi : Float = 0.31830988618379067153776752674502872
+;;; Twice reciprocal pi ($2 / \pi \approx 0.6366197723675814\ldots$).
+public frac_2_pi : Float = 0.63661977236758134307553505349005745
+;;; Natural logarithm of 2 ($\ln 2 \approx 0.6931471805599453\ldots$).
+public ln2 : Float = 0.69314718055994530941723212145817657
+;;; Natural logarithm of 10 ($\ln 10 \approx 2.302585092994046\ldots$).
+public ln10 : Float = 2.30258509299404568401799145468436421
+;;; Base-2 logarithm of $e$ ($\log_2 e \approx 1.4426950408889634\ldots$).
+public log2_e : Float = 1.44269504088896340735992468100189214
+;;; Base-10 logarithm of $e$ ($\log_{10} e \approx 0.4342944819032518\ldots$).
+public log10_e : Float = 0.43429448190325182765112891891660508
+;;; Square root of 2 ($\sqrt{2} \approx 1.4142135623730951\ldots$).
+public sqrt2 : Float = 1.41421356237309504880168872420969808
+;;; Reciprocal square root of 2 ($1 / \sqrt{2} \approx 0.7071067811865476\ldots$).
+public frac_1_sqrt2 : Float = 0.70710678118654752440084436210484904
+;;; Golden ratio ($\varphi = (1 + \sqrt{5}) / 2 \approx 1.618033988749895\ldots$).
+public phi : Float = 1.61803398874989484820458683436563812
 
-;;; Smaller of `a` and `b`.
+;;; Canonical positive quiet NaN bit pattern for `F32` (`0x7FC0_0000`).
+public qnan_f32_bits : U32 = 0x7FC0_0000
+;;; Canonical positive quiet NaN bit pattern for `F64` (`0x7FF8_0000_0000_0000`).
+public qnan_f64_bits : U64 = 0x7FF8_0000_0000_0000
+;;; Canonical positive quiet NaN for `F32`.
+public qnan_f32 : F32 = /refl/bitCast F32 (U32 0x7FC0_0000)
+;;; Canonical positive quiet NaN for `F64`.
+public qnan_f64 : F64 = /refl/bitCast F64 (U64 0x7FF8_0000_0000_0000)
+
+private is_gpu_target : Bool = /comptime/targetArch == .spirv32 or /comptime/targetArch == .spirv64
+
+private f32Bits = fun x: F32 -> U32. /refl/bitCast U32 x
+private f32FromBits = fun u: U32 -> F32. /refl/bitCast F32 u
+private f64Bits = fun x: F64 -> U64. /refl/bitCast U64 x
+private f64FromBits = fun u: U64 -> F64. /refl/bitCast F64 u
+
+private f32_sign_mask : U32 = 0x8000_0000
+private f32_abs_mask : U32 = 0x7FFF_FFFF
+private f32_exp_mask : U32 = 0x7F80_0000
+private f32_mant_mask : U32 = 0x007F_FFFF
+
+private f64_sign_mask : U64 = 0x8000_0000_0000_0000
+private f64_abs_mask : U64 = 0x7FFF_FFFF_FFFF_FFFF
+private f64_exp_mask : U64 = 0x7FF0_0000_0000_0000
+private f64_mant_mask : U64 = 0x000F_FFFF_FFFF_FFFF
+
+private canonicalizeF32 = fun x: F32 -> F32.
+    if f32Bits x band f32_abs_mask > f32_exp_mask. qnan_f32 else x
+
+private canonicalizeF64 = fun x: F64 -> F64.
+    if f64Bits x band f64_abs_mask > f64_exp_mask. qnan_f64 else x
+
+private canonicalizeZeroF32 = fun x: F32 -> F32.
+    u = f32Bits x
+    au = u band f32_abs_mask
+    if au > f32_exp_mask. qnan_f32
+    else if au == 0. F32 0.0
+    else x
+
+private canonicalizeZeroF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    if au > f64_exp_mask. qnan_f64
+    else if au == 0. F64 0.0
+    else x
+
+private copysignF32 = fun a: F32, b: F32 -> F32.
+    f32FromBits ((f32Bits a band f32_abs_mask) bor (f32Bits b band f32_sign_mask))
+
+private copysignF64 = fun a: F64, b: F64 -> F64.
+    f64FromBits ((f64Bits a band f64_abs_mask) bor (f64Bits b band f64_sign_mask))
+
+private ldexpF64 = fun x_in: F64, n_in: I32 -> F64.
+    u = f64Bits x_in
+    au = u band f64_abs_mask
+    when au == 0 or au >= f64_exp_mask.
+        return canonicalizeF64 x_in
+    x = local x_in
+    n = local n_in
+    if n > 1023.
+        x <- x * f64FromBits 0x7FE0_0000_0000_0000
+        n <- n - 1023
+        when n > 1023.
+            x <- x * f64FromBits 0x7FE0_0000_0000_0000
+            n <- n - 1023
+            when n > 1023. n <- 1023
+    else when n < -1022.
+        x <- x * f64FromBits 0x0010_0000_0000_0000
+        n <- n + 1022
+        when n < -1022.
+            x <- x * f64FromBits 0x0010_0000_0000_0000
+            n <- n + 1022
+            when n < -1022. n <- -1022
+    scale = f64FromBits (/instr/castWrap U64 (n + 1023) bshl 52)
+    x * scale
+
+private ldexpF32 = fun x_in: F32, n_in: I32 -> F32.
+    u = f32Bits x_in
+    au = u band f32_abs_mask
+    when au == 0 or au >= f32_exp_mask.
+        return canonicalizeF32 x_in
+    x = local x_in
+    n = local n_in
+    if n > 127.
+        x <- x * f32FromBits 0x7F00_0000
+        n <- n - 127
+        when n > 127.
+            x <- x * f32FromBits 0x7F00_0000
+            n <- n - 127
+            when n > 127. n <- 127
+    else when n < -126.
+        x <- x * f32FromBits 0x0080_0000
+        n <- n + 126
+        when n < -126.
+            x <- x * f32FromBits 0x0080_0000
+            n <- n + 126
+            when n < -126. n <- -126
+    scale = f32FromBits (/instr/castWrap U32 (n + 127) bshl 23)
+    x * scale
+
+;;; Decomposed floating-point representation returned by `frexp` (`x = mantissa * 2^exp`).
+public FrexpResult = fun T: Type -> Type.
+    struct {
+        ;;; Normalized significand in `[0.5, 1.0)` (or `0`, `±inf`, `NaN` unchanged).
+        .mantissa: T
+        ;;; Base-2 exponent (`0` for zero, infinity, and NaN).
+        .exp: I32 = 0
+    }
+
+private frexpF64 = fun x_in: F64 -> FrexpResult F64.
+    u0 = f64Bits x_in
+    au = u0 band f64_abs_mask
+    when au == 0 or au >= f64_exp_mask.
+        return (FrexpResult F64){ .mantissa = canonicalizeF64 x_in, .exp = 0 }
+    e = local I32 0
+    u = local u0
+    when au < 0x0010_0000_0000_0000.
+        ;; Normalize subnormals by multiplying by 2^54 before extracting exponent.
+        x_norm = x_in * f64FromBits 0x4350_0000_0000_0000
+        u <- f64Bits x_norm
+        e <- -54
+    bexp = /instr/castWrap I32 ((u bshr 52) band 0x7FF)
+    e <- e + bexp - 1022
+    m_bits = (u band 0x800F_FFFF_FFFF_FFFF) bor 0x3FE0_0000_0000_0000
+    (FrexpResult F64){ .mantissa = f64FromBits m_bits, .exp = e }
+
+private frexpF32 = fun x_in: F32 -> FrexpResult F32.
+    u0 = f32Bits x_in
+    au = u0 band f32_abs_mask
+    when au == 0 or au >= f32_exp_mask.
+        return (FrexpResult F32){ .mantissa = canonicalizeF32 x_in, .exp = 0 }
+    e = local I32 0
+    u = local u0
+    when au < 0x0080_0000.
+        x_norm = x_in * f32FromBits 0x4B80_0000
+        u <- f32Bits x_norm
+        e <- -24
+    bexp = /instr/castWrap I32 ((u bshr 23) band 0xFF)
+    e <- e + bexp - 126
+    m_bits = (u band 0x807F_FFFF) bor 0x3F00_0000
+    (FrexpResult F32){ .mantissa = f32FromBits m_bits, .exp = e }
+
+private nextAfterF64 = fun from: F64, to: F64 -> F64.
+    uf = f64Bits from
+    ut = f64Bits to
+    when uf band f64_abs_mask > f64_exp_mask or ut band f64_abs_mask > f64_exp_mask.
+        return qnan_f64
+    when from == to. return to
+    when uf band f64_abs_mask == 0.
+        return f64FromBits ((ut band f64_sign_mask) bor U64 1)
+    if (from < to) == (uf band f64_sign_mask == 0).
+        f64FromBits (uf + 1)
+    else
+        f64FromBits (uf - 1)
+
+private nextAfterF32 = fun from: F32, to: F32 -> F32.
+    uf = f32Bits from
+    ut = f32Bits to
+    when uf band f32_abs_mask > f32_exp_mask or ut band f32_abs_mask > f32_exp_mask.
+        return qnan_f32
+    when from == to. return to
+    when uf band f32_abs_mask == 0.
+        return f32FromBits ((ut band f32_sign_mask) bor U32 1)
+    if (from < to) == (uf band f32_sign_mask == 0).
+        f32FromBits (uf + 1)
+    else
+        f32FromBits (uf - 1)
+
+;;; Order-preserving unsigned 32-bit key for `F32` after NaN canonicalization (`-inf < finite < -0.0 < +0.0 < +inf < qNaN`).
+public totalOrderKeyF32 = fun x: F32 -> U32.
+    u = f32Bits (canonicalizeF32 x)
+    if u band f32_sign_mask != 0. bnot u else u bor f32_sign_mask
+
+;;; Order-preserving unsigned 64-bit key for `F64` after NaN canonicalization (`-inf < finite < -0.0 < +0.0 < +inf < qNaN`).
+public totalOrderKeyF64 = fun x: F64 -> U64.
+    u = f64Bits (canonicalizeF64 x)
+    if u band f64_sign_mask != 0. bnot u else u bor f64_sign_mask
+
+private minF32 = fun a: F32, b: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    a_nan = ua band f32_abs_mask > f32_exp_mask
+    b_nan = ub band f32_abs_mask > f32_exp_mask
+    when a_nan and b_nan. return qnan_f32
+    when a_nan. return b
+    when b_nan. return a
+    when a == F32 0.0 and b == F32 0.0.
+        return if ua band f32_sign_mask != 0. a else b
+    if a < b. a else b
+
+private minF64 = fun a: F64, b: F64 -> F64.
+    ua = f64Bits a
+    ub = f64Bits b
+    a_nan = ua band f64_abs_mask > f64_exp_mask
+    b_nan = ub band f64_abs_mask > f64_exp_mask
+    when a_nan and b_nan. return qnan_f64
+    when a_nan. return b
+    when b_nan. return a
+    when a == 0.0 and b == 0.0.
+        return if ua band f64_sign_mask != 0. a else b
+    if a < b. a else b
+
+private maxF32 = fun a: F32, b: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    a_nan = ua band f32_abs_mask > f32_exp_mask
+    b_nan = ub band f32_abs_mask > f32_exp_mask
+    when a_nan and b_nan. return qnan_f32
+    when a_nan. return b
+    when b_nan. return a
+    when a == F32 0.0 and b == F32 0.0.
+        return if ua band f32_sign_mask != 0. b else a
+    if a > b. a else b
+
+private maxF64 = fun a: F64, b: F64 -> F64.
+    ua = f64Bits a
+    ub = f64Bits b
+    a_nan = ua band f64_abs_mask > f64_exp_mask
+    b_nan = ub band f64_abs_mask > f64_exp_mask
+    when a_nan and b_nan. return qnan_f64
+    when a_nan. return b
+    when b_nan. return a
+    when a == 0.0 and b == 0.0.
+        return if ua band f64_sign_mask != 0. b else a
+    if a > b. a else b
+
+private minPropF32 = fun a: F32, b: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    when ua band f32_abs_mask > f32_exp_mask or ub band f32_abs_mask > f32_exp_mask.
+        return qnan_f32
+    when a == F32 0.0 and b == F32 0.0.
+        return if ua band f32_sign_mask != 0. a else b
+    if a < b. a else b
+
+private minPropF64 = fun a: F64, b: F64 -> F64.
+    ua = f64Bits a
+    ub = f64Bits b
+    when ua band f64_abs_mask > f64_exp_mask or ub band f64_abs_mask > f64_exp_mask.
+        return qnan_f64
+    when a == 0.0 and b == 0.0.
+        return if ua band f64_sign_mask != 0. a else b
+    if a < b. a else b
+
+private maxPropF32 = fun a: F32, b: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    when ua band f32_abs_mask > f32_exp_mask or ub band f32_abs_mask > f32_exp_mask.
+        return qnan_f32
+    when a == F32 0.0 and b == F32 0.0.
+        return if ua band f32_sign_mask != 0. b else a
+    if a > b. a else b
+
+private maxPropF64 = fun a: F64, b: F64 -> F64.
+    ua = f64Bits a
+    ub = f64Bits b
+    when ua band f64_abs_mask > f64_exp_mask or ub band f64_abs_mask > f64_exp_mask.
+        return qnan_f64
+    when a == 0.0 and b == 0.0.
+        return if ua band f64_sign_mask != 0. b else a
+    if a > b. a else b
+
+private floorF32 = fun x: F32 -> F32.
+    if f32Bits x band f32_abs_mask > f32_exp_mask. qnan_f32 else /instr/floor F32 x
+
+private floorF64 = fun x: F64 -> F64.
+    if f64Bits x band f64_abs_mask > f64_exp_mask. qnan_f64 else /instr/floor F64 x
+
+private ceilF32 = fun x: F32 -> F32.
+    if f32Bits x band f32_abs_mask > f32_exp_mask. qnan_f32 else /instr/ceil F32 x
+
+private ceilF64 = fun x: F64 -> F64.
+    if f64Bits x band f64_abs_mask > f64_exp_mask. qnan_f64 else /instr/ceil F64 x
+
+private truncF32 = fun x: F32 -> F32.
+    if f32Bits x band f32_abs_mask > f32_exp_mask. qnan_f32 else /instr/trunc F32 x
+
+private truncF64 = fun x: F64 -> F64.
+    if f64Bits x band f64_abs_mask > f64_exp_mask. qnan_f64 else /instr/trunc F64 x
+
+private roundF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask. return canonicalizeF32 x
+    when au >= 0x4B00_0000. return x
+    t = /instr/trunc F32 x
+    d = /instr/abs F32 (x - t)
+    if d >= F32 0.5. t + copysignF32 (F32 1.0) x else t
+
+private roundF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask. return canonicalizeF64 x
+    when au >= 0x4330_0000_0000_0000. return x
+    t = /instr/trunc F64 x
+    d = /instr/abs F64 (x - t)
+    if d >= 0.5. t + copysignF64 1.0 x else t
+
+private roundEvenF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask. return canonicalizeF32 x
+    when au >= 0x4B00_0000. return x
+    t = /instr/trunc F32 x
+    d = /instr/abs F32 (x - t)
+    when d > F32 0.5. return t + copysignF32 (F32 1.0) x
+    when d < F32 0.5. return t
+    if /instr/trunc F32 (t * F32 0.5) * F32 2.0 != t. t + copysignF32 (F32 1.0) x else t
+
+private roundEvenF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask. return canonicalizeF64 x
+    when au >= 0x4330_0000_0000_0000. return x
+    t = /instr/trunc F64 x
+    d = /instr/abs F64 (x - t)
+    when d > 0.5. return t + copysignF64 1.0 x
+    when d < 0.5. return t
+    if /instr/trunc F64 (t * 0.5) * 2.0 != t. t + copysignF64 1.0 x else t
+
+private sqrtF32 = fun x: F32 -> F32.
+    u = f32Bits x
+    au = u band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    when u band f32_sign_mask != 0. return qnan_f32
+    /instr/sqrt F32 x
+
+private sqrtF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    when u band f64_sign_mask != 0. return qnan_f64
+    /instr/sqrt F64 x
+
+private rsqrtF32 = fun x: F32 -> F32.
+    s = sqrtF32 x
+    canonicalizeF32 (F32 1.0 / s)
+
+private rsqrtF64 = fun x: F64 -> F64.
+    s = sqrtF64 x
+    canonicalizeF64 (1.0 / s)
+
+;; Exact IEEE-754 truncated remainder (`fmod`) via bit-shift integer division.
+private remF64 = fun a: F64, b: F64 -> F64.
+    ua = f64Bits a
+    ub = f64Bits b
+    sa = ua band f64_sign_mask
+    aa = ua band f64_abs_mask
+    ab = ub band f64_abs_mask
+    when aa >= f64_exp_mask or ab > f64_exp_mask or ab == 0. return qnan_f64
+    when aa < ab. return a
+    when aa == ab. return f64FromBits sa
+
+    ea = local /instr/castWrap I32 (aa bshr 52)
+    ma = local aa band f64_mant_mask
+    if ea == 0.
+        lz = /instr/castWrap I32 (/instr/clz U64 ma) - 11
+        ma <- /instr/shlWrap U64 ma (/instr/castWrap U64 lz)
+        ea <- 1 - lz
+    else
+        ma <- ma bor (U64 1 bshl 52)
+
+    eb = local /instr/castWrap I32 (ab bshr 52)
+    mb = local ab band f64_mant_mask
+    if eb == 0.
+        lz = /instr/castWrap I32 (/instr/clz U64 mb) - 11
+        mb <- /instr/shlWrap U64 mb (/instr/castWrap U64 lz)
+        eb <- 1 - lz
+    else
+        mb <- mb bor (U64 1 bshl 52)
+
+    diff = local ea - eb
+    while diff > 0.
+        when ma >= mb. ma <- ma - mb
+        when ma == 0. return f64FromBits sa
+        ma <- ma bshl 1
+        diff <- diff - 1
+    when ma >= mb. ma <- ma - mb
+    when ma == 0. return f64FromBits sa
+
+    ;; Normalize residual significand back into IEEE-754 binary64.
+    e_out = local eb
+    while ma < U64 1 bshl 52.
+        ma <- ma bshl 1
+        e_out <- e_out - 1
+    when e_out <= 0.
+        sh = 1 - e_out
+        when sh >= 53. return f64FromBits sa
+        ma <- /instr/shrWrap U64 ma (/instr/castWrap U64 sh)
+        return f64FromBits (sa bor ma)
+    f64FromBits (sa bor (/instr/castWrap U64 e_out bshl 52) bor (ma band f64_mant_mask))
+
+private remF32 = fun a: F32, b: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    sa = ua band f32_sign_mask
+    aa = ua band f32_abs_mask
+    ab = ub band f32_abs_mask
+    when aa >= f32_exp_mask or ab > f32_exp_mask or ab == 0. return qnan_f32
+    when aa < ab. return a
+    when aa == ab. return f32FromBits sa
+
+    ea = local /instr/castWrap I32 (aa bshr 23)
+    ma = local aa band f32_mant_mask
+    if ea == 0.
+        lz = /instr/castWrap I32 (/instr/clz U32 ma) - 8
+        ma <- /instr/shlWrap U32 ma (/instr/castWrap U32 lz)
+        ea <- 1 - lz
+    else
+        ma <- ma bor (U32 1 bshl 23)
+
+    eb = local /instr/castWrap I32 (ab bshr 23)
+    mb = local ab band f32_mant_mask
+    if eb == 0.
+        lz = /instr/castWrap I32 (/instr/clz U32 mb) - 8
+        mb <- /instr/shlWrap U32 mb (/instr/castWrap U32 lz)
+        eb <- 1 - lz
+    else
+        mb <- mb bor (U32 1 bshl 23)
+
+    diff = local ea - eb
+    while diff > 0.
+        when ma >= mb. ma <- ma - mb
+        when ma == 0. return f32FromBits sa
+        ma <- ma bshl 1
+        diff <- diff - 1
+    when ma >= mb. ma <- ma - mb
+    when ma == 0. return f32FromBits sa
+
+    e_out = local eb
+    while ma < U32 1 bshl 23.
+        ma <- ma bshl 1
+        e_out <- e_out - 1
+    when e_out <= 0.
+        sh = 1 - e_out
+        when sh >= 24. return f32FromBits sa
+        ma <- /instr/shrWrap U32 ma (/instr/castWrap U32 sh)
+        return f32FromBits (sa bor ma)
+    f32FromBits (sa bor (/instr/castWrap U32 e_out bshl 23) bor (ma band f32_mant_mask))
+
+;; Exact double-double error-free transformations using pure IEEE-754 ops (no hardware FMA).
+private DD = struct {
+    .hi: F64 = 0.0
+    .lo: F64 = 0.0
+}
+
+private twoSum = fun a: F64, b: F64 -> DD.
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    DD{ .hi = s, .lo = e }
+
+private quickTwoSum = fun a: F64, b: F64 -> DD.
+    s = a + b
+    e = b - (s - a)
+    DD{ .hi = s, .lo = e }
+
+private veltkamp_split : F64 = 134217729.0
+
+private twoProd = fun a: F64, b: F64 -> DD.
+    p = a * b
+    ca = veltkamp_split * a
+    a_hi = ca - (ca - a)
+    a_lo = a - a_hi
+    cb = veltkamp_split * b
+    b_hi = cb - (cb - b)
+    b_lo = b - b_hi
+    err = ((a_hi * b_hi - p) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo
+    DD{ .hi = p, .lo = err }
+
+private ddAdd = fun a: DD, b: DD -> DD.
+    s = twoSum a.hi b.hi
+    t = twoSum a.lo b.lo
+    c = quickTwoSum s.hi (s.lo + t.hi)
+    quickTwoSum c.hi (c.lo + t.lo)
+
+private ddMul = fun a: DD, b: DD -> DD.
+    p = twoProd a.hi b.hi
+    quickTwoSum p.hi (p.lo + a.hi * b.lo + a.lo * b.hi)
+
+;; Exact single-rounded IEEE-754 `fma` for `F32` via Boldo-Melquiond round-to-odd in `F64`.
+private fmaF32 = fun a: F32, b: F32, c: F32 -> F32.
+    ua = f32Bits a
+    ub = f32Bits b
+    uc = f32Bits c
+    when ua band f32_abs_mask > f32_exp_mask or ub band f32_abs_mask > f32_exp_mask or uc band f32_abs_mask > f32_exp_mask.
+        return qnan_f32
+    ab = F64 a * F64 b
+    cd = F64 c
+    s = ab + cd
+    when f64Bits s band f64_abs_mask >= f64_exp_mask.
+        return canonicalizeF32 (/refl/convert F32 s)
+    when s == 0.0.
+        ;; Exact cancellation preserves IEEE-754 signed zero rules.
+        return if ab == 0.0 and cd == 0.0.
+            a * b + c
+        else
+            F32 0.0
+    ts = twoSum ab cd
+    err = ts.lo
+    when err == 0.0.
+        return /refl/convert F32 s
+    su = f64Bits s
+    ;; Nudge exact F32 midpoint representations in F64 toward odd so narrowing to F32 has zero double-rounding.
+    when su band 0x1FFF_FFFF == 0x1000_0000.
+        same_sign = su band f64_sign_mask == f64Bits err band f64_sign_mask
+        if same_sign.
+            return /refl/convert F32 (f64FromBits (su + 1))
+        else
+            return /refl/convert F32 (f64FromBits (su - 1))
+    /refl/convert F32 s
+
+;; Exact single-rounded IEEE-754 `fma` for `F64` via unpacked integer significand arithmetic.
+private F64Unpack = struct {
+    .sign: Bool = false
+    .exp: I32 = 0
+    .sig: U64 = 0
+    .is_zero: Bool = false
+    .is_inf: Bool = false
+    .is_nan: Bool = false
+}
+
+private unpackF64 = fun x: F64 -> F64Unpack.
+    u = f64Bits x
+    sign = u band f64_sign_mask != 0
+    bexp = /instr/castWrap I32 ((u bshr 52) band 0x7FF)
+    frac = u band f64_mant_mask
+    when bexp == 0x7FF.
+        return F64Unpack{ .sign = sign, .is_inf = frac == 0, .is_nan = frac != 0 }
+    when bexp == 0.
+        when frac == 0.
+            return F64Unpack{ .sign = sign, .is_zero = true }
+        lz = /instr/castWrap I32 (/instr/clz U64 frac) - 11
+        return F64Unpack{
+            .sign = sign
+            .exp = -1022 - lz
+            .sig = /instr/shlWrap U64 frac (/instr/castWrap U64 lz)
+        }
+    F64Unpack{
+        .sign = sign
+        .exp = bexp - 1023
+        .sig = frac bor (U64 1 bshl 52)
+    }
+
+private packF64U128Rne = fun sign: Bool, exp_in: I32, hi_in: U128, sticky_in: Bool -> F64.
+    ;; `hi_in` is a positive integer with LSB weight `2^(exp_in)`; packs with RNE rounding.
+    when hi_in == U128 0.
+        return if sign. f64FromBits f64_sign_mask else 0.0
+    ;; Find MSB index (0..127) of `hi_in`.
+    hi64 = /instr/castWrap U64 (hi_in bshr 64)
+    lo64 = /instr/castWrap U64 hi_in
+    msb : I32 = if hi64 != 0. 127 - /instr/castWrap I32 (/instr/clz U64 hi64)
+        else 63 - /instr/castWrap I32 (/instr/clz U64 lo64)
+    val_exp = exp_in + msb
+    ;; Target binary64 significand has 53 bits (MSB at bit 52) plus 3 GRS bits at bits 2..0 (MSB at bit 55).
+    bexp = local val_exp + 1023
+    sig56 = local U64 0
+    if msb >= 55.
+        sh = /instr/castWrap U32 (msb - 55)
+        sig56 <- /instr/castWrap U64 (hi_in bshr U128 sh)
+        lost_mask = (U128 1 bshl U128 sh) - U128 1
+        when sticky_in or hi_in band lost_mask != U128 0.
+            sig56 <- sig56 bor 1
+    else
+        sh = /instr/castWrap U32 (55 - msb)
+        sig56 <- /instr/castWrap U64 (hi_in bshl U128 sh)
+        when sticky_in. sig56 <- sig56 bor 1
+
+    when bexp <= 0.
+        sh = 1 - bexp
+        if sh >= 57.
+            sig56 <- if sig56 != 0. U64 1 else U64 0
+        else
+            lm = (/instr/shlWrap U64 1 (/instr/castWrap U64 sh)) - 1
+            st : U64 = if sig56 band lm != 0. 1 else 0
+            sig56 <- (/instr/shrWrap U64 sig56 (/instr/castWrap U64 sh)) bor st
+        bexp <- 0
+
+    grs = sig56 band 7
+    mant = local sig56 bshr 3
+    when grs > 4 or (grs == 4 and mant band 1 != 0).
+        mant <- mant + 1
+    if bexp == 0.
+        when mant >= U64 1 bshl 52. bexp <- 1
+    else when mant >= U64 1 bshl 53.
+        mant <- mant bshr 1
+        bexp <- bexp + 1
+    sbit = if sign. f64_sign_mask else U64 0
+    when bexp >= 0x7FF.
+        return f64FromBits (sbit bor f64_exp_mask)
+    f64FromBits (sbit bor (/instr/castWrap U64 bexp bshl 52) bor (mant band f64_mant_mask))
+
+private fmaF64 = fun a: F64, b: F64, c: F64 -> F64.
+    ua = unpackF64 a
+    ub = unpackF64 b
+    uc = unpackF64 c
+    when ua.is_nan or ub.is_nan or uc.is_nan. return qnan_f64
+    p_sign = ua.sign != ub.sign
+    when ua.is_inf or ub.is_inf.
+        when ua.is_zero or ub.is_zero. return qnan_f64
+        when uc.is_inf and uc.sign != p_sign. return qnan_f64
+        return f64FromBits ((if p_sign. f64_sign_mask else U64 0) bor f64_exp_mask)
+    when uc.is_inf. return c
+    when ua.is_zero or ub.is_zero.
+        when uc.is_zero.
+            return if p_sign and uc.sign. f64FromBits f64_sign_mask else 0.0
+        return c
+    when uc.is_zero.
+        return a * b
+
+    ;; Exact 106-bit product `p_sig = ua.sig * ub.sig` with LSB weight `2^p_lsb_exp`.
+    p_sig = U128 ua.sig * U128 ub.sig
+    p_lsb_exp = ua.exp + ub.exp - 104
+    ;; `c_sig = uc.sig` has LSB weight `2^c_lsb_exp`.
+    c_sig = U128 uc.sig
+    c_lsb_exp = uc.exp - 52
+
+    ;; Align the two magnitudes in a 128-bit window with exact sticky tracking.
+    ;; `p_sig` uses at most 106 bits (MSB at 104 or 105); `c_sig` uses 53 bits (MSB at 52).
+    p_msb : I32 = if p_sig >= U128 1 bshl 105. 105 else 104
+    p_top_exp = p_lsb_exp + p_msb
+    c_top_exp = uc.exp
+
+    ;; If one operand dominates by more than 120 bits, only its sign + 1 sticky bit affects the result.
+    when p_top_exp > c_top_exp + 120.
+        if p_sign == uc.sign.
+            return packF64U128Rne p_sign p_lsb_exp p_sig true
+        else
+            ;; Subtract 1 ULP-below-sticky: scale p_sig left by 2 bits, subtract 1, set sticky.
+            return packF64U128Rne p_sign (p_lsb_exp - 2) ((p_sig bshl 2) - U128 1) true
+    when c_top_exp > p_top_exp + 120.
+        if p_sign == uc.sign.
+            return packF64U128Rne uc.sign (c_lsb_exp - 60) (c_sig bshl 60) true
+        else
+            return packF64U128Rne uc.sign (c_lsb_exp - 60) ((c_sig bshl 60) - U128 1) true
+
+    ;; Both magnitudes lie within 120 bits of each other: align in 256-bit exact integer `U256`!
+    min_exp = if p_lsb_exp < c_lsb_exp. p_lsb_exp else c_lsb_exp
+    p256 = U256 p_sig bshl /instr/castWrap U256 (p_lsb_exp - min_exp)
+    c256 = U256 c_sig bshl /instr/castWrap U256 (c_lsb_exp - min_exp)
+
+    res_sign = local p_sign
+    res256 = local U256 0
+    if p_sign == uc.sign.
+        res256 <- p256 + c256
+    else if p256 >= c256.
+        res256 <- p256 - c256
+        when res256 == U256 0. return 0.0
+    else
+        res_sign <- uc.sign
+        res256 <- c256 - p256
+
+    ;; Compress `res256` into top 120 bits in `U128` + exact sticky bit.
+    w3 = /instr/castWrap U64 (res256 bshr 192)
+    w2 = /instr/castWrap U64 (res256 bshr 128)
+    w1 = /instr/castWrap U64 (res256 bshr 64)
+    w0 = /instr/castWrap U64 res256
+    msb256 : I32 = if w3 != 0. 255 - /instr/castWrap I32 (/instr/clz U64 w3)
+        else if w2 != 0. 191 - /instr/castWrap I32 (/instr/clz U64 w2)
+        else if w1 != 0. 127 - /instr/castWrap I32 (/instr/clz U64 w1)
+        else 63 - /instr/castWrap I32 (/instr/clz U64 w0)
+    if msb256 <= 120.
+        packF64U128Rne res_sign min_exp (/instr/castWrap U128 res256) false
+    else
+        sh = msb256 - 120
+        sh_u = /instr/castWrap U256 sh
+        top121 = /instr/castWrap U128 (res256 bshr sh_u)
+        lmask = (U256 1 bshl sh_u) - U256 1
+        st = res256 band lmask != U256 0
+        packF64U128Rne res_sign (min_exp + sh) top121 st
+
+;; 3-stage Cody-Waite & 22-word Payne-Hanek exact trigonometric range reduction for `F64`.
+private pio2_1 : F64 = f64FromBits 0x3FF9_21FB_5440_0000
+private pio2_2 : F64 = f64FromBits 0x3DD0_B461_1A60_0000
+private pio2_3 : F64 = f64FromBits 0x3BA3_198A_2E03_7073
+private inv_pio2_f64 : F64 = f64FromBits 0x3FE4_5F30_6DC9_C883
+private pio2_hi : F64 = f64FromBits 0x3FF9_21FB_5444_2D18
+private pio2_lo : F64 = f64FromBits 0x3C91_A626_3314_5C07
+private pio4_hi : F64 = f64FromBits 0x3FE9_21FB_5444_2D18
+private pio4_lo : F64 = f64FromBits 0x3C81_A626_3314_5C07
+
+;; Fractional words of `2 / pi` padded with one leading zero word and three trailing zeros
+;; so `b = biased_exp - 1013` indexes cleanly across the full IEEE-754 `F64` exponent range.
+private two_over_pi_words : array 26 U64 = [
+    0x0000_0000_0000_0000
+    0xA2F9_836E_4E44_1529
+    0xFC27_57D1_F534_DDC0
+    0xDB62_9599_3C43_9041
+    0xFE51_63AB_DEBB_C561
+    0xB724_6E3A_424D_D2E0
+    0x0649_2EEA_09D1_921C
+    0xFE1D_EB1C_B129_A73E
+    0xE882_35F5_2EBB_4484
+    0xE99C_7026_B45F_7E41
+    0x3991_D639_8353_39F4
+    0x9C84_5F8B_BDF9_283B
+    0x1FF8_97FF_DE05_980F
+    0xEF2F_118B_5A0A_6D1F
+    0x6D36_7ECF_27CB_09B7
+    0x4F46_3F66_9E5F_EA2D
+    0x7527_BAC7_EBE5_F17B
+    0x3D07_39F7_8A52_92EA
+    0x6BFB_5FB1_1F8D_5D08
+    0x5603_3046_FC7B_6BAB
+    0xF0CF_BC20_9AF4_361D
+    0xA9E3_9161_5EE6_1B08
+    0x6599_855F_14A0_6840
+    0x0000_0000_0000_0000
+    0x0000_0000_0000_0000
+    0x0000_0000_0000_0000
+]
+
+private TrigRed = struct {
+    .q: U32 = 0
+    .hi: F64 = 0.0
+    .lo: F64 = 0.0
+}
+
+private payneHanekWord = fun idx: USize, bit_off: U32 -> U64.
+    when bit_off == 0. return two_over_pi_words[idx]
+    lo_part = /instr/shlWrap U64 two_over_pi_words[idx] (U64 bit_off)
+    hi_part = /instr/shrWrap U64 two_over_pi_words[idx + 1] (U64 (64 - bit_off))
+    lo_part bor hi_part
+
+private payneHanekReduce = fun x: F64 -> TrigRed.
+    u = f64Bits x
+    is_neg = u band f64_sign_mask != 0
+    bexp = /instr/castWrap U32 ((u bshr 52) band 0x7FF)
+    m = (u band f64_mant_mask) bor (U64 1 bshl 52)
+    b = bexp - 1013
+    wi = USize (b bshr 6)
+    bo = b band 63
+    c2 = payneHanekWord wi bo
+    c1 = payneHanekWord (wi + 1) bo
+    c0 = payneHanekWord (wi + 2) bo
+
+    m128 = U128 m
+    p0 = m128 * U128 c0
+    p1 = m128 * U128 c1 + (p0 bshr 64)
+    p2_full = m128 * U128 c2 + (p1 bshr 64)
+    w2 = /instr/castWrap U64 p2_full
+    w1 = /instr/castWrap U64 p1
+    w0 = /instr/castWrap U64 p0
+
+    q = local /instr/castWrap U32 (w2 bshr 62)
+    f_hi_u = local ((w2 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w1 bshr 62)
+    f_lo_u = local ((w1 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w0 bshr 62)
+    f128 = local (U128 f_hi_u bshl 64) bor U128 f_lo_u
+    neg_frac = local false
+    when f_hi_u band f64_sign_mask != 0.
+        q <- (q + 1) band 3
+        neg_frac <- true
+        f128 <- /instr/negWrap U128 f128
+    when f128 == U128 0.
+        q_out = if is_neg. (4 - q) band 3 else q
+        return TrigRed{ .q = q_out, .hi = 0.0, .lo = 0.0 }
+
+    fh = /instr/castWrap U64 (f128 bshr 64)
+    fl = /instr/castWrap U64 f128
+    bl : I32 = if fh != 0. 128 - /instr/castWrap I32 (/instr/clz U64 fh)
+        else 64 - /instr/castWrap I32 (/instr/clz U64 fl)
+    top53 = local U64 0
+    rem = local U128 0
+    if bl >= 53.
+        sh = /instr/castWrap U128 (bl - 53)
+        top53 <- /instr/castWrap U64 (f128 bshr sh)
+        rem <- f128 - (U128 top53 bshl sh)
+    else
+        sh = /instr/castWrap U128 (53 - bl)
+        top53 <- /instr/castWrap U64 (f128 bshl sh)
+        rem <- U128 0
+    f_hi = ldexpF64 (/instr/intToFloat F64 top53) (bl - 128 - 53)
+    rem_hi = /instr/castWrap U64 (rem bshr 64)
+    rem_lo = /instr/castWrap U64 rem
+    f_lo = if rem == U128 0. 0.0
+        else if rem_hi != 0. ldexpF64 (/instr/intToFloat F64 rem_hi) (-64)
+        else ldexpF64 (/instr/intToFloat F64 rem_lo) (-128)
+
+    r_dd = ddMul DD{ .hi = f_hi, .lo = f_lo } DD{ .hi = pio2_hi, .lo = pio2_lo }
+    sign_flip = neg_frac != is_neg
+    r_hi = if sign_flip. -r_dd.hi else r_dd.hi
+    r_lo = if sign_flip. -r_dd.lo else r_dd.lo
+    q_final = if is_neg. (4 - q) band 3 else q
+    TrigRed{ .q = q_final, .hi = r_hi, .lo = r_lo }
+
+private trigReduceF64 = fun x: F64 -> TrigRed.
+    ax = /instr/abs F64 x
+    when ax <= pio4_hi.
+        return TrigRed{ .q = 0, .hi = x, .lo = 0.0 }
+    ;; 3-stage Cody-Waite reduction is exact to >90 bits for `|x| < 2^25`.
+    when ax < 33554432.0.
+        n_f = roundF64 (x * inv_pio2_f64)
+        n_i = /instr/floatToInt I64 n_f
+        t1 = x - n_f * pio2_1
+        w = n_f * pio2_2
+        r_hi = t1 - w
+        r_lo = (t1 - r_hi) - w - n_f * pio2_3
+        s = quickTwoSum r_hi r_lo
+        return TrigRed{ .q = /instr/castWrap U32 n_i band 3, .hi = s.hi, .lo = s.lo }
+    payneHanekReduce x
+
+;; FDLIBM-grade compensated minimax kernels on `[-pi/4, pi/4]`.
+private sin_s1 : F64 = f64FromBits 0xBFC5_5555_5555_5549
+private sin_s2 : F64 = f64FromBits 0x3F81_1111_1110_F8A6
+private sin_s3 : F64 = f64FromBits 0xBF2A_01A0_19C1_61D5
+private sin_s4 : F64 = f64FromBits 0x3EC7_1DE3_57B1_FE7D
+private sin_s5 : F64 = f64FromBits 0xBE5A_E5E6_8A2B_9CEB
+private sin_s6 : F64 = f64FromBits 0x3DE5_D93A_5ACF_D57C
+
+private cos_c1 : F64 = f64FromBits 0x3FA5_5555_5555_554C
+private cos_c2 : F64 = f64FromBits 0xBF56_C16C_16C1_5177
+private cos_c3 : F64 = f64FromBits 0x3EFA_01A0_19CB_1590
+private cos_c4 : F64 = f64FromBits 0xBE92_7E4F_809C_52AD
+private cos_c5 : F64 = f64FromBits 0x3E21_EE9E_BDB4_B1C4
+private cos_c6 : F64 = f64FromBits 0xBDA8_FAE9_BE88_38D4
+
+private kSinF64 = fun x: F64, y: F64 -> F64.
+    z = x * x
+    v = z * x
+    r = sin_s2 + z * (sin_s3 + z * (sin_s4 + z * (sin_s5 + z * sin_s6)))
+    x - ((z * (0.5 * y - v * r) - y) - v * sin_s1)
+
+private kCosF64 = fun x: F64, y: F64 -> F64.
+    z = x * x
+    r = z * (cos_c1 + z * (cos_c2 + z * (cos_c3 + z * (cos_c4 + z * (cos_c5 + z * cos_c6)))))
+    hz = 0.5 * z
+    w = 1.0 - hz
+    w + (((1.0 - w) - hz) + (z * r - x * y))
+
+private sinF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    tr = trigReduceF64 x
+    match tr.q.
+        0 => kSinF64 tr.hi tr.lo
+        1 => kCosF64 tr.hi tr.lo
+        2 => -(kSinF64 tr.hi tr.lo)
+        _ => -(kCosF64 tr.hi tr.lo)
+
+private cosF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask. return qnan_f64
+    when au == 0. return 1.0
+    tr = trigReduceF64 x
+    match tr.q.
+        0 => kCosF64 tr.hi tr.lo
+        1 => -(kSinF64 tr.hi tr.lo)
+        2 => -(kCosF64 tr.hi tr.lo)
+        _ => kSinF64 tr.hi tr.lo
+
+private tanF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    tr = trigReduceF64 x
+    s = kSinF64 tr.hi tr.lo
+    c = kCosF64 tr.hi tr.lo
+    if tr.q band 1 == 0. s / c else (-c) / s
+
+;;; Simultaneous sine and cosine pair returned by `sincos`.
+public SinCos = fun T: Type -> Type.
+    struct {
+        ;;; Sine component `sin(x)`.
+        .sin: T
+        ;;; Cosine component `cos(x)`.
+        .cos: T
+    }
+
+private sincosF64 = fun x: F64 -> SinCos F64.
+    au = f64Bits x band f64_abs_mask
+    when au >= f64_exp_mask.
+        return (SinCos F64){ .sin = qnan_f64, .cos = qnan_f64 }
+    when au == 0.
+        return (SinCos F64){ .sin = x, .cos = 1.0 }
+    tr = trigReduceF64 x
+    ks = kSinF64 tr.hi tr.lo
+    kc = kCosF64 tr.hi tr.lo
+    match tr.q.
+        0 => (SinCos F64){ .sin = ks, .cos = kc }
+        1 => (SinCos F64){ .sin = kc, .cos = -ks }
+        2 => (SinCos F64){ .sin = -ks, .cos = -kc }
+        _ => (SinCos F64){ .sin = -kc, .cos = ks }
+
+private sinF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (sinF64 (F64 x))
+
+private cosF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask. return qnan_f32
+    when au == 0. return F32 1.0
+    /refl/convert F32 (cosF64 (F64 x))
+
+private tanF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (tanF64 (F64 x))
+
+private sincosF32 = fun x: F32 -> SinCos F32.
+    au = f32Bits x band f32_abs_mask
+    when au >= f32_exp_mask.
+        return (SinCos F32){ .sin = qnan_f32, .cos = qnan_f32 }
+    when au == 0.
+        return (SinCos F32){ .sin = x, .cos = F32 1.0 }
+    sc = sincosF64 (F64 x)
+    (SinCos F32){ .sin = /refl/convert F32 sc.sin, .cos = /refl/convert F32 sc.cos }
+
+;; Inverse trigonometry (`atan`, `atan2`, `asin`, `acos`) via FDLIBM 5-interval reduction & rational minimax.
+private atan_hi0 : F64 = f64FromBits 0x3FDD_AC67_0561_BB4F
+private atan_lo0 : F64 = f64FromBits 0x3C7A_2B7F_222F_65E2
+private atan_hi1 : F64 = pio4_hi
+private atan_lo1 : F64 = pio4_lo
+private atan_hi2 : F64 = f64FromBits 0x3FEF_730B_D281_F69B
+private atan_lo2 : F64 = f64FromBits 0x3C70_0788_7AF0_CBBD
+private atan_hi3 : F64 = pio2_hi
+private atan_lo3 : F64 = pio2_lo
+
+private at0 : F64 = f64FromBits 0x3FD5_5555_5555_550D
+private at1 : F64 = f64FromBits 0xBFC9_9999_9998_EBC4
+private at2 : F64 = f64FromBits 0x3FC2_4924_9200_83FF
+private at3 : F64 = f64FromBits 0xBFBC_71C6_FE23_1671
+private at4 : F64 = f64FromBits 0x3FB7_45CD_C54C_206E
+private at5 : F64 = f64FromBits 0xBFB3_B0F2_AF74_9A6D
+private at6 : F64 = f64FromBits 0x3FB1_0D66_A0D0_3D51
+private at7 : F64 = f64FromBits 0xBFAD_DE2D_52DE_FD9A
+private at8 : F64 = f64FromBits 0x3FA9_7B4B_2476_0DEB
+private at9 : F64 = f64FromBits 0xBFA2_B444_2C6A_6C2F
+private at10 : F64 = f64FromBits 0x3F90_AD3A_E322_DA11
+
+private atanF64 = fun x_in: F64 -> F64.
+    u = f64Bits x_in
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x_in
+    neg = u band f64_sign_mask != 0
+    when au >= 0x4410_0000_0000_0000.
+        ;; `|x| >= 2^66` saturates to `±pi/2`.
+        return if neg. -pio2_hi else pio2_hi
+    ax = /instr/abs F64 x_in
+    x = local ax
+    id = local I32 -1
+    when ax >= 0.4375.
+        if ax < 0.6875.
+            id <- 0
+            x <- (2.0 * ax - 1.0) / (2.0 + ax)
+        else if ax < 1.1875.
+            id <- 1
+            x <- (ax - 1.0) / (ax + 1.0)
+        else if ax < 2.4375.
+            id <- 2
+            x <- (ax - 1.5) / (1.0 + 1.5 * ax)
+        else
+            id <- 3
+            x <- -1.0 / ax
+    z = x * x
+    w = z * z
+    s1 = z * (at0 + w * (at2 + w * (at4 + w * (at6 + w * (at8 + w * at10)))))
+    s2 = w * (at1 + w * (at3 + w * (at5 + w * (at7 + w * at9))))
+    res = if id < 0.
+        x - x * (s1 + s2)
+    else
+        hi = if id == 0. atan_hi0 else if id == 1. atan_hi1 else if id == 2. atan_hi2 else atan_hi3
+        lo = if id == 0. atan_lo0 else if id == 1. atan_lo1 else if id == 2. atan_lo2 else atan_lo3
+        hi - ((x * (s1 + s2) - lo) - x)
+    if neg. -res else res
+
+private atanF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (atanF64 (F64 x))
+
+private pi_f64 : F64 = f64FromBits 0x4009_21FB_5444_2D18
+private pi_lo_f64 : F64 = f64FromBits 0x3CA1_A626_3314_5C07
+
+private atan2F64 = fun y: F64, x: F64 -> F64.
+    uy = f64Bits y
+    ux = f64Bits x
+    ay = uy band f64_abs_mask
+    ax = ux band f64_abs_mask
+    when ay > f64_exp_mask or ax > f64_exp_mask. return qnan_f64
+    y_neg = uy band f64_sign_mask != 0
+    x_neg = ux band f64_sign_mask != 0
+    when ay == 0.
+        when x_neg. return if y_neg. -pi_f64 else pi_f64
+        return y
+    when ax == 0.
+        return if y_neg. -pio2_hi else pio2_hi
+    when ay == f64_exp_mask and ax == f64_exp_mask.
+        v = if x_neg. 3.0 * pio4_hi else pio4_hi
+        return if y_neg. -v else v
+    when ay == f64_exp_mask.
+        return if y_neg. -pio2_hi else pio2_hi
+    when ax == f64_exp_mask.
+        when x_neg. return if y_neg. -pi_f64 else pi_f64
+        return if y_neg. f64FromBits f64_sign_mask else 0.0
+    z = atanF64 (/instr/abs F64 (y / x))
+    if x_neg.
+        r = pi_f64 - (z - pi_lo_f64)
+        if y_neg. -r else r
+    else
+        if y_neg. -z else z
+
+private atan2F32 = fun y: F32, x: F32 -> F32.
+    uy = f32Bits y
+    ux = f32Bits x
+    when uy band f32_abs_mask > f32_exp_mask or ux band f32_abs_mask > f32_exp_mask.
+        return qnan_f32
+    /refl/convert F32 (atan2F64 (F64 y) (F64 x))
+
+private asin_p0 : F64 = f64FromBits 0x3FC5_5555_5555_5555
+private asin_p1 : F64 = f64FromBits 0xBFD4_D612_03EB_6F7D
+private asin_p2 : F64 = f64FromBits 0x3FC9_C155_0E88_4455
+private asin_p3 : F64 = f64FromBits 0xBFA4_8228_B568_8F3B
+private asin_p4 : F64 = f64FromBits 0x3F49_EFE0_7501_B288
+private asin_p5 : F64 = f64FromBits 0x3F02_3DE1_0DFD_F709
+private asin_q1 : F64 = f64FromBits 0xC003_3A27_1C8A_2D4B
+private asin_q2 : F64 = f64FromBits 0x4000_2AE5_9C59_8AC8
+private asin_q3 : F64 = f64FromBits 0xBFE6_066C_1B8D_0159
+private asin_q4 : F64 = f64FromBits 0x3FB3_B8C5_B12E_9282
+
+private asinRational = fun t: F64 -> F64.
+    p = t * (asin_p0 + t * (asin_p1 + t * (asin_p2 + t * (asin_p3 + t * (asin_p4 + t * asin_p5)))))
+    q = 1.0 + t * (asin_q1 + t * (asin_q2 + t * (asin_q3 + t * asin_q4)))
+    p / q
+
+private asinF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    ax = /instr/abs F64 x
+    when ax > 1.0. return qnan_f64
+    when ax == 1.0. return copysignF64 pio2_hi x
+    when ax < 0.5.
+        return x + x * asinRational (x * x)
+    ;; Half-angle reduction for `0.5 <= |x| < 1.0`.
+    t = 0.5 * (1.0 - ax)
+    s = sqrtF64 t
+    r = asinRational t
+    ;; Split `s` to preserve hi/lo precision near `|x| = 1`.
+    w = f64FromBits (f64Bits s band 0xFFFF_FFFF_0000_0000)
+    c = (t - w * w) / (s + w)
+    p = 2.0 * s * r - (pio2_lo - 2.0 * c)
+    q = pio4_hi - 2.0 * w
+    res = pio4_hi - (p - q)
+    if u band f64_sign_mask != 0. -res else res
+
+private acosF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    ax = /instr/abs F64 x
+    when ax > 1.0. return qnan_f64
+    when ax == 1.0.
+        return if u band f64_sign_mask != 0. pi_f64 else 0.0
+    when ax < 0.5.
+        r = x * asinRational (x * x)
+        return pio2_hi - (x - (pio2_lo - r))
+    when u band f64_sign_mask != 0.
+        t = 0.5 * (1.0 + x)
+        s = sqrtF64 t
+        r = asinRational t
+        w = s * r - pio2_lo
+        return pi_f64 - 2.0 * (s + w)
+    t = 0.5 * (1.0 - x)
+    s = sqrtF64 t
+    w = f64FromBits (f64Bits s band 0xFFFF_FFFF_0000_0000)
+    c = (t - w * w) / (s + w)
+    r = asinRational t
+    p = s * r + c
+    2.0 * (w + p)
+
+private asinF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (asinF64 (F64 x))
+
+private acosF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (acosF64 (F64 x))
+
+;; Exponentials (`exp`, `exp2`, `expm1`) via FDLIBM Padé rational kernel.
+private ln2_hi : F64 = f64FromBits 0x3FE6_2E42_FEE0_0000
+private ln2_lo : F64 = f64FromBits 0x3DEA_39EF_3579_3C76
+private ln2_exact_hi : F64 = f64FromBits 0x3FE6_2E42_FEFA_39EF
+private ln2_exact_lo : F64 = f64FromBits 0x3C7A_BC9E_3B39_803F
+private inv_ln2_hi : F64 = f64FromBits 0x3FF7_1547_652B_82FE
+private inv_ln2_lo : F64 = f64FromBits 0x3C77_77D0_FFDA_0D24
+private inv_ln10_hi : F64 = f64FromBits 0x3FDB_CB7B_1526_E50E
+private inv_ln10_lo : F64 = f64FromBits 0x3C69_5355_BAAA_FAD3
+
+private exp_p1 : F64 = f64FromBits 0x3FC5_5555_5555_553E
+private exp_p2 : F64 = f64FromBits 0xBF66_C16C_16BE_BD93
+private exp_p3 : F64 = f64FromBits 0x3F11_566A_AF25_DE2C
+private exp_p4 : F64 = f64FromBits 0xBEBB_BD41_C5D2_6BF1
+private exp_p5 : F64 = f64FromBits 0x3E66_3769_72BE_A4D0
+
+private kExpF64 = fun hi: F64, lo: F64 -> F64.
+    r = hi - lo
+    t = r * r
+    c = r - t * (exp_p1 + t * (exp_p2 + t * (exp_p3 + t * (exp_p4 + t * exp_p5))))
+    1.0 - ((lo - (r * c) / (2.0 - c)) - hi)
+
+private expF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return 1.0
+    when x >= 709.782712893384. return f64FromBits f64_exp_mask
+    when x <= -745.1332191019412. return 0.0
+    k_f = roundF64 (x * inv_ln2_hi)
+    k = /instr/floatToInt I32 k_f
+    hi = x - k_f * ln2_hi
+    lo = k_f * ln2_lo
+    ldexpF64 (kExpF64 hi lo) k
+
+private exp2F64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return 1.0
+    when x >= 1024.0. return f64FromBits f64_exp_mask
+    when x <= -1075.0. return 0.0
+    k_f = roundF64 x
+    k = /instr/floatToInt I32 k_f
+    f = x - k_f
+    when f == 0.0. return ldexpF64 1.0 k
+    p = ddMul DD{ .hi = f, .lo = 0.0 } DD{ .hi = ln2_exact_hi, .lo = ln2_exact_lo }
+    ldexpF64 (kExpF64 p.hi (-p.lo)) k
+
+private expm1F64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    when x >= 709.782712893384. return f64FromBits f64_exp_mask
+    when x < -37.0. return -1.0
+    when /instr/abs F64 x < 0.34657359027997264.
+        t = x * x
+        c = x - t * (exp_p1 + t * (exp_p2 + t * (exp_p3 + t * (exp_p4 + t * exp_p5))))
+        return x + (x * c) / (2.0 - c)
+    k_f = roundF64 (x * inv_ln2_hi)
+    k = /instr/floatToInt I32 k_f
+    hi = x - k_f * ln2_hi
+    lo = k_f * ln2_lo
+    r = hi - lo
+    t = r * r
+    c = r - t * (exp_p1 + t * (exp_p2 + t * (exp_p3 + t * (exp_p4 + t * exp_p5))))
+    y = hi - (lo - (r * c) / (2.0 - c))
+    if k == 0. y
+    else if k >= 56. ldexpF64 (1.0 + y) k - 1.0
+    else if k > 0.
+        ;; Exact `2^k * (1 + y) - 1 = 2^k * (y + (1 - 2^-k))`.
+        ldexpF64 (y + (1.0 - ldexpF64 1.0 (-k))) k
+    else
+        ldexpF64 (1.0 + y) k - 1.0
+
+private expF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return F32 1.0
+    /refl/convert F32 (expF64 (F64 x))
+
+private exp2F32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return F32 1.0
+    /refl/convert F32 (exp2F64 (F64 x))
+
+private expm1F32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (expm1F64 (F64 x))
+
+;; Logarithms (`log`, `log2`, `log10`, `log1p`) via FDLIBM degree-14 minimax kernel.
+private lg1 : F64 = f64FromBits 0x3FE5_5555_5555_5593
+private lg2 : F64 = f64FromBits 0x3FD9_9999_9997_FA04
+private lg3 : F64 = f64FromBits 0x3FD2_4924_9422_9359
+private lg4 : F64 = f64FromBits 0x3FCC_71C5_1D8E_78AF
+private lg5 : F64 = f64FromBits 0x3FC7_4664_96CB_03DE
+private lg6 : F64 = f64FromBits 0x3FC3_9A09_D078_C69F
+private lg7 : F64 = f64FromBits 0x3FC2_F112_DF3E_5244
+private sqrt1_2_f64 : F64 = f64FromBits 0x3FE6_A09E_667F_3BCD
+
+private logDD = fun x: F64 -> DD.
+    ;; Caller guarantees `x > 0` and finite.
+    fr = frexpF64 x
+    m = local fr.mantissa
+    k = local fr.exp
+    when m < sqrt1_2_f64.
+        m <- m * 2.0
+        k <- k - 1
+    f_val = m - 1.0
+    s = f_val / (2.0 + f_val)
+    z = s * s
+    w = z * z
+    t1 = w * (lg2 + w * (lg4 + w * lg6))
+    t2 = z * (lg1 + w * (lg3 + w * (lg5 + w * lg7)))
+    r_poly = t2 + t1
+    hfsq_dd = twoProd (0.5 * f_val) f_val
+    ;; `ln(m) = f_val - hfsq_dd + s * (hfsq_dd.hi + r_poly)`
+    base_dd = twoSum f_val (-hfsq_dd.hi)
+    ln_m = ddAdd base_dd DD{ .hi = s * (hfsq_dd.hi + r_poly) - hfsq_dd.lo, .lo = 0.0 }
+    kf = /instr/intToFloat F64 k
+    k_ln2 = ddMul DD{ .hi = kf, .lo = 0.0 } DD{ .hi = ln2_exact_hi, .lo = ln2_exact_lo }
+    ddAdd k_ln2 ln_m
+
+private logF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return f64FromBits (f64_sign_mask bor f64_exp_mask)
+    when u band f64_sign_mask != 0. return qnan_f64
+    when au == f64_exp_mask. return x
+    when x == 1.0. return 0.0
+    d = logDD x
+    d.hi + d.lo
+
+private log2F64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return f64FromBits (f64_sign_mask bor f64_exp_mask)
+    when u band f64_sign_mask != 0. return qnan_f64
+    when au == f64_exp_mask. return x
+    when x == 1.0. return 0.0
+    ;; Fast exact path for pure powers of two.
+    fr = frexpF64 x
+    when fr.mantissa == 0.5. return /instr/intToFloat F64 (fr.exp - 1)
+    d = ddMul (logDD x) DD{ .hi = inv_ln2_hi, .lo = inv_ln2_lo }
+    d.hi + d.lo
+
+private log10F64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return f64FromBits (f64_sign_mask bor f64_exp_mask)
+    when u band f64_sign_mask != 0. return qnan_f64
+    when au == f64_exp_mask. return x
+    when x == 1.0. return 0.0
+    d = ddMul (logDD x) DD{ .hi = inv_ln10_hi, .lo = inv_ln10_lo }
+    d.hi + d.lo
+
+private log1pF64 = fun x: F64 -> F64.
+    u = f64Bits x
+    au = u band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    when x == -1.0. return f64FromBits (f64_sign_mask bor f64_exp_mask)
+    when x < -1.0. return qnan_f64
+    when au == f64_exp_mask. return x
+    when /instr/abs F64 x < 0.2928932188134524.
+        s = x / (2.0 + x)
+        z = s * s
+        w = z * z
+        t1 = w * (lg2 + w * (lg4 + w * lg6))
+        t2 = z * (lg1 + w * (lg3 + w * (lg5 + w * lg7)))
+        hfsq = 0.5 * x * x
+        return x - (hfsq - s * (hfsq + t2 + t1))
+    ;; For larger `x`, apply Kahan correction `c = x - ((1 + x) - 1)` when `1 + x` does not overflow.
+    when x >= f64FromBits 0x4350_0000_0000_0000. return logF64 x
+    v = 1.0 + x
+    c = if /instr/abs F64 x < 1.0. x - (v - 1.0) else 1.0 - (v - x)
+    d = logDD v
+    d.hi + (d.lo + c / v)
+
+private logF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (logF64 (F64 x))
+
+private log2F32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (log2F64 (F64 x))
+
+private log10F32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (log10F64 (F64 x))
+
+private log1pF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (log1pF64 (F64 x))
+
+;; Power (`pow`), cube root (`cbrt`), `hypot`, and hyperbolics (`sinh`, `cosh`, `tanh`).
+private f64IsOddInt = fun y: F64 -> Bool.
+    ay = f64Bits y band f64_abs_mask
+    when ay >= 0x4340_0000_0000_0000 or ay == 0. return false
+    when truncF64 y != y. return false
+    truncF64 (y * 0.5) * 2.0 != y
+
+private powF64 = fun x_in: F64, y: F64 -> F64.
+    ux = f64Bits x_in
+    uy = f64Bits y
+    ax = ux band f64_abs_mask
+    ay = uy band f64_abs_mask
+    ;; IEEE-754 / C99 Annex F special cases.
+    when ay == 0. return 1.0
+    when x_in == 1.0. return 1.0
+    when ax > f64_exp_mask or ay > f64_exp_mask. return qnan_f64
+    x_neg = ux band f64_sign_mask != 0
+    y_neg = uy band f64_sign_mask != 0
+    y_is_inf = ay == f64_exp_mask
+    x_is_inf = ax == f64_exp_mask
+    y_is_int = not y_is_inf and truncF64 y == y
+    y_is_odd = y_is_int and f64IsOddInt y
+    pos_inf = f64FromBits f64_exp_mask
+    neg_inf = f64FromBits (f64_sign_mask bor f64_exp_mask)
+    neg_zero = f64FromBits f64_sign_mask
+
+    when ax == 0.
+        when y_neg.
+            return if x_neg and y_is_odd. neg_inf else pos_inf
+        return if x_neg and y_is_odd. neg_zero else 0.0
+    when y_is_inf.
+        when x_in == -1.0. return 1.0
+        abs_x = /instr/abs F64 x_in
+        when abs_x > 1.0.
+            return if y_neg. 0.0 else pos_inf
+        return if y_neg. pos_inf else 0.0
+    when x_is_inf.
+        when y_neg.
+            return if x_neg and y_is_odd. neg_zero else 0.0
+        return if x_neg and y_is_odd. neg_inf else pos_inf
+
+    neg_res = local false
+    x = local x_in
+    when x_neg.
+        unless y_is_int. return qnan_f64
+        neg_res <- y_is_odd
+        x <- -x
+
+    ;; Double-double `exp2(y * log2(x))` maintains ~95-bit intermediate precision for <1 ULP accuracy.
+    log2_x = ddMul (logDD x) DD{ .hi = inv_ln2_hi, .lo = inv_ln2_lo }
+    prod = ddMul DD{ .hi = y, .lo = 0.0 } log2_x
+    when prod.hi >= 1024.0.
+        return if neg_res. neg_inf else pos_inf
+    when prod.hi <= -1075.0.
+        return if neg_res. neg_zero else 0.0
+    k_f = roundF64 prod.hi
+    k = /instr/floatToInt I32 k_f
+    frac = ddAdd prod DD{ .hi = -k_f, .lo = 0.0 }
+    r = ddMul frac DD{ .hi = ln2_exact_hi, .lo = ln2_exact_lo }
+    mag = ldexpF64 (kExpF64 r.hi (-r.lo)) k
+    if neg_res. -mag else mag
+
+private powF32 = fun x: F32, y: F32 -> F32.
+    ux = f32Bits x
+    uy = f32Bits y
+    when uy band f32_abs_mask == 0. return F32 1.0
+    when x == F32 1.0. return F32 1.0
+    when ux band f32_abs_mask > f32_exp_mask or uy band f32_abs_mask > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (powF64 (F64 x) (F64 y))
+
+private cbrtF64 = fun x_in: F64 -> F64.
+    u = f64Bits x_in
+    au = u band f64_abs_mask
+    when au == 0 or au >= f64_exp_mask. return canonicalizeF64 x_in
+    neg = u band f64_sign_mask != 0
+    ax = local /instr/abs F64 x_in
+    scale_back = local I32 0
+    when au < 0x0010_0000_0000_0000.
+        ax <- ax * f64FromBits 0x4350_0000_0000_0000
+        scale_back <- -18
+    ;; Bit-level initial cube-root estimate accurate to ~5 bits, refined by 3 Halley iterations.
+    hi32 = /instr/castWrap U32 (f64Bits ax bshr 32)
+    est_hi = hi32 / 3 + 0x2A9F_7893
+    y = local f64FromBits (U64 est_hi bshl 32)
+    i = local U32 0
+    while i < 3.
+        y3 = y * y * y
+        y <- y * ((y3 + 2.0 * ax) / (2.0 * y3 + ax))
+        i <- i + 1
+    ;; Final Newton step with exact `twoProd(y, y)` to lock down the last bit.
+    yy = twoProd y y
+    r = (ax - yy.hi * y - yy.lo * y) / (3.0 * yy.hi)
+    res = ldexpF64 (y + r) scale_back
+    if neg. -res else res
+
+private cbrtF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au == 0 or au >= f32_exp_mask. return canonicalizeF32 x
+    /refl/convert F32 (cbrtF64 (F64 x))
+
+private hypotF64 = fun x: F64, y: F64 -> F64.
+    ux = f64Bits x band f64_abs_mask
+    uy = f64Bits y band f64_abs_mask
+    when ux == f64_exp_mask or uy == f64_exp_mask. return f64FromBits f64_exp_mask
+    when ux > f64_exp_mask or uy > f64_exp_mask. return qnan_f64
+    a = if ux >= uy. /instr/abs F64 x else /instr/abs F64 y
+    b = if ux >= uy. /instr/abs F64 y else /instr/abs F64 x
+    when a == 0.0. return 0.0
+    when b == 0.0. return a
+    fr = frexpF64 a
+    sa = ldexpF64 a (-fr.exp)
+    sb = ldexpF64 b (-fr.exp)
+    ldexpF64 (sqrtF64 (sa * sa + sb * sb)) fr.exp
+
+private hypotF32 = fun x: F32, y: F32 -> F32.
+    ux = f32Bits x band f32_abs_mask
+    uy = f32Bits y band f32_abs_mask
+    when ux == f32_exp_mask or uy == f32_exp_mask. return f32FromBits f32_exp_mask
+    when ux > f32_exp_mask or uy > f32_exp_mask. return qnan_f32
+    /refl/convert F32 (hypotF64 (F64 x) (F64 y))
+
+private sinhF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0 or au == f64_exp_mask. return x
+    ax = /instr/abs F64 x
+    neg = f64Bits x band f64_sign_mask != 0
+    res = if ax < 22.0.
+        t = expm1F64 ax
+        if ax < 1.0.
+            0.5 * (2.0 * t - t * t / (t + 1.0))
+        else
+            0.5 * (t + t / (t + 1.0))
+    else if ax < 709.782712893384.
+        0.5 * expF64 ax
+    else if ax < 710.4758600739439.
+        w = expF64 (0.5 * ax)
+        (0.5 * w) * w
+    else
+        f64FromBits f64_exp_mask
+    if neg. -res else res
+
+private coshF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return 1.0
+    when au == f64_exp_mask. return f64FromBits f64_exp_mask
+    ax = /instr/abs F64 x
+    when ax < 0.34657359027997264.
+        t = expm1F64 ax
+        w = 1.0 + t
+        return 1.0 + (t * t) / (w + w)
+    when ax < 22.0.
+        t = expF64 ax
+        return 0.5 * t + 0.5 / t
+    when ax < 709.782712893384.
+        return 0.5 * expF64 ax
+    when ax < 710.4758600739439.
+        w = expF64 (0.5 * ax)
+        return (0.5 * w) * w
+    f64FromBits f64_exp_mask
+
+private tanhF64 = fun x: F64 -> F64.
+    au = f64Bits x band f64_abs_mask
+    when au > f64_exp_mask. return qnan_f64
+    when au == 0. return x
+    neg = f64Bits x band f64_sign_mask != 0
+    ax = /instr/abs F64 x
+    res = if ax >= 22.0.
+        1.0
+    else if ax >= 1.0.
+        t = expm1F64 (2.0 * ax)
+        1.0 - 2.0 / (t + 2.0)
+    else
+        t = expm1F64 (-2.0 * ax)
+        -t / (t + 2.0)
+    if neg. -res else res
+
+private sinhF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0 or au == f32_exp_mask. return x
+    /refl/convert F32 (sinhF64 (F64 x))
+
+private coshF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return F32 1.0
+    /refl/convert F32 (coshF64 (F64 x))
+
+private tanhF32 = fun x: F32 -> F32.
+    au = f32Bits x band f32_abs_mask
+    when au > f32_exp_mask. return qnan_f32
+    when au == 0. return x
+    /refl/convert F32 (tanhF64 (F64 x))
+
+;; Path-sensitive comptime dispatch helpers over `F32`, `F64`, `F16`, and `vec 2|3|4 F32|F64`.
+private dispatchFloat1 = fun
+    x: $T
+    f32_fn: fun F32 -> F32
+    f64_fn: fun F64 -> F64
+-> T.
+    if T == F32. f32_fn x
+    else if T == F64. f64_fn x
+    else if T == F16. /refl/convert F16 (f32_fn (F32 x))
+    else if T == vec 2 F32. [f32_fn x[0], f32_fn x[1]]
+    else if T == vec 3 F32. [f32_fn x[0], f32_fn x[1], f32_fn x[2]]
+    else if T == vec 4 F32. [f32_fn x[0], f32_fn x[1], f32_fn x[2], f32_fn x[3]]
+    else if T == vec 2 F64. [f64_fn x[0], f64_fn x[1]]
+    else if T == vec 3 F64. [f64_fn x[0], f64_fn x[1], f64_fn x[2]]
+    else if T == vec 4 F64. [f64_fn x[0], f64_fn x[1], f64_fn x[2], f64_fn x[3]]
+    else unreachable
+
+private dispatchFloat2 = fun
+    a: $T
+    b: T
+    f32_fn: fun F32, F32 -> F32
+    f64_fn: fun F64, F64 -> F64
+-> T.
+    if T == F32. f32_fn a b
+    else if T == F64. f64_fn a b
+    else if T == F16. /refl/convert F16 (f32_fn (F32 a) (F32 b))
+    else if T == vec 2 F32. [f32_fn a[0] b[0], f32_fn a[1] b[1]]
+    else if T == vec 3 F32. [f32_fn a[0] b[0], f32_fn a[1] b[1], f32_fn a[2] b[2]]
+    else if T == vec 4 F32. [f32_fn a[0] b[0], f32_fn a[1] b[1], f32_fn a[2] b[2], f32_fn a[3] b[3]]
+    else if T == vec 2 F64. [f64_fn a[0] b[0], f64_fn a[1] b[1]]
+    else if T == vec 3 F64. [f64_fn a[0] b[0], f64_fn a[1] b[1], f64_fn a[2] b[2]]
+    else if T == vec 4 F64. [f64_fn a[0] b[0], f64_fn a[1] b[1], f64_fn a[2] b[2], f64_fn a[3] b[3]]
+    else unreachable
+
+;;; Smaller of `a` and `b` (IEEE-754 `minimumNumber` for floats: non-NaN wins, `-0.0 < +0.0`, canonical qNaN).
 public min = fun a: $T, b: T -> T.
-    /instr/min T a b
+    if is_gpu_target. /instr/min T a b
+    else if T == F32. minF32 a b
+    else if T == F64. minF64 a b
+    else if T == F16. /refl/convert F16 (minF32 (F32 a) (F32 b))
+    else if T == vec 2 F32. [minF32 a[0] b[0], minF32 a[1] b[1]]
+    else if T == vec 3 F32. [minF32 a[0] b[0], minF32 a[1] b[1], minF32 a[2] b[2]]
+    else if T == vec 4 F32. [minF32 a[0] b[0], minF32 a[1] b[1], minF32 a[2] b[2], minF32 a[3] b[3]]
+    else if T == vec 2 F64. [minF64 a[0] b[0], minF64 a[1] b[1]]
+    else if T == vec 3 F64. [minF64 a[0] b[0], minF64 a[1] b[1], minF64 a[2] b[2]]
+    else if T == vec 4 F64. [minF64 a[0] b[0], minF64 a[1] b[1], minF64 a[2] b[2], minF64 a[3] b[3]]
+    else /instr/min T a b
 
-;;; Larger of `a` and `b`.
+;;; Larger of `a` and `b` (IEEE-754 `maximumNumber` for floats: non-NaN wins, `-0.0 < +0.0`, canonical qNaN).
 public max = fun a: $T, b: T -> T.
-    /instr/max T a b
+    if is_gpu_target. /instr/max T a b
+    else if T == F32. maxF32 a b
+    else if T == F64. maxF64 a b
+    else if T == F16. /refl/convert F16 (maxF32 (F32 a) (F32 b))
+    else if T == vec 2 F32. [maxF32 a[0] b[0], maxF32 a[1] b[1]]
+    else if T == vec 3 F32. [maxF32 a[0] b[0], maxF32 a[1] b[1], maxF32 a[2] b[2]]
+    else if T == vec 4 F32. [maxF32 a[0] b[0], maxF32 a[1] b[1], maxF32 a[2] b[2], maxF32 a[3] b[3]]
+    else if T == vec 2 F64. [maxF64 a[0] b[0], maxF64 a[1] b[1]]
+    else if T == vec 3 F64. [maxF64 a[0] b[0], maxF64 a[1] b[1], maxF64 a[2] b[2]]
+    else if T == vec 4 F64. [maxF64 a[0] b[0], maxF64 a[1] b[1], maxF64 a[2] b[2], maxF64 a[3] b[3]]
+    else /instr/max T a b
+
+;;; Smaller of `a` and `b` with NaN propagation (IEEE-754 `minimum`: returns canonical qNaN if either operand is NaN).
+public minPropagate = fun a: $T, b: T -> T.
+    dispatchFloat2 a b minPropF32 minPropF64
+
+;;; Larger of `a` and `b` with NaN propagation (IEEE-754 `maximum`: returns canonical qNaN if either operand is NaN).
+public maxPropagate = fun a: $T, b: T -> T.
+    dispatchFloat2 a b maxPropF32 maxPropF64
 
 ;;; Clamp `x` to the inclusive interval `[lo, hi]`.
 public clamp = fun x: $T, lo: T, hi: T -> T.
     max lo (min x hi)
 
-;;; Absolute value of `x`.
+;;; Absolute value of `x` (canonicalizes NaN for floats on CPU/Wasm).
 public abs = fun x: $T -> T.
-    /instr/abs T x
+    if is_gpu_target. /instr/abs T x
+    else if T == F32. canonicalizeF32 (/instr/abs F32 x)
+    else if T == F64. canonicalizeF64 (/instr/abs F64 x)
+    else /instr/abs T x
 
 ;;; Largest integer value less than or equal to `x`.
 public floor = fun x: $T -> T.
-    /instr/floor T x
+    if is_gpu_target. /instr/floor T x
+    else if T == F32. floorF32 x
+    else if T == F64. floorF64 x
+    else if T == F16. /refl/convert F16 (floorF32 (F32 x))
+    else if T == vec 2 F32. [floorF32 x[0], floorF32 x[1]]
+    else if T == vec 3 F32. [floorF32 x[0], floorF32 x[1], floorF32 x[2]]
+    else if T == vec 4 F32. [floorF32 x[0], floorF32 x[1], floorF32 x[2], floorF32 x[3]]
+    else if T == vec 2 F64. [floorF64 x[0], floorF64 x[1]]
+    else if T == vec 3 F64. [floorF64 x[0], floorF64 x[1], floorF64 x[2]]
+    else if T == vec 4 F64. [floorF64 x[0], floorF64 x[1], floorF64 x[2], floorF64 x[3]]
+    else /instr/floor T x
 
 ;;; Smallest integer value greater than or equal to `x`.
 public ceil = fun x: $T -> T.
-    /instr/ceil T x
+    if is_gpu_target. /instr/ceil T x
+    else if T == F32. ceilF32 x
+    else if T == F64. ceilF64 x
+    else if T == F16. /refl/convert F16 (ceilF32 (F32 x))
+    else if T == vec 2 F32. [ceilF32 x[0], ceilF32 x[1]]
+    else if T == vec 3 F32. [ceilF32 x[0], ceilF32 x[1], ceilF32 x[2]]
+    else if T == vec 4 F32. [ceilF32 x[0], ceilF32 x[1], ceilF32 x[2], ceilF32 x[3]]
+    else if T == vec 2 F64. [ceilF64 x[0], ceilF64 x[1]]
+    else if T == vec 3 F64. [ceilF64 x[0], ceilF64 x[1], ceilF64 x[2]]
+    else if T == vec 4 F64. [ceilF64 x[0], ceilF64 x[1], ceilF64 x[2], ceilF64 x[3]]
+    else /instr/ceil T x
 
 ;;; Round `x` to the nearest integer (halfway cases away from zero).
 public round = fun x: $T -> T.
-    /instr/round T x
+    if is_gpu_target. /instr/round T x
+    else if T == F32. roundF32 x
+    else if T == F64. roundF64 x
+    else if T == F16. /refl/convert F16 (roundF32 (F32 x))
+    else if T == vec 2 F32. [roundF32 x[0], roundF32 x[1]]
+    else if T == vec 3 F32. [roundF32 x[0], roundF32 x[1], roundF32 x[2]]
+    else if T == vec 4 F32. [roundF32 x[0], roundF32 x[1], roundF32 x[2], roundF32 x[3]]
+    else if T == vec 2 F64. [roundF64 x[0], roundF64 x[1]]
+    else if T == vec 3 F64. [roundF64 x[0], roundF64 x[1], roundF64 x[2]]
+    else if T == vec 4 F64. [roundF64 x[0], roundF64 x[1], roundF64 x[2], roundF64 x[3]]
+    else /instr/round T x
+
+;;; Round `x` to the nearest integer with halfway cases rounded to the nearest even integer (IEEE-754 RNE).
+public roundEven = fun x: $T -> T.
+    dispatchFloat1 x roundEvenF32 roundEvenF64
 
 ;;; Truncate the fractional part of `x` toward zero.
 public trunc = fun x: $T -> T.
-    /instr/trunc T x
+    if is_gpu_target. /instr/trunc T x
+    else if T == F32. truncF32 x
+    else if T == F64. truncF64 x
+    else if T == F16. /refl/convert F16 (truncF32 (F32 x))
+    else if T == vec 2 F32. [truncF32 x[0], truncF32 x[1]]
+    else if T == vec 3 F32. [truncF32 x[0], truncF32 x[1], truncF32 x[2]]
+    else if T == vec 4 F32. [truncF32 x[0], truncF32 x[1], truncF32 x[2], truncF32 x[3]]
+    else if T == vec 2 F64. [truncF64 x[0], truncF64 x[1]]
+    else if T == vec 3 F64. [truncF64 x[0], truncF64 x[1], truncF64 x[2]]
+    else if T == vec 4 F64. [truncF64 x[0], truncF64 x[1], truncF64 x[2], truncF64 x[3]]
+    else /instr/trunc T x
 
 ;;; Square root of `x`.
 public sqrt = fun x: $T -> T.
-    /instr/sqrt T x
+    if is_gpu_target. /instr/sqrt T x
+    else if T == F32. sqrtF32 x
+    else if T == F64. sqrtF64 x
+    else if T == F16. /refl/convert F16 (sqrtF32 (F32 x))
+    else if T == vec 2 F32. [sqrtF32 x[0], sqrtF32 x[1]]
+    else if T == vec 3 F32. [sqrtF32 x[0], sqrtF32 x[1], sqrtF32 x[2]]
+    else if T == vec 4 F32. [sqrtF32 x[0], sqrtF32 x[1], sqrtF32 x[2], sqrtF32 x[3]]
+    else if T == vec 2 F64. [sqrtF64 x[0], sqrtF64 x[1]]
+    else if T == vec 3 F64. [sqrtF64 x[0], sqrtF64 x[1], sqrtF64 x[2]]
+    else if T == vec 4 F64. [sqrtF64 x[0], sqrtF64 x[1], sqrtF64 x[2], sqrtF64 x[3]]
+    else /instr/sqrt T x
 
 ;;; Reciprocal square root (`1 / sqrt(x)`).
 public rsqrt = fun x: $T -> T.
-    /instr/rsqrt T x
+    if is_gpu_target. /instr/rsqrt T x
+    else if T == F32. rsqrtF32 x
+    else if T == F64. rsqrtF64 x
+    else if T == F16. /refl/convert F16 (rsqrtF32 (F32 x))
+    else if T == vec 2 F32. [rsqrtF32 x[0], rsqrtF32 x[1]]
+    else if T == vec 3 F32. [rsqrtF32 x[0], rsqrtF32 x[1], rsqrtF32 x[2]]
+    else if T == vec 4 F32. [rsqrtF32 x[0], rsqrtF32 x[1], rsqrtF32 x[2], rsqrtF32 x[3]]
+    else if T == vec 2 F64. [rsqrtF64 x[0], rsqrtF64 x[1]]
+    else if T == vec 3 F64. [rsqrtF64 x[0], rsqrtF64 x[1], rsqrtF64 x[2]]
+    else if T == vec 4 F64. [rsqrtF64 x[0], rsqrtF64 x[1], rsqrtF64 x[2], rsqrtF64 x[3]]
+    else /instr/rsqrt T x
 
 ;;; Sine of `x` (radians).
 public sin = fun x: $T -> T.
-    /instr/sin T x
+    if is_gpu_target. /instr/sin T x
+    else if T == F32. sinF32 x
+    else if T == F64. sinF64 x
+    else if T == F16. /refl/convert F16 (sinF32 (F32 x))
+    else if T == vec 2 F32. [sinF32 x[0], sinF32 x[1]]
+    else if T == vec 3 F32. [sinF32 x[0], sinF32 x[1], sinF32 x[2]]
+    else if T == vec 4 F32. [sinF32 x[0], sinF32 x[1], sinF32 x[2], sinF32 x[3]]
+    else if T == vec 2 F64. [sinF64 x[0], sinF64 x[1]]
+    else if T == vec 3 F64. [sinF64 x[0], sinF64 x[1], sinF64 x[2]]
+    else if T == vec 4 F64. [sinF64 x[0], sinF64 x[1], sinF64 x[2], sinF64 x[3]]
+    else /instr/sin T x
 
 ;;; Cosine of `x` (radians).
 public cos = fun x: $T -> T.
-    /instr/cos T x
+    if is_gpu_target. /instr/cos T x
+    else if T == F32. cosF32 x
+    else if T == F64. cosF64 x
+    else if T == F16. /refl/convert F16 (cosF32 (F32 x))
+    else if T == vec 2 F32. [cosF32 x[0], cosF32 x[1]]
+    else if T == vec 3 F32. [cosF32 x[0], cosF32 x[1], cosF32 x[2]]
+    else if T == vec 4 F32. [cosF32 x[0], cosF32 x[1], cosF32 x[2], cosF32 x[3]]
+    else if T == vec 2 F64. [cosF64 x[0], cosF64 x[1]]
+    else if T == vec 3 F64. [cosF64 x[0], cosF64 x[1], cosF64 x[2]]
+    else if T == vec 4 F64. [cosF64 x[0], cosF64 x[1], cosF64 x[2], cosF64 x[3]]
+    else /instr/cos T x
 
 ;;; Tangent of `x` (radians).
 public tan = fun x: $T -> T.
-    /instr/tan T x
+    if is_gpu_target. /instr/tan T x
+    else if T == F32. tanF32 x
+    else if T == F64. tanF64 x
+    else if T == F16. /refl/convert F16 (tanF32 (F32 x))
+    else if T == vec 2 F32. [tanF32 x[0], tanF32 x[1]]
+    else if T == vec 3 F32. [tanF32 x[0], tanF32 x[1], tanF32 x[2]]
+    else if T == vec 4 F32. [tanF32 x[0], tanF32 x[1], tanF32 x[2], tanF32 x[3]]
+    else if T == vec 2 F64. [tanF64 x[0], tanF64 x[1]]
+    else if T == vec 3 F64. [tanF64 x[0], tanF64 x[1], tanF64 x[2]]
+    else if T == vec 4 F64. [tanF64 x[0], tanF64 x[1], tanF64 x[2], tanF64 x[3]]
+    else /instr/tan T x
+
+;;; Simultaneous sine and cosine of `x` (radians) computed from a single range reduction.
+public sincos = fun x: $T -> SinCos T.
+    if T == F32. sincosF32 x
+    else if T == F64. sincosF64 x
+    else if T == F16.
+        sc = sincosF32 (F32 x)
+        (SinCos F16){ .sin = /refl/convert F16 sc.sin, .cos = /refl/convert F16 sc.cos }
+    else
+        (SinCos T){ .sin = sin x, .cos = cos x }
+
+;;; Arcsine of `x` in $[-\pi/2, \pi/2]$ (returns canonical qNaN when $|x| > 1$).
+public asin = fun x: $T -> T.
+    dispatchFloat1 x asinF32 asinF64
+
+;;; Arccosine of `x` in $[0, \pi]$ (returns canonical qNaN when $|x| > 1$).
+public acos = fun x: $T -> T.
+    dispatchFloat1 x acosF32 acosF64
+
+;;; Arctangent of `x` in $[-\pi/2, \pi/2]$.
+public atan = fun x: $T -> T.
+    dispatchFloat1 x atanF32 atanF64
+
+;;; Four-quadrant arctangent of `y / x` in $[-\pi, \pi]$.
+public atan2 = fun y: $T, x: T -> T.
+    dispatchFloat2 y x atan2F32 atan2F64
 
 ;;; Natural exponential $e^x$.
 public exp = fun x: $T -> T.
-    /instr/exp T x
+    if is_gpu_target. /instr/exp T x
+    else if T == F32. expF32 x
+    else if T == F64. expF64 x
+    else if T == F16. /refl/convert F16 (expF32 (F32 x))
+    else if T == vec 2 F32. [expF32 x[0], expF32 x[1]]
+    else if T == vec 3 F32. [expF32 x[0], expF32 x[1], expF32 x[2]]
+    else if T == vec 4 F32. [expF32 x[0], expF32 x[1], expF32 x[2], expF32 x[3]]
+    else if T == vec 2 F64. [expF64 x[0], expF64 x[1]]
+    else if T == vec 3 F64. [expF64 x[0], expF64 x[1], expF64 x[2]]
+    else if T == vec 4 F64. [expF64 x[0], expF64 x[1], expF64 x[2], expF64 x[3]]
+    else /instr/exp T x
 
 ;;; Base-2 exponential $2^x$.
 public exp2 = fun x: $T -> T.
-    /instr/exp2 T x
+    if is_gpu_target. /instr/exp2 T x
+    else if T == F32. exp2F32 x
+    else if T == F64. exp2F64 x
+    else if T == F16. /refl/convert F16 (exp2F32 (F32 x))
+    else if T == vec 2 F32. [exp2F32 x[0], exp2F32 x[1]]
+    else if T == vec 3 F32. [exp2F32 x[0], exp2F32 x[1], exp2F32 x[2]]
+    else if T == vec 4 F32. [exp2F32 x[0], exp2F32 x[1], exp2F32 x[2], exp2F32 x[3]]
+    else if T == vec 2 F64. [exp2F64 x[0], exp2F64 x[1]]
+    else if T == vec 3 F64. [exp2F64 x[0], exp2F64 x[1], exp2F64 x[2]]
+    else if T == vec 4 F64. [exp2F64 x[0], exp2F64 x[1], exp2F64 x[2], exp2F64 x[3]]
+    else /instr/exp2 T x
+
+;;; Cancellation-free $e^x - 1$.
+public expm1 = fun x: $T -> T.
+    dispatchFloat1 x expm1F32 expm1F64
 
 ;;; Natural logarithm $\ln(x)$.
 public log = fun x: $T -> T.
-    /instr/log T x
+    if is_gpu_target. /instr/log T x
+    else if T == F32. logF32 x
+    else if T == F64. logF64 x
+    else if T == F16. /refl/convert F16 (logF32 (F32 x))
+    else if T == vec 2 F32. [logF32 x[0], logF32 x[1]]
+    else if T == vec 3 F32. [logF32 x[0], logF32 x[1], logF32 x[2]]
+    else if T == vec 4 F32. [logF32 x[0], logF32 x[1], logF32 x[2], logF32 x[3]]
+    else if T == vec 2 F64. [logF64 x[0], logF64 x[1]]
+    else if T == vec 3 F64. [logF64 x[0], logF64 x[1], logF64 x[2]]
+    else if T == vec 4 F64. [logF64 x[0], logF64 x[1], logF64 x[2], logF64 x[3]]
+    else /instr/log T x
 
 ;;; Base-2 logarithm $\log_2(x)$.
 public log2 = fun x: $T -> T.
-    /instr/log2 T x
+    if is_gpu_target. /instr/log2 T x
+    else if T == F32. log2F32 x
+    else if T == F64. log2F64 x
+    else if T == F16. /refl/convert F16 (log2F32 (F32 x))
+    else if T == vec 2 F32. [log2F32 x[0], log2F32 x[1]]
+    else if T == vec 3 F32. [log2F32 x[0], log2F32 x[1], log2F32 x[2]]
+    else if T == vec 4 F32. [log2F32 x[0], log2F32 x[1], log2F32 x[2], log2F32 x[3]]
+    else if T == vec 2 F64. [log2F64 x[0], log2F64 x[1]]
+    else if T == vec 3 F64. [log2F64 x[0], log2F64 x[1], log2F64 x[2]]
+    else if T == vec 4 F64. [log2F64 x[0], log2F64 x[1], log2F64 x[2], log2F64 x[3]]
+    else /instr/log2 T x
+
+;;; Base-10 logarithm $\log_{10}(x)$.
+public log10 = fun x: $T -> T.
+    dispatchFloat1 x log10F32 log10F64
+
+;;; Cancellation-free $\ln(1 + x)$.
+public log1p = fun x: $T -> T.
+    dispatchFloat1 x log1pF32 log1pF64
 
 ;;; Exponentiation `x ^ y`.
 public pow = fun x: $T, y: T -> T.
-    x ^ y
+    if is_gpu_target. x ^ y
+    else if T == F32. powF32 x y
+    else if T == F64. powF64 x y
+    else if T == F16. /refl/convert F16 (powF32 (F32 x) (F32 y))
+    else if T == vec 2 F32. [powF32 x[0] y[0], powF32 x[1] y[1]]
+    else if T == vec 3 F32. [powF32 x[0] y[0], powF32 x[1] y[1], powF32 x[2] y[2]]
+    else if T == vec 4 F32. [powF32 x[0] y[0], powF32 x[1] y[1], powF32 x[2] y[2], powF32 x[3] y[3]]
+    else if T == vec 2 F64. [powF64 x[0] y[0], powF64 x[1] y[1]]
+    else if T == vec 3 F64. [powF64 x[0] y[0], powF64 x[1] y[1], powF64 x[2] y[2]]
+    else if T == vec 4 F64. [powF64 x[0] y[0], powF64 x[1] y[1], powF64 x[2] y[2], powF64 x[3] y[3]]
+    else x ^ y
 
-;;; Fused multiply-add (`a * b + c`) with a single rounding step.
+;;; Cube root $\sqrt[3]{x}$.
+public cbrt = fun x: $T -> T.
+    dispatchFloat1 x cbrtF32 cbrtF64
+
+;;; Overflow- and underflow-safe Euclidean norm $\sqrt{x^2 + y^2}$.
+public hypot = fun x: $T, y: T -> T.
+    dispatchFloat2 x y hypotF32 hypotF64
+
+;;; Hyperbolic sine $\sinh(x)$.
+public sinh = fun x: $T -> T.
+    dispatchFloat1 x sinhF32 sinhF64
+
+;;; Hyperbolic cosine $\cosh(x)$.
+public cosh = fun x: $T -> T.
+    dispatchFloat1 x coshF32 coshF64
+
+;;; Hyperbolic tangent $\tanh(x)$.
+public tanh = fun x: $T -> T.
+    dispatchFloat1 x tanhF32 tanhF64
+
+;;; Exact IEEE-754 truncated floating-point remainder (`fmod`).
+public rem = fun a: $T, b: T -> T.
+    dispatchFloat2 a b remF32 remF64
+
+;;; Fused multiply-add (`a * b + c`) with a single IEEE-754 rounding step.
 public fma = fun a: $T, b: T, c: T -> T.
-    /instr/mulAdd T a b c
+    if is_gpu_target. /instr/mulAdd T a b c
+    else if T == F32. fmaF32 a b c
+    else if T == F64. fmaF64 a b c
+    else if T == F16. /refl/convert F16 (fmaF32 (F32 a) (F32 b) (F32 c))
+    else if T == vec 2 F32. [fmaF32 a[0] b[0] c[0], fmaF32 a[1] b[1] c[1]]
+    else if T == vec 3 F32. [fmaF32 a[0] b[0] c[0], fmaF32 a[1] b[1] c[1], fmaF32 a[2] b[2] c[2]]
+    else if T == vec 4 F32. [fmaF32 a[0] b[0] c[0], fmaF32 a[1] b[1] c[1], fmaF32 a[2] b[2] c[2], fmaF32 a[3] b[3] c[3]]
+    else if T == vec 2 F64. [fmaF64 a[0] b[0] c[0], fmaF64 a[1] b[1] c[1]]
+    else if T == vec 3 F64. [fmaF64 a[0] b[0] c[0], fmaF64 a[1] b[1] c[1], fmaF64 a[2] b[2] c[2]]
+    else if T == vec 4 F64. [fmaF64 a[0] b[0] c[0], fmaF64 a[1] b[1] c[1], fmaF64 a[2] b[2] c[2], fmaF64 a[3] b[3] c[3]]
+    else /instr/mulAdd T a b c
 
 ;;; Returns `true` if floating-point value `x` is NaN.
 public isNan = fun x: $T -> Bool.
@@ -96,6 +1893,417 @@ public isNan = fun x: $T -> Bool.
 ;;; Returns `true` if floating-point value `x` is $+\infty$ or $-\infty$.
 public isInf = fun x: $T -> Bool.
     /instr/abs T x == /instr/castWrap T inf
+
+;;; Returns `true` if floating-point value `x` is neither NaN nor infinite.
+public isFinite = fun x: $T -> Bool.
+    not isNan x and not isInf x
+
+;;; Returns `true` if floating-point value `x` is a non-zero normal IEEE-754 number.
+public isNormal = fun x: $T -> Bool.
+    if T == F32.
+        e = f32Bits x band f32_exp_mask
+        e != 0 and e != f32_exp_mask
+    else if T == F64.
+        e = f64Bits x band f64_exp_mask
+        e != 0 and e != f64_exp_mask
+    else
+        isFinite x and x != /instr/castWrap T 0.0
+
+;;; Returns `true` if floating-point value `x` is a non-zero subnormal IEEE-754 number.
+public isSubnormal = fun x: $T -> Bool.
+    if T == F32.
+        au = f32Bits x band f32_abs_mask
+        au != 0 and au < 0x0080_0000
+    else if T == F64.
+        au = f64Bits x band f64_abs_mask
+        au != 0 and au < 0x0010_0000_0000_0000
+    else
+        false
+
+;;; Returns `true` if the IEEE-754 sign bit of `x` is set (including `-0.0` and negative NaN).
+public isSignNegative = fun x: $T -> Bool.
+    if T == F32. f32Bits x band f32_sign_mask != 0
+    else if T == F64. f64Bits x band f64_sign_mask != 0
+    else x < /instr/castWrap T 0.0
+
+;;; Canonicalize any NaN payload or sign bit to positive quiet NaN (`0x7FC0_0000` / `0x7FF8_0000_0000_0000`).
+public canonicalize = fun x: $T -> T.
+    dispatchFloat1 x canonicalizeF32 canonicalizeF64
+
+;;; Canonicalize any NaN to positive quiet NaN and normalize `-0.0` to `+0.0`.
+public canonicalizeZero = fun x: $T -> T.
+    dispatchFloat1 x canonicalizeZeroF32 canonicalizeZeroF64
+
+;;; Return a value with the magnitude of `mag` and the sign bit of `sgn`.
+public copysign = fun mag: $T, sgn: T -> T.
+    dispatchFloat2 mag sgn copysignF32 copysignF64
+
+;;; Scale `x` by $2^{\text{exp}}$ using exact IEEE-754 exponent adjustment.
+public ldexp = fun x: $T, exp_val: I32 -> T.
+    if T == F32. ldexpF32 x exp_val
+    else if T == F64. ldexpF64 x exp_val
+    else if T == F16. /refl/convert F16 (ldexpF32 (F32 x) exp_val)
+    else unreachable
+
+;;; Alias for `ldexp`.
+public scalbn = fun x: $T, exp_val: I32 -> T.
+    ldexp x exp_val
+
+;;; Decompose `x` into normalized significand `mantissa` in $[0.5, 1.0)$ and base-2 exponent `exp`.
+public frexp = fun x: $T -> FrexpResult T.
+    if T == F32. frexpF32 x
+    else if T == F64. frexpF64 x
+    else unreachable
+
+;;; Return the next representable IEEE-754 floating-point value from `from` in the direction of `to`.
+public nextAfter = fun from: $T, to: T -> T.
+    dispatchFloat2 from to nextAfterF32 nextAfterF64
+
+;;; Total ordering comparison (`-1`, `0`, `+1`) on canonicalized IEEE-754 floats (`-inf < finite < -0.0 < +0.0 < +inf < qNaN`).
+public totalCmp = fun a: $T, b: T -> I8.
+    if T == F32.
+        ka = totalOrderKeyF32 a
+        kb = totalOrderKeyF32 b
+        if ka < kb. -1 else if ka > kb. 1 else 0
+    else if T == F64.
+        ka = totalOrderKeyF64 a
+        kb = totalOrderKeyF64 b
+        if ka < kb. -1 else if ka > kb. 1 else 0
+    else unreachable
+
+;;; Total bit-exact equality on canonicalized IEEE-754 floats (treats all NaNs as equal and distinguishes `-0.0` from `+0.0`).
+public totalEq = fun a: $T, b: T -> Bool.
+    totalCmp a b == 0
+
+;;; Deterministic 64-bit hash over the canonicalized IEEE-754 bit pattern of `x`.
+public totalHash = fun x: $T -> U64.
+    if T == F32. /hash/fnvMixU32 /hash/fnv_offset (f32Bits (canonicalizeF32 x))
+    else if T == F64. /hash/fnvMixU64 /hash/fnv_offset (f64Bits (canonicalizeF64 x))
+    else unreachable
+
+;;; Canonical cross-platform deterministic 32-bit IEEE-754 float.
+;;;
+;;; Normalizes `-0.0` to `+0.0` and canonicalizes all NaNs to `0x7FC0_0000` on every construction
+;;; and operation, ensuring lawful total `Eq`, `Ord`, and `Hash` for deterministic simulation,
+;;; lockstep replay checksums, and map keys.
+public DetF32 = newtype F32 with
+    ;;; Additive identity `+0.0`.
+    zero : Self = Self (F32 0.0)
+    ;;; Multiplicative identity `1.0`.
+    one : Self = Self (F32 1.0)
+    ;;; Canonical positive quiet NaN (`0x7FC0_0000`).
+    nan_val : Self = Self qnan_f32
+    ;;; Positive infinity.
+    inf_pos : Self = Self (F32 inf)
+    ;;; Negative infinity.
+    inf_neg : Self = Self (F32 -inf)
+    ;;; Archimedes' constant $\pi$.
+    pi_val : Self = Self (F32 pi)
+    ;;; Full circle constant $\tau = 2\pi$.
+    tau_val : Self = Self (F32 tau)
+    ;;; Euler's number $e$.
+    e_val : Self = Self (F32 e)
+
+    ;;; Wrap an `F32`, canonicalizing NaN and normalizing `-0.0` to `+0.0`.
+    fromFloat = fun x: F32 -> Self.
+        Self (canonicalizeZeroF32 x)
+
+    ;;; Unwrap to a plain `F32`.
+    toFloat = fun self: Self -> F32.
+        /refl/convert F32 self
+
+    ;;; Construct from raw IEEE-754 `U32` bits (canonicalizing NaN and `-0.0`).
+    fromBits = fun bits: U32 -> Self.
+        fromFloat (f32FromBits bits)
+
+    ;;; Return the canonical IEEE-754 `U32` bit pattern.
+    toBits = fun self: Self -> U32.
+        f32Bits (toFloat self)
+
+    ;;; Convert an `I32` to `DetF32`.
+    fromI32 = fun n: I32 -> Self.
+        fromFloat (/instr/intToFloat F32 n)
+
+    ;;; Convert an `I64` to `DetF32`.
+    fromI64 = fun n: I64 -> Self.
+        fromFloat (/instr/intToFloat F32 n)
+
+    ;;; Truncate toward zero to `I32`, trapping on out-of-range or NaN in `.safe` mode.
+    toI32Trunc = fun self: Self -> I32.
+        /instr/floatToInt I32 (toFloat self)
+
+    ;;; Saturating truncation toward zero to `I32`.
+    toI32Sat = fun self: Self -> I32.
+        /instr/floatToIntSat I32 (toFloat self)
+
+    ;;; Returns `true` when `self` is canonical NaN.
+    isNan = fun self: Self -> Bool.
+        toBits self == qnan_f32_bits
+
+    ;;; Returns `true` when `self` is $+\infty$ or $-\infty$.
+    isInf = fun self: Self -> Bool.
+        toBits self band f32_abs_mask == f32_exp_mask
+
+    ;;; Returns `true` when `self` is finite.
+    isFinite = fun self: Self -> Bool.
+        toBits self band f32_abs_mask < f32_exp_mask
+
+    ;;; Smaller of `self` and `other` (non-NaN wins).
+    min = fun self: Self, other: Self -> Self.
+        fromFloat (minF32 (toFloat self) (toFloat other))
+
+    ;;; Larger of `self` and `other` (non-NaN wins).
+    max = fun self: Self, other: Self -> Self.
+        fromFloat (maxF32 (toFloat self) (toFloat other))
+
+    ;;; Clamp `self` to `[lo, hi]`.
+    clamp = fun self: Self, lo: Self, hi: Self -> Self.
+        (self.min hi).max lo
+
+    ;;; Floor toward $-\infty$.
+    floor = fun self: Self -> Self. fromFloat (floorF32 (toFloat self))
+    ;;; Ceiling toward $+\infty$.
+    ceil = fun self: Self -> Self. fromFloat (ceilF32 (toFloat self))
+    ;;; Truncate toward zero.
+    trunc = fun self: Self -> Self. fromFloat (truncF32 (toFloat self))
+    ;;; Round to nearest integer (ties away from zero).
+    round = fun self: Self -> Self. fromFloat (roundF32 (toFloat self))
+    ;;; Round to nearest integer (ties to even).
+    roundEven = fun self: Self -> Self. fromFloat (roundEvenF32 (toFloat self))
+    ;;; Square root.
+    sqrt = fun self: Self -> Self. fromFloat (sqrtF32 (toFloat self))
+    ;;; Reciprocal square root.
+    rsqrt = fun self: Self -> Self. fromFloat (rsqrtF32 (toFloat self))
+    ;;; Exact single-rounded fused multiply-add `self * b + c`.
+    fma = fun self: Self, b: Self, c: Self -> Self. fromFloat (fmaF32 (toFloat self) (toFloat b) (toFloat c))
+    ;;; Sine (radians).
+    sin = fun self: Self -> Self. fromFloat (sinF32 (toFloat self))
+    ;;; Cosine (radians).
+    cos = fun self: Self -> Self. fromFloat (cosF32 (toFloat self))
+    ;;; Tangent (radians).
+    tan = fun self: Self -> Self. fromFloat (tanF32 (toFloat self))
+    ;;; Arcsine.
+    asin = fun self: Self -> Self. fromFloat (asinF32 (toFloat self))
+    ;;; Arccosine.
+    acos = fun self: Self -> Self. fromFloat (acosF32 (toFloat self))
+    ;;; Arctangent.
+    atan = fun self: Self -> Self. fromFloat (atanF32 (toFloat self))
+    ;;; Four-quadrant arctangent `atan2(self, x)`.
+    atan2 = fun self: Self, x: Self -> Self. fromFloat (atan2F32 (toFloat self) (toFloat x))
+    ;;; Natural exponential $e^{\text{self}}$.
+    exp = fun self: Self -> Self. fromFloat (expF32 (toFloat self))
+    ;;; Base-2 exponential $2^{\text{self}}$.
+    exp2 = fun self: Self -> Self. fromFloat (exp2F32 (toFloat self))
+    ;;; Cancellation-free $e^{\text{self}} - 1$.
+    expm1 = fun self: Self -> Self. fromFloat (expm1F32 (toFloat self))
+    ;;; Natural logarithm.
+    log = fun self: Self -> Self. fromFloat (logF32 (toFloat self))
+    ;;; Base-2 logarithm.
+    log2 = fun self: Self -> Self. fromFloat (log2F32 (toFloat self))
+    ;;; Base-10 logarithm.
+    log10 = fun self: Self -> Self. fromFloat (log10F32 (toFloat self))
+    ;;; Cancellation-free $\ln(1 + \text{self})$.
+    log1p = fun self: Self -> Self. fromFloat (log1pF32 (toFloat self))
+    ;;; Power `self ^ other`.
+    pow = fun self: Self, other: Self -> Self. fromFloat (powF32 (toFloat self) (toFloat other))
+    ;;; Cube root.
+    cbrt = fun self: Self -> Self. fromFloat (cbrtF32 (toFloat self))
+    ;;; Overflow-safe hypotenuse $\sqrt{\text{self}^2 + y^2}$.
+    hypot = fun self: Self, y: Self -> Self. fromFloat (hypotF32 (toFloat self) (toFloat y))
+    ;;; Hyperbolic sine.
+    sinh = fun self: Self -> Self. fromFloat (sinhF32 (toFloat self))
+    ;;; Hyperbolic cosine.
+    cosh = fun self: Self -> Self. fromFloat (coshF32 (toFloat self))
+    ;;; Hyperbolic tangent.
+    tanh = fun self: Self -> Self. fromFloat (tanhF32 (toFloat self))
+    ;;; Linear interpolation `self + (other - self) * t`.
+    lerp = fun self: Self, other: Self, t: Self -> Self.
+        fromFloat (toFloat self + (toFloat other - toFloat self) * toFloat t)
+
+    instance /ops/Add Self.
+        add = fun a, b. fromFloat (toFloat a + toFloat b)
+    instance /ops/Sub Self.
+        sub = fun a, b. fromFloat (toFloat a - toFloat b)
+    instance /ops/Mul Self.
+        mul = fun a, b. fromFloat (toFloat a * toFloat b)
+    instance /ops/Div Self.
+        div = fun a, b. fromFloat (toFloat a / toFloat b)
+    instance /ops/Rem Self.
+        rem = fun a, b. fromFloat (remF32 (toFloat a) (toFloat b))
+    instance /ops/Pow Self.
+        pow = fun a, b. fromFloat (powF32 (toFloat a) (toFloat b))
+    instance /ops/Neg Self.
+        neg = fun a. fromFloat (-(toFloat a))
+    instance /ops/Abs Self.
+        abs = fun a. fromFloat (/instr/abs F32 (toFloat a))
+    instance /ops/Eq Self.
+        eq = fun a, b. toBits a == toBits b
+    instance /ops/Ord Self.
+        lt = fun a, b. totalOrderKeyF32 (toFloat a) < totalOrderKeyF32 (toFloat b)
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (toBits self)
+
+;;; Canonical cross-platform deterministic 64-bit IEEE-754 float.
+;;;
+;;; Normalizes `-0.0` to `+0.0` and canonicalizes all NaNs to `0x7FF8_0000_0000_0000` on every
+;;; construction and operation, ensuring lawful total `Eq`, `Ord`, and `Hash` for deterministic
+;;; simulation, lockstep replay checksums, and map keys.
+public DetF64 = newtype F64 with
+    ;;; Additive identity `+0.0`.
+    zero : Self = Self 0.0
+    ;;; Multiplicative identity `1.0`.
+    one : Self = Self 1.0
+    ;;; Canonical positive quiet NaN (`0x7FF8_0000_0000_0000`).
+    nan_val : Self = Self qnan_f64
+    ;;; Positive infinity.
+    inf_pos : Self = Self (F64 inf)
+    ;;; Negative infinity.
+    inf_neg : Self = Self (F64 -inf)
+    ;;; Archimedes' constant $\pi$.
+    pi_val : Self = Self (F64 pi)
+    ;;; Full circle constant $\tau = 2\pi$.
+    tau_val : Self = Self (F64 tau)
+    ;;; Euler's number $e$.
+    e_val : Self = Self (F64 e)
+
+    ;;; Wrap an `F64`, canonicalizing NaN and normalizing `-0.0` to `+0.0`.
+    fromFloat = fun x: F64 -> Self.
+        Self (canonicalizeZeroF64 x)
+
+    ;;; Unwrap to a plain `F64`.
+    toFloat = fun self: Self -> F64.
+        /refl/convert F64 self
+
+    ;;; Construct from raw IEEE-754 `U64` bits (canonicalizing NaN and `-0.0`).
+    fromBits = fun bits: U64 -> Self.
+        fromFloat (f64FromBits bits)
+
+    ;;; Return the canonical IEEE-754 `U64` bit pattern.
+    toBits = fun self: Self -> U64.
+        f64Bits (toFloat self)
+
+    ;;; Convert an `I32` to `DetF64`.
+    fromI32 = fun n: I32 -> Self.
+        fromFloat (/instr/intToFloat F64 n)
+
+    ;;; Convert an `I64` to `DetF64`.
+    fromI64 = fun n: I64 -> Self.
+        fromFloat (/instr/intToFloat F64 n)
+
+    ;;; Truncate toward zero to `I64`, trapping on out-of-range or NaN in `.safe` mode.
+    toI64Trunc = fun self: Self -> I64.
+        /instr/floatToInt I64 (toFloat self)
+
+    ;;; Saturating truncation toward zero to `I64`.
+    toI64Sat = fun self: Self -> I64.
+        /instr/floatToIntSat I64 (toFloat self)
+
+    ;;; Returns `true` when `self` is canonical NaN.
+    isNan = fun self: Self -> Bool.
+        toBits self == qnan_f64_bits
+
+    ;;; Returns `true` when `self` is $+\infty$ or $-\infty$.
+    isInf = fun self: Self -> Bool.
+        toBits self band f64_abs_mask == f64_exp_mask
+
+    ;;; Returns `true` when `self` is finite.
+    isFinite = fun self: Self -> Bool.
+        toBits self band f64_abs_mask < f64_exp_mask
+
+    ;;; Smaller of `self` and `other` (non-NaN wins).
+    min = fun self: Self, other: Self -> Self.
+        fromFloat (minF64 (toFloat self) (toFloat other))
+
+    ;;; Larger of `self` and `other` (non-NaN wins).
+    max = fun self: Self, other: Self -> Self.
+        fromFloat (maxF64 (toFloat self) (toFloat other))
+
+    ;;; Clamp `self` to `[lo, hi]`.
+    clamp = fun self: Self, lo: Self, hi: Self -> Self.
+        (self.min hi).max lo
+
+    ;;; Floor toward $-\infty$.
+    floor = fun self: Self -> Self. fromFloat (floorF64 (toFloat self))
+    ;;; Ceiling toward $+\infty$.
+    ceil = fun self: Self -> Self. fromFloat (ceilF64 (toFloat self))
+    ;;; Truncate toward zero.
+    trunc = fun self: Self -> Self. fromFloat (truncF64 (toFloat self))
+    ;;; Round to nearest integer (ties away from zero).
+    round = fun self: Self -> Self. fromFloat (roundF64 (toFloat self))
+    ;;; Round to nearest integer (ties to even).
+    roundEven = fun self: Self -> Self. fromFloat (roundEvenF64 (toFloat self))
+    ;;; Square root.
+    sqrt = fun self: Self -> Self. fromFloat (sqrtF64 (toFloat self))
+    ;;; Reciprocal square root.
+    rsqrt = fun self: Self -> Self. fromFloat (rsqrtF64 (toFloat self))
+    ;;; Exact single-rounded fused multiply-add `self * b + c`.
+    fma = fun self: Self, b: Self, c: Self -> Self. fromFloat (fmaF64 (toFloat self) (toFloat b) (toFloat c))
+    ;;; Sine (radians).
+    sin = fun self: Self -> Self. fromFloat (sinF64 (toFloat self))
+    ;;; Cosine (radians).
+    cos = fun self: Self -> Self. fromFloat (cosF64 (toFloat self))
+    ;;; Tangent (radians).
+    tan = fun self: Self -> Self. fromFloat (tanF64 (toFloat self))
+    ;;; Arcsine.
+    asin = fun self: Self -> Self. fromFloat (asinF64 (toFloat self))
+    ;;; Arccosine.
+    acos = fun self: Self -> Self. fromFloat (acosF64 (toFloat self))
+    ;;; Arctangent.
+    atan = fun self: Self -> Self. fromFloat (atanF64 (toFloat self))
+    ;;; Four-quadrant arctangent `atan2(self, x)`.
+    atan2 = fun self: Self, x: Self -> Self. fromFloat (atan2F64 (toFloat self) (toFloat x))
+    ;;; Natural exponential $e^{\text{self}}$.
+    exp = fun self: Self -> Self. fromFloat (expF64 (toFloat self))
+    ;;; Base-2 exponential $2^{\text{self}}$.
+    exp2 = fun self: Self -> Self. fromFloat (exp2F64 (toFloat self))
+    ;;; Cancellation-free $e^{\text{self}} - 1$.
+    expm1 = fun self: Self -> Self. fromFloat (expm1F64 (toFloat self))
+    ;;; Natural logarithm.
+    log = fun self: Self -> Self. fromFloat (logF64 (toFloat self))
+    ;;; Base-2 logarithm.
+    log2 = fun self: Self -> Self. fromFloat (log2F64 (toFloat self))
+    ;;; Base-10 logarithm.
+    log10 = fun self: Self -> Self. fromFloat (log10F64 (toFloat self))
+    ;;; Cancellation-free $\ln(1 + \text{self})$.
+    log1p = fun self: Self -> Self. fromFloat (log1pF64 (toFloat self))
+    ;;; Power `self ^ other`.
+    pow = fun self: Self, other: Self -> Self. fromFloat (powF64 (toFloat self) (toFloat other))
+    ;;; Cube root.
+    cbrt = fun self: Self -> Self. fromFloat (cbrtF64 (toFloat self))
+    ;;; Overflow-safe hypotenuse $\sqrt{\text{self}^2 + y^2}$.
+    hypot = fun self: Self, y: Self -> Self. fromFloat (hypotF64 (toFloat self) (toFloat y))
+    ;;; Hyperbolic sine.
+    sinh = fun self: Self -> Self. fromFloat (sinhF64 (toFloat self))
+    ;;; Hyperbolic cosine.
+    cosh = fun self: Self -> Self. fromFloat (coshF64 (toFloat self))
+    ;;; Hyperbolic tangent.
+    tanh = fun self: Self -> Self. fromFloat (tanhF64 (toFloat self))
+    ;;; Linear interpolation `self + (other - self) * t`.
+    lerp = fun self: Self, other: Self, t: Self -> Self.
+        fromFloat (toFloat self + (toFloat other - toFloat self) * toFloat t)
+
+    instance /ops/Add Self.
+        add = fun a, b. fromFloat (toFloat a + toFloat b)
+    instance /ops/Sub Self.
+        sub = fun a, b. fromFloat (toFloat a - toFloat b)
+    instance /ops/Mul Self.
+        mul = fun a, b. fromFloat (toFloat a * toFloat b)
+    instance /ops/Div Self.
+        div = fun a, b. fromFloat (toFloat a / toFloat b)
+    instance /ops/Rem Self.
+        rem = fun a, b. fromFloat (remF64 (toFloat a) (toFloat b))
+    instance /ops/Pow Self.
+        pow = fun a, b. fromFloat (powF64 (toFloat a) (toFloat b))
+    instance /ops/Neg Self.
+        neg = fun a. fromFloat (-(toFloat a))
+    instance /ops/Abs Self.
+        abs = fun a. fromFloat (/instr/abs F64 (toFloat a))
+    instance /ops/Eq Self.
+        eq = fun a, b. toBits a == toBits b
+    instance /ops/Ord Self.
+        lt = fun a, b. totalOrderKeyF64 (toFloat a) < totalOrderKeyF64 (toFloat b)
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU64 /hash/fnv_offset (toBits self)
 
 ;;; Ceiling integer division $\lceil a / b \rceil$ for `U32`.
 public divCeil = fun a: U32, b: U32 -> U32.
@@ -225,7 +2433,7 @@ public degrees = fun rad: $T -> T.
 
 ;;; Fractional part of `x` (`x - floor(x)`).
 public fract = fun x: $T -> T.
-    x - /instr/floor T x
+    x - floor x
 
 ;;; Linear interpolation between `a` and `b` by factor `t` (`a + (b - a) * t`).
 public lerp = fun a: $T, b: T, t: T -> T.
@@ -262,7 +2470,7 @@ public lengthSq = fun v: vec $N $T -> T with [N > 0].
 
 ;;; Euclidean length of an N-dimensional floating-point vector.
 public length = fun v: vec $N $T -> T with [N > 0].
-    /instr/sqrt T (dot v v)
+    sqrt (dot v v)
 
 ;;; Squared Euclidean distance between two N-dimensional vectors.
 public distanceSq = fun a: vec $N $T, b: vec N T -> T with [N > 0].
@@ -284,7 +2492,7 @@ public normalize = fun v: vec $N $T -> vec N T with [N > 0].
 
 ;;; Fast GPU-style unit-length normalization via reciprocal square root (`rsqrt`).
 public normalizeFast = fun v: vec $N $T -> vec N T with [N > 0].
-    inv = /instr/rsqrt T (dot v v)
+    inv = rsqrt (dot v v)
     v * splat N inv
 
 ;;; Reflect incident N-dimensional vector `i` about unit surface normal `n`.
@@ -301,7 +2509,7 @@ public refract = fun i: vec $N $T, n: vec N T, eta: T -> vec N T with [N > 0].
     if k < zero.
         splat N zero
     else
-        c = eta * ndoti + /instr/sqrt T k
+        c = eta * ndoti + sqrt k
         i * splat N eta - n * splat N c
 
 ;;; 3D vector cross product generic over floating-point scalar type `T`.

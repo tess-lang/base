@@ -225,6 +225,10 @@ with
         format = fun self. fmtF64 (/refl/convert F64 self)
     instance Format F64.
         format = fun self. fmtF64 self
+    instance Format /math/DetF32.
+        format = fun self. fmtF64 (F64 (self.toFloat ()))
+    instance Format /math/DetF64.
+        format = fun self. fmtF64 (self.toFloat ())
     instance Format F128.
         format = fun self. fmtF64 (/refl/convert F64 self)
     instance Format (ptr $R slice U8).

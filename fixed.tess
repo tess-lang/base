@@ -1,0 +1,1550 @@
+;;; Cross-platform-deterministic pure-integer fixed-point math and linear algebra (`/fixed/*`).
+;;;
+;;; Provides generic `Fixed S Frac` numbers (backed by signed or unsigned integers up to 64 bits
+;;; with `Frac` fractional bits), ergonomic aliases (`Q16_16`, `Q24_8`, `Q2_30`, `Q32_32`, `Q48_16`,
+;;; `UQ16_16`, `UQ32_32`), 100% float-free roots and transcendentals computed in `I128`/`U128`
+;;; Q2.62 intermediate precision, and deterministic fixed-point vectors and quaternions (`Vec2`,
+;;; `Vec3`, `Vec4`, `Quat`) for simulation, physics, lockstep networking, and replay.
+;;;
+;;; Default arithmetic operators (`+`, `-`, `*`, `/`, `%`, `-x`, `+x`) trap on overflow or
+;;; division by zero in `.safe` mode, matching Tess integer semantics, with symmetric truncation
+;;; toward zero for `*` and `/` (`(-a) * b == -(a * b)`). Explicit `*Sat`, `*Wrap`, `*Checked`,
+;;; `mulFloor`, and `mulRound` methods are provided alongside full `/hash/Hash` and pure-integer
+;;; `/io/Format` instances.
+
+;; Pure-integer Q2.62 (`scale = 2^62`) math kernel shared by all `Fixed S Frac` instantiations.
+;; All arithmetic uses only `I64`, `U64`, `I128`, `U128` — zero floating-point instructions.
+
+private q62_one : I128 = I128 1 bshl 62
+private q62_half : I128 = I128 1 bshl 61
+private q62_pi : I128 = I128 14488038916154245685
+private q62_tau : I128 = I128 28976077832308491370
+private q62_pi_2 : I128 = I128 7244019458077122842
+private q62_pi_4 : I128 = I128 3622009729038561421
+private q62_inv_pi_2 : I128 = I128 2935890503282001226
+private q62_ln2 : I128 = I128 3196577161300663915
+private q62_inv_ln2 : I128 = I128 6653256548922161246
+private q62_sqrt1_2 : I128 = I128 3260954456333195553
+
+;; Exact Q2.62 (`1 / k!` and `1 / (2k + 1)`) constants verified to <= 1 LSB on Q32.32.
+private q62_sin_c : array 9 I128 = [
+    I128 -768614336404564651
+    I128 38430716820228233
+    I128 -915017067148291
+    I128 12708570377060
+    I128 -115532457973
+    I128 740592679
+    I128 -3526632
+    I128 12966
+    I128 -38
+]
+
+private q62_cos_c : array 9 I128 = [
+    I128 -2305843009213693952
+    I128 192153584101141163
+    I128 -6405119470038039
+    I128 114377133393536
+    I128 -1270857037706
+    I128 9627704831
+    I128 -52899477
+    I128 220414
+    I128 -720
+]
+
+private q62_exp_c : array 16 I128 = [
+    I128 4611686018427387904
+    I128 2305843009213693952
+    I128 768614336404564651
+    I128 192153584101141163
+    I128 38430716820228233
+    I128 6405119470038039
+    I128 915017067148291
+    I128 114377133393536
+    I128 12708570377060
+    I128 1270857037706
+    I128 115532457973
+    I128 9627704831
+    I128 740592679
+    I128 52899477
+    I128 3526632
+    I128 220414
+]
+
+private q62_log_c : array 14 I128 = [
+    I128 4611686018427387904
+    I128 1537228672809129301
+    I128 922337203685477581
+    I128 658812288346769701
+    I128 512409557603043100
+    I128 419244183493398900
+    I128 354745078340568300
+    I128 307445734561825860
+    I128 271275648142787524
+    I128 242720316759336205
+    I128 219604096115589900
+    I128 200508087757712518
+    I128 184467440737095516
+    I128 170803185867681033
+]
+
+private q62_atan_c : array 14 I128 = [
+    I128 4611686018427387904
+    I128 -1537228672809129301
+    I128 922337203685477581
+    I128 -658812288346769701
+    I128 512409557603043100
+    I128 -419244183493398900
+    I128 354745078340568300
+    I128 -307445734561825860
+    I128 271275648142787524
+    I128 -242720316759336205
+    I128 219604096115589900
+    I128 -200508087757712518
+    I128 184467440737095516
+    I128 -170803185867681033
+]
+
+private q62Mul = fun a: I128, b: I128 -> I128.
+    p = I256 a * I256 b
+    /instr/castWrap I128 (p bshr I256 62)
+
+private q62Div = fun a: I128, b: I128 -> I128.
+    num = I256 a bshl I256 62
+    /instr/castWrap I128 (num / I256 b)
+
+;; Exact floor integer square root for `U128` (`floor(sqrt(n))`).
+private isqrtU128 = fun n: U128 -> U128.
+    when n <= U128 1. return n
+    hi = /instr/castWrap U64 (n bshr 64)
+    lo = /instr/castWrap U64 n
+    msb : U32 = if hi != 0. 127 - /instr/castWrap U32 (/instr/clz U64 hi)
+        else 63 - /instr/castWrap U32 (/instr/clz U64 lo)
+    x = local U128 1 bshl U128 ((msb bshr 1) + 1)
+    loop do
+        nx = (x + n / x) bshr 1
+        when nx >= x. break
+        x <- nx
+    x
+
+;; Exact floor integer square root for `U256` (`floor(sqrt(n))`) used for high-precision `Q2.62` and `Fixed I64`.
+private isqrtU256 = fun n: U256 -> U256.
+    when n <= U256 1. return n
+    w3 = /instr/castWrap U64 (n bshr 192)
+    w2 = /instr/castWrap U64 (n bshr 128)
+    w1 = /instr/castWrap U64 (n bshr 64)
+    w0 = /instr/castWrap U64 n
+    msb : U32 = if w3 != 0. 255 - /instr/castWrap U32 (/instr/clz U64 w3)
+        else if w2 != 0. 191 - /instr/castWrap U32 (/instr/clz U64 w2)
+        else if w1 != 0. 127 - /instr/castWrap U32 (/instr/clz U64 w1)
+        else 63 - /instr/castWrap U32 (/instr/clz U64 w0)
+    x = local U256 1 bshl U256 ((msb bshr 1) + 1)
+    loop do
+        nx = (x + n / x) bshr 1
+        when nx >= x. break
+        x <- nx
+    x
+
+private Q62SinCos = struct {
+    .s: I128 = I128 0
+    .c: I128 = I128 0
+}
+
+private q62SinPoly = fun r: I128 -> I128.
+    r2 = q62Mul r r
+    acc = local q62_sin_c[8]
+    i = local USize 8
+    while i > 0.
+        i <- i - 1
+        acc <- q62_sin_c[i] + q62Mul r2 acc
+    r + q62Mul r (q62Mul r2 acc)
+
+private q62CosPoly = fun r: I128 -> I128.
+    r2 = q62Mul r r
+    acc = local q62_cos_c[8]
+    i = local USize 8
+    while i > 0.
+        i <- i - 1
+        acc <- q62_cos_c[i] + q62Mul r2 acc
+    q62_one + q62Mul r2 acc
+
+private q62SinCos = fun x_in: I128 -> Q62SinCos.
+    ;; Reduce `x_in` (in Q2.62, arbitrary magnitude within `I128`) modulo `pi/2` using `I256` intermediate.
+    ;; `q = round(x / (pi/2))`, `r = x - q * (pi/2)` with `|r| <= pi/4`.
+    neg = x_in < I128 0
+    ax = if neg. -x_in else x_in
+    ;; Exact quotient `q = floor((ax + pi/4) / (pi/2))`.
+    q_full = (I256 ax + I256 q62_pi_4) / I256 q62_pi_2
+    r_pos = /instr/castWrap I128 (I256 ax - q_full * I256 q62_pi_2)
+    r = if neg. -r_pos else r_pos
+    q_raw = /instr/castWrap U32 (q_full band I256 3)
+    q = if neg. (4 - q_raw) band 3 else q_raw
+    ks = q62SinPoly r
+    kc = q62CosPoly r
+    match q.
+        0 => Q62SinCos{ .s = ks, .c = kc }
+        1 => Q62SinCos{ .s = kc, .c = -ks }
+        2 => Q62SinCos{ .s = -ks, .c = -kc }
+        _ => Q62SinCos{ .s = -kc, .c = ks }
+
+private q62AtanUnit = fun x_in: I128 -> I128.
+    ;; Input `0 <= x_in <= q62_one` (Q2.62). Apply two half-angle reductions to `[0, tan(pi/16)]`.
+    x = local x_in
+    k = local U32 0
+    while k < 2.
+        rad = /instr/castWrap U256 (I256 q62_one * I256 q62_one + I256 x * I256 x)
+        sq = /instr/castWrap I128 (isqrtU256 rad)
+        x <- q62Div x (q62_one + sq)
+        k <- k + 1
+    x2 = q62Mul x x
+    acc = local q62_atan_c[13]
+    i = local USize 13
+    while i > 0.
+        i <- i - 1
+        acc <- q62_atan_c[i] + q62Mul x2 acc
+    (q62Mul x acc) bshl 2
+
+private q62Atan = fun x_in: I128 -> I128.
+    when x_in == I128 0. return I128 0
+    neg = x_in < I128 0
+    ax = if neg. -x_in else x_in
+    res = if ax <= q62_one.
+        q62AtanUnit ax
+    else
+        inv = q62Div q62_one ax
+        q62_pi_2 - q62AtanUnit inv
+    if neg. -res else res
+
+private q62Atan2 = fun y: I128, x: I128 -> I128.
+    when x == I128 0.
+        when y > I128 0. return q62_pi_2
+        when y < I128 0. return -q62_pi_2
+        return I128 0
+    when y == I128 0.
+        return if x < I128 0. q62_pi else I128 0
+    ay = if y < I128 0. -y else y
+    ax = if x < I128 0. -x else x
+    ang = if ay <= ax.
+        q62AtanUnit (q62Div ay ax)
+    else
+        q62_pi_2 - q62AtanUnit (q62Div ax ay)
+    res = if x < I128 0. q62_pi - ang else ang
+    if y < I128 0. -res else res
+
+private q62ExpPoly = fun r: I128 -> I128.
+    ;; Input `|r| <= ln(2)/2` in Q2.62; returns `exp(r)` in Q2.62.
+    acc = local q62_exp_c[15]
+    i = local USize 15
+    while i > 0.
+        i <- i - 1
+        acc <- q62_exp_c[i] + q62Mul r acc
+    q62_one + q62Mul r acc
+
+private q62LogPos = fun m_in: I128 -> I128.
+    ;; Input `m_in > 0` in Q2.62 (arbitrary positive `I128`); returns `ln(m_in)` in Q2.62.
+    u = /instr/castWrap U128 m_in
+    hi = /instr/castWrap U64 (u bshr 64)
+    lo = /instr/castWrap U64 u
+    msb : I32 = if hi != 0. 127 - /instr/castWrap I32 (/instr/clz U64 hi)
+        else 63 - /instr/castWrap I32 (/instr/clz U64 lo)
+    ;; Normalize `m` into `[1.0, 2.0)` in Q2.62 (`bit 62` set), tracking shift `k = msb - 62`.
+    k = local msb - 62
+    m = local if k >= 0. m_in bshr /instr/castWrap I128 k else m_in bshl /instr/castWrap I128 (-k)
+    when m > q62_one + q62_half - (q62_one bshr 3).
+        ;; Shift `[sqrt(2), 2)` down to `[sqrt(2)/2, 1)` so `|s| <= 0.1716`.
+        m <- m bshr 1
+        k <- k + 1
+    s = q62Div (m - q62_one) (m + q62_one)
+    s2 = q62Mul s s
+    acc = local q62_log_c[13]
+    i = local USize 13
+    while i > 0.
+        i <- i - 1
+        acc <- q62_log_c[i] + q62Mul s2 acc
+    ln_m = (q62Mul s acc) bshl 1
+    ln_m + I128 k * q62_ln2
+
+private q62Log2Pos = fun m_in: I128 -> I128.
+    u = /instr/castWrap U128 m_in
+    ;; Exact fast path for pure powers of two.
+    when u band (u - U128 1) == U128 0.
+        hi = /instr/castWrap U64 (u bshr 64)
+        lo = /instr/castWrap U64 u
+        msb : I32 = if hi != 0. 127 - /instr/castWrap I32 (/instr/clz U64 hi)
+            else 63 - /instr/castWrap I32 (/instr/clz U64 lo)
+        return I128 (msb - 62) * q62_one
+    q62Mul (q62LogPos m_in) q62_inv_ln2
+
+private q62Exp2 = fun x_in: I128 -> I128.
+    ;; Returns `2^x` in Q2.62, clamping to `0` on underflow and saturating near `I128` max on overflow.
+    k_i = local /instr/castWrap I32 (x_in bshr 62)
+    f = local x_in - (I128 k_i bshl 62)
+    when f > q62_half.
+        f <- f - q62_one
+        k_i <- k_i + 1
+    when k_i < -63. return I128 0
+    when k_i >= 64. return /math/maxInt I128
+    r = q62Mul f q62_ln2
+    e_r = q62ExpPoly r
+    if k_i >= 0.
+        e_r bshl /instr/castWrap I128 k_i
+    else
+        e_r bshr /instr/castWrap I128 (-k_i)
+
+private q62Exp = fun x_in: I128 -> I128.
+    q62Exp2 (q62Mul x_in q62_inv_ln2)
+
+;; Compile-time predicate validating `Fixed S Frac` parameters.
+private validFixedSpec = fun erase S: Type, erase Frac: Nat -> Bool.
+    match /refl/typeInfo S.
+        .int ii =>
+            (ii.bits == 8 or ii.bits == 16 or ii.bits == 32 or ii.bits == 64)
+                and Frac >= 1
+                and Frac <= (if ii.signed. I256 (ii.bits - 2) else I256 (ii.bits - 1))
+        _ => false
+
+private fixedIsSigned = fun erase S: Type -> Bool.
+    match /refl/typeInfo S.
+        .int ii => ii.signed
+        _ => false
+
+private fixedBitWidth = fun erase S: Type -> U32.
+    match /refl/typeInfo S.
+        .int ii => U32 ii.bits
+        _ => 32
+
+private fixedWideType = fun erase S: Type -> Type.
+    match /refl/typeInfo S.
+        .int ii => /comptime/bitInt ii.signed (ii.bits * 2)
+        _ => I64
+
+private fixedUWideType = fun erase S: Type -> Type.
+    match /refl/typeInfo S.
+        .int ii => /comptime/bitInt false (ii.bits * 2)
+        _ => U64
+
+private scaleConstFromQ64 = fun erase S: Type, erase Frac: Nat, int_part: U64, frac_q64: U64 -> S
+    with [validFixedSpec S Frac].
+        f_u32 : U32 = /instr/castWrap U32 Frac
+        ;; Round `frac_q64` (representing fractional part * 2^64) to `Frac` bits using round-half-up.
+        shift_down = 64 - f_u32
+        half_bit = U64 1 bshl U64 (shift_down - 1)
+        rounded_frac = (/instr/addWrap U64 frac_q64 half_bit) bshr U64 shift_down
+        ;; Check carry into integer part if `frac_q64 + half_bit` wrapped.
+        carry : U64 = if /instr/addWrap U64 frac_q64 half_bit < frac_q64. 1 else 0
+        raw_u64 = ((int_part + carry) bshl U64 f_u32) + rounded_frac
+        /instr/castWrap S raw_u64
+
+;;; Simultaneous sine and cosine pair returned by fixed-point `sincos`.
+public SinCos = fun F: Type -> Type.
+    struct {
+        ;;; Sine component `sin(x)`.
+        .sin: F
+        ;;; Cosine component `cos(x)`.
+        .cos: F
+    }
+
+;;; Generic pure-integer fixed-point number backed by integer type `S` with `Frac` fractional bits.
+;;;
+;;; `S` may be any signed or unsigned fixed-width integer of `8`, `16`, `32`, or `64` bits,
+;;; with `1 <= Frac <= bits - 2` (signed) or `1 <= Frac <= bits - 1` (unsigned) so `0`, `1`,
+;;; and `0.5` are always representable.
+public Fixed = fun S: Type, erase Frac: Nat -> Type.
+    newtype struct {
+        ;;; Raw scaled backing integer (`value = raw / 2^Frac`).
+        .raw: S = /instr/castWrap S 0
+    } with
+        private Signed : Bool = fixedIsSigned S
+        private Bits : U32 = fixedBitWidth S
+        private Wide : Type = fixedWideType S
+        private FracU32 : U32 = /instr/castWrap U32 Frac
+
+        ;;; Backing integer storage type (`S`).
+        Storage : Type = S
+        ;;; Number of fractional bits (`Frac`).
+        frac_bits : U32 = FracU32
+        ;;; Whether the backing storage is signed.
+        is_signed : Bool = Signed
+
+        ;;; Additive identity `0`.
+        zero : Self = Self{ .raw = /instr/castWrap S 0 }
+        ;;; Multiplicative identity `1`.
+        one : Self = Self{ .raw = /instr/shlWrap S (/instr/castWrap S 1) (/instr/castWrap S FracU32) }
+        ;;; One half (`0.5`).
+        half : Self = Self{ .raw = /instr/shlWrap S (/instr/castWrap S 1) (/instr/castWrap S (FracU32 - 1)) }
+        ;;; Smallest positive representable step (`2^-Frac`).
+        eps : Self = Self{ .raw = /instr/castWrap S 1 }
+        ;;; Minimum representable value.
+        min_val : Self = Self{ .raw = /math/minInt S }
+        ;;; Maximum representable value.
+        max_val : Self = Self{ .raw = /math/maxInt S }
+
+        private min_s : S = /math/minInt S
+        private max_s : S = /math/maxInt S
+        private min_w : Wide = /instr/castWrap Wide min_s
+        private max_w : Wide = /instr/castWrap Wide max_s
+        private zero_w : Wide = /instr/castWrap Wide 0
+        private one_s : S = /instr/shlWrap S (/instr/castWrap S 1) (/instr/castWrap S FracU32)
+        private half_s : S = /instr/shlWrap S (/instr/castWrap S 1) (/instr/castWrap S (FracU32 - 1))
+        private frac_mask_s : S = /instr/subWrap S one_s (/instr/castWrap S 1)
+        private frac_w : Wide = /instr/castWrap Wide FracU32
+
+        private clampWideToS = fun w: Wide -> S.
+            if w < min_w. min_s
+            else if w > max_w. max_s
+            else /instr/castWrap S w
+
+        private checkWideToS = fun w: Wide -> S with [/ctrl/Reject].
+            when w < min_w or w > max_w. unwind ()
+            /instr/castWrap S w
+
+        private trapWideToS = fun w: Wide -> S.
+            when w < min_w or w > max_w. trap
+            /instr/castWrap S w
+
+        ;; Symmetric truncation right-shift by `Frac`: `(-p) / 2^Frac == -(p / 2^Frac)`.
+        private symShiftRight = fun p: Wide -> Wide.
+            if Signed and p < zero_w.
+                ;; Add `(2^Frac - 1)` before arithmetic shift so negative products truncate toward zero.
+                bias = /instr/subWrap Wide (/instr/shlWrap Wide (/instr/castWrap Wide 1) frac_w) (/instr/castWrap Wide 1)
+                /instr/shrWrap Wide (/instr/addWrap Wide p bias) frac_w
+            else
+                /instr/shrWrap Wide p frac_w
+
+        ;; Symmetric round-half-away-from-zero right-shift by `Frac`.
+        private symRoundRight = fun p: Wide -> Wide.
+            half_w = /instr/shlWrap Wide (/instr/castWrap Wide 1) (/instr/castWrap Wide (FracU32 - 1))
+            if Signed and p < zero_w.
+                ap = /instr/negWrap Wide p
+                q = /instr/shrWrap Wide (/instr/addWrap Wide ap half_w) frac_w
+                /instr/negWrap Wide q
+            else
+                /instr/shrWrap Wide (/instr/addWrap Wide p half_w) frac_w
+
+        private toQ62 = fun self: Self -> I128.
+            r128 : I128 = if Signed.
+                /instr/castWrap I128 (/instr/castWrap I64 self.raw)
+            else
+                /instr/castWrap I128 (/instr/castWrap U64 self.raw)
+            sh = 62 - /instr/castWrap I32 FracU32
+            if sh >= 0. r128 bshl /instr/castWrap I128 sh
+            else r128 bshr /instr/castWrap I128 (-sh)
+
+        private fromQ62 = fun q: I128 -> Self.
+            sh = 62 - /instr/castWrap I32 FracU32
+            scaled = if sh > 0.
+                ;; Round-half-away-from-zero when narrowing Q2.62 down to `Frac` bits.
+                half_b = I128 1 bshl /instr/castWrap I128 (sh - 1)
+                if q < I128 0.
+                    -(((-q) + half_b) bshr /instr/castWrap I128 sh)
+                else
+                    (q + half_b) bshr /instr/castWrap I128 sh
+            else if sh == 0. q
+            else q bshl /instr/castWrap I128 (-sh)
+            if Signed.
+                lo128 = /instr/castWrap I128 (/instr/castWrap I64 min_s)
+                hi128 = /instr/castWrap I128 (/instr/castWrap I64 max_s)
+                when scaled < lo128 or scaled > hi128. trap
+                Self{ .raw = /instr/castWrap S scaled }
+            else
+                hi128 = /instr/castWrap I128 (/instr/castWrap U64 max_s)
+                when scaled < I128 0 or scaled > hi128. trap
+                Self{ .raw = /instr/castWrap S scaled }
+
+        private fromQ62Sat = fun q: I128 -> Self.
+            sh = 62 - /instr/castWrap I32 FracU32
+            scaled = if sh > 0.
+                half_b = I128 1 bshl /instr/castWrap I128 (sh - 1)
+                if q < I128 0.
+                    -(((-q) + half_b) bshr /instr/castWrap I128 sh)
+                else
+                    (q + half_b) bshr /instr/castWrap I128 sh
+            else if sh == 0. q
+            else q bshl /instr/castWrap I128 (-sh)
+            if Signed.
+                lo128 = /instr/castWrap I128 (/instr/castWrap I64 min_s)
+                hi128 = /instr/castWrap I128 (/instr/castWrap I64 max_s)
+                if scaled < lo128. min_val
+                else if scaled > hi128. max_val
+                else Self{ .raw = /instr/castWrap S scaled }
+            else
+                hi128 = /instr/castWrap I128 (/instr/castWrap U64 max_s)
+                if scaled <= I128 0. zero
+                else if scaled > hi128. max_val
+                else Self{ .raw = /instr/castWrap S scaled }
+
+        ;;; Construct from a raw pre-scaled backing integer.
+        fromRaw = fun raw: S -> Self. Self{ .raw = raw }
+
+        ;;; Extract the raw scaled backing integer.
+        toRaw = fun self: Self -> S. self.raw
+
+        ;;; Construct from an integer `n`, trapping on overflow in `.safe` mode.
+        fromInt = fun n: S -> Self.
+            w = /instr/shlWrap Wide (/instr/castWrap Wide n) frac_w
+            Self{ .raw = trapWideToS w }
+
+        ;;; Saturating construction from integer `n`.
+        fromIntSat = fun n: S -> Self.
+            w = /instr/shlWrap Wide (/instr/castWrap Wide n) frac_w
+            Self{ .raw = clampWideToS w }
+
+        ;;; Checked construction from integer `n`, unwinding `/ctrl/Reject` on overflow.
+        fromIntChecked = fun n: S -> Self with [/ctrl/Reject].
+            w = /instr/shlWrap Wide (/instr/castWrap Wide n) frac_w
+            Self{ .raw = checkWideToS w }
+
+        ;;; Exact rational construction `num / den`, trapping on division by zero or overflow.
+        fromRatio = fun num: S, den: S -> Self.
+            when den == /instr/castWrap S 0. trap
+            n_w = /instr/shlWrap Wide (/instr/castWrap Wide num) frac_w
+            d_w = /instr/castWrap Wide den
+            q = /instr/div Wide n_w d_w
+            Self{ .raw = trapWideToS q }
+
+        ;;; Saturating rational construction `num / den` (traps only when `den == 0`).
+        fromRatioSat = fun num: S, den: S -> Self.
+            when den == /instr/castWrap S 0. trap
+            n_w = /instr/shlWrap Wide (/instr/castWrap Wide num) frac_w
+            d_w = /instr/castWrap Wide den
+            when Signed and n_w == /math/minInt Wide and d_w == /instr/castWrap Wide -1.
+                return max_val
+            q = /instr/div Wide n_w d_w
+            Self{ .raw = clampWideToS q }
+
+        ;;; Checked rational construction `num / den`, unwinding `/ctrl/Reject` on division by zero or overflow.
+        fromRatioChecked = fun num: S, den: S -> Self with [/ctrl/Reject].
+            when den == /instr/castWrap S 0. unwind ()
+            n_w = /instr/shlWrap Wide (/instr/castWrap Wide num) frac_w
+            d_w = /instr/castWrap Wide den
+            q = /instr/divChecked Wide n_w d_w
+            Self{ .raw = checkWideToS q }
+
+        ;;; Deterministic conversion from `F64` via exact IEEE-754 bit extraction, trapping on NaN, Inf, or overflow.
+        fromF64 = fun x: F64 -> Self.
+            fromF64Checked x where
+                /ctrl/Unwind _ => trap
+
+        ;;; Checked deterministic conversion from `F64`, unwinding `/ctrl/Reject` on NaN, Inf, or out-of-range.
+        fromF64Checked = fun x: F64 -> Self with [/ctrl/Reject].
+            u = /refl/bitCast U64 x
+            sign = u bshr 63 != 0
+            au = u band 0x7FFF_FFFF_FFFF_FFFF
+            when au >= 0x7FF0_0000_0000_0000. unwind ()
+            when au == 0. return zero
+            when not Signed and sign. unwind ()
+            bexp = /instr/castWrap I32 ((au bshr 52) band 0x7FF)
+            mant = local au band 0x000F_FFFF_FFFF_FFFF
+            exp = local I32 0
+            if bexp == 0.
+                exp <- -1022 - 52
+            else
+                mant <- mant bor (U64 1 bshl 52)
+                exp <- bexp - 1023 - 52
+            ;; Scaled raw magnitude is `mant * 2^(exp + Frac)`.
+            shift = exp + /instr/castWrap I32 FracU32
+            mag = local U128 0
+            if shift >= 0.
+                when shift >= 64. unwind ()
+                mag <- U128 mant bshl /instr/castWrap U128 shift
+            else
+                rsh = -shift
+                if rsh >= 64.
+                    mag <- U128 0
+                else
+                    ;; Round-half-away-from-zero.
+                    half_b = U64 1 bshl /instr/castWrap U64 (rsh - 1)
+                    mag <- U128 ((/instr/addWrap U64 mant half_b) bshr /instr/castWrap U64 rsh)
+            if Signed.
+                max_pos = /instr/castWrap U128 (/instr/castWrap U64 max_s)
+                if sign.
+                    max_neg = max_pos + U128 1
+                    when mag > max_neg. unwind ()
+                    when mag == max_neg. return min_val
+                    Self{ .raw = /instr/negWrap S (/instr/castWrap S mag) }
+                else
+                    when mag > max_pos. unwind ()
+                    Self{ .raw = /instr/castWrap S mag }
+            else
+                max_u = /instr/castWrap U128 (/instr/castWrap U64 max_s)
+                when mag > max_u. unwind ()
+                Self{ .raw = /instr/castWrap S mag }
+
+        ;;; Saturating deterministic conversion from `F64` (NaN maps to `zero`).
+        fromF64Sat = fun x: F64 -> Self.
+            when /math/isNan x. return zero
+            fromF64Checked x where
+                /ctrl/Unwind _ => if x < 0.0. min_val else max_val
+
+        ;;; Deterministic conversion from `F32`, trapping on NaN, Inf, or overflow.
+        fromF32 = fun x: F32 -> Self. fromF64 (F64 x)
+
+        ;;; Checked deterministic conversion from `F32`, unwinding `/ctrl/Reject` on NaN, Inf, or out-of-range.
+        fromF32Checked = fun x: F32 -> Self with [/ctrl/Reject]. fromF64Checked (F64 x)
+
+        ;;; Saturating deterministic conversion from `F32` (NaN maps to `zero`).
+        fromF32Sat = fun x: F32 -> Self. fromF64Sat (F64 x)
+
+        ;;; Convert to IEEE-754 `F64` deterministically.
+        toF64 = fun self: Self -> F64.
+            /math/ldexp (/instr/intToFloat F64 self.raw) (0 - /instr/castWrap I32 FracU32)
+
+        ;;; Convert to IEEE-754 `F32` deterministically.
+        toF32 = fun self: Self -> F32.
+            /refl/convert F32 (self.toF64 ())
+
+        ;;; Truncate fractional part toward zero to integer `S`.
+        toIntTrunc = fun self: Self -> S.
+            if Signed and self.raw < /instr/castWrap S 0.
+                /instr/shrWrap S (/instr/addWrap S self.raw frac_mask_s) (/instr/castWrap S FracU32)
+            else
+                /instr/shrWrap S self.raw (/instr/castWrap S FracU32)
+
+        ;;; Floor toward $-\infty$ to integer `S`.
+        toIntFloor = fun self: Self -> S.
+            /instr/shrWrap S self.raw (/instr/castWrap S FracU32)
+
+        ;;; Ceiling toward $+\infty$ to integer `S`.
+        toIntCeil = fun self: Self -> S.
+            f = self.toIntFloor ()
+            if /instr/bitAnd S self.raw frac_mask_s != /instr/castWrap S 0.
+                /instr/add S f (/instr/castWrap S 1)
+            else
+                f
+
+        ;;; Round to nearest integer `S` (halfway cases away from zero).
+        toIntRound = fun self: Self -> S.
+            self.round().toIntTrunc ()
+
+        ;;; Checked addition, unwinding `/ctrl/Reject` on overflow.
+        addChecked = fun self: Self, other: Self -> Self with [/ctrl/Reject].
+            Self{ .raw = /instr/addChecked S self.raw other.raw }
+
+        ;;; Saturating addition.
+        addSat = fun self: Self, other: Self -> Self.
+            Self{ .raw = /instr/addSat S self.raw other.raw }
+
+        ;;; Wrapping addition.
+        addWrap = fun self: Self, other: Self -> Self.
+            Self{ .raw = /instr/addWrap S self.raw other.raw }
+
+        ;;; Checked subtraction, unwinding `/ctrl/Reject` on overflow.
+        subChecked = fun self: Self, other: Self -> Self with [/ctrl/Reject].
+            Self{ .raw = /instr/subChecked S self.raw other.raw }
+
+        ;;; Saturating subtraction.
+        subSat = fun self: Self, other: Self -> Self.
+            Self{ .raw = /instr/subSat S self.raw other.raw }
+
+        ;;; Wrapping subtraction.
+        subWrap = fun self: Self, other: Self -> Self.
+            Self{ .raw = /instr/subWrap S self.raw other.raw }
+
+        ;;; Multiplication with symmetric truncation toward zero, trapping on overflow in `.safe` mode.
+        mul = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = trapWideToS (symShiftRight p) }
+
+        ;;; Multiplication using fast floor arithmetic right shift (`>> Frac`), trapping on overflow.
+        mulFloor = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = trapWideToS (/instr/shrWrap Wide p frac_w) }
+
+        ;;; Multiplication with symmetric round-half-away-from-zero, trapping on overflow.
+        mulRound = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = trapWideToS (symRoundRight p) }
+
+        ;;; Checked multiplication (symmetric truncation), unwinding `/ctrl/Reject` on overflow.
+        mulChecked = fun self: Self, other: Self -> Self with [/ctrl/Reject].
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = checkWideToS (symShiftRight p) }
+
+        ;;; Saturating multiplication (symmetric truncation).
+        mulSat = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = clampWideToS (symShiftRight p) }
+
+        ;;; Saturating multiplication with symmetric round-half-away-from-zero.
+        mulRoundSat = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = clampWideToS (symRoundRight p) }
+
+        ;;; Wrapping multiplication (symmetric truncation).
+        mulWrap = fun self: Self, other: Self -> Self.
+            p = /instr/mulWrap Wide (/instr/castWrap Wide self.raw) (/instr/castWrap Wide other.raw)
+            Self{ .raw = /instr/castWrap S (symShiftRight p) }
+
+        ;;; Division with symmetric truncation toward zero, trapping on division by zero or overflow.
+        div = fun self: Self, other: Self -> Self.
+            when other.raw == /instr/castWrap S 0. trap
+            num = /instr/shlWrap Wide (/instr/castWrap Wide self.raw) frac_w
+            den = /instr/castWrap Wide other.raw
+            q = /instr/div Wide num den
+            Self{ .raw = trapWideToS q }
+
+        ;;; Checked division, unwinding `/ctrl/Reject` on division by zero or overflow.
+        divChecked = fun self: Self, other: Self -> Self with [/ctrl/Reject].
+            when other.raw == /instr/castWrap S 0. unwind ()
+            num = /instr/shlWrap Wide (/instr/castWrap Wide self.raw) frac_w
+            den = /instr/castWrap Wide other.raw
+            q = /instr/divChecked Wide num den
+            Self{ .raw = checkWideToS q }
+
+        ;;; Saturating division (traps only on division by zero).
+        divSat = fun self: Self, other: Self -> Self.
+            when other.raw == /instr/castWrap S 0. trap
+            num = /instr/shlWrap Wide (/instr/castWrap Wide self.raw) frac_w
+            den = /instr/castWrap Wide other.raw
+            when Signed and num == /math/minInt Wide and den == /instr/castWrap Wide -1.
+                return max_val
+            q = /instr/div Wide num den
+            Self{ .raw = clampWideToS q }
+
+        ;;; Remainder `self % other`, trapping on division by zero.
+        rem = fun self: Self, other: Self -> Self.
+            Self{ .raw = /instr/rem S self.raw other.raw }
+
+        ;;; Checked remainder, unwinding `/ctrl/Reject` on division by zero.
+        remChecked = fun self: Self, other: Self -> Self with [/ctrl/Reject].
+            Self{ .raw = /instr/remChecked S self.raw other.raw }
+
+        ;;; Checked negation, unwinding `/ctrl/Reject` on signed `min_val` overflow.
+        negChecked = fun self: Self -> Self with [/ctrl/Reject].
+            Self{ .raw = /instr/negChecked S self.raw }
+
+        ;;; Saturating negation (`min_val` clamps to `max_val`).
+        negSat = fun self: Self -> Self.
+            if Signed and self.raw == min_s. max_val
+            else Self{ .raw = /instr/negWrap S self.raw }
+
+        ;;; Wrapping negation.
+        negWrap = fun self: Self -> Self.
+            Self{ .raw = /instr/negWrap S self.raw }
+
+        ;;; Checked absolute value, unwinding `/ctrl/Reject` on signed `min_val` overflow.
+        absChecked = fun self: Self -> Self with [/ctrl/Reject].
+            if Signed and self.raw == min_s. unwind ()
+            else Self{ .raw = /instr/abs S self.raw }
+
+        ;;; Saturating absolute value (`min_val` clamps to `max_val`).
+        absSat = fun self: Self -> Self.
+            if Signed and self.raw == min_s. max_val
+            else Self{ .raw = /instr/abs S self.raw }
+
+        ;;; Largest integer-valued fixed-point number less than or equal to `self`.
+        floor = fun self: Self -> Self.
+            Self{ .raw = /instr/bitAnd S self.raw (/instr/bitNot S frac_mask_s) }
+
+        ;;; Smallest integer-valued fixed-point number greater than or equal to `self`.
+        ceil = fun self: Self -> Self.
+            f = self.floor ()
+            if /instr/bitAnd S self.raw frac_mask_s != /instr/castWrap S 0.
+                Self{ .raw = /instr/add S f.raw one_s }
+            else
+                f
+
+        ;;; Truncate fractional bits toward zero.
+        trunc = fun self: Self -> Self.
+            if Signed and self.raw < /instr/castWrap S 0.
+                self.ceil ()
+            else
+                self.floor ()
+
+        ;;; Round to nearest integer-valued fixed-point number (halfway cases away from zero).
+        round = fun self: Self -> Self.
+            if Signed and self.raw < /instr/castWrap S 0.
+                ;; Subtract `0.5` and truncate toward zero (equivalent to negating `round(-x)`).
+                adj = /instr/sub S self.raw half_s
+                Self{ .raw = adj }.trunc ()
+            else
+                adj = /instr/add S self.raw half_s
+                Self{ .raw = adj }.floor ()
+
+        ;;; Fractional part `self - floor(self)` in `[0, 1)`.
+        fract = fun self: Self -> Self.
+            Self{ .raw = /instr/bitAnd S self.raw frac_mask_s }
+
+        ;;; Sign of `self` (`-1`, `0`, or `+1` for signed; `0` or `+1` for unsigned).
+        signum = fun self: Self -> Self.
+            z = /instr/castWrap S 0
+            if self.raw > z. one
+            else if Signed and self.raw < z. Self{ .raw = /instr/negWrap S one_s }
+            else zero
+
+        ;;; Smaller of `self` and `other`.
+        min = fun self: Self, other: Self -> Self.
+            if self.raw < other.raw. self else other
+
+        ;;; Larger of `self` and `other`.
+        max = fun self: Self, other: Self -> Self.
+            if self.raw > other.raw. self else other
+
+        ;;; Clamp `self` to `[lo, hi]`.
+        clamp = fun self: Self, lo: Self, hi: Self -> Self.
+            (self.min hi).max lo
+
+        ;;; Linear interpolation `self + (other - self) * t` computed in widened precision.
+        lerp = fun self: Self, other: Self, t: Self -> Self.
+            diff = /instr/subWrap Wide (/instr/castWrap Wide other.raw) (/instr/castWrap Wide self.raw)
+            prod = /instr/mulWrap Wide diff (/instr/castWrap Wide t.raw)
+            res = /instr/addWrap Wide (/instr/castWrap Wide self.raw) (symShiftRight prod)
+            Self{ .raw = trapWideToS res }
+
+        ;;; Widened 2-component dot product `ax * bx + ay * by` with a single final rounding step.
+        dot2 = fun ax: Self, ay: Self, bx: Self, by: Self -> Self.
+            p0 = /instr/mulWrap Wide (/instr/castWrap Wide ax.raw) (/instr/castWrap Wide bx.raw)
+            p1 = /instr/mulWrap Wide (/instr/castWrap Wide ay.raw) (/instr/castWrap Wide by.raw)
+            sum = /instr/add Wide p0 p1
+            Self{ .raw = trapWideToS (symShiftRight sum) }
+
+        ;;; Widened 3-component dot product `ax * bx + ay * by + az * bz` with a single final rounding step.
+        dot3 = fun ax: Self, ay: Self, az: Self, bx: Self, by: Self, bz: Self -> Self.
+            p0 = /instr/mulWrap Wide (/instr/castWrap Wide ax.raw) (/instr/castWrap Wide bx.raw)
+            p1 = /instr/mulWrap Wide (/instr/castWrap Wide ay.raw) (/instr/castWrap Wide by.raw)
+            p2 = /instr/mulWrap Wide (/instr/castWrap Wide az.raw) (/instr/castWrap Wide bz.raw)
+            sum = /instr/add Wide (/instr/add Wide p0 p1) p2
+            Self{ .raw = trapWideToS (symShiftRight sum) }
+
+        ;;; Widened 4-component dot product with a single final rounding step.
+        dot4 = fun ax: Self, ay: Self, az: Self, aw: Self, bx: Self, by: Self, bz: Self, bw: Self -> Self.
+            p0 = /instr/mulWrap Wide (/instr/castWrap Wide ax.raw) (/instr/castWrap Wide bx.raw)
+            p1 = /instr/mulWrap Wide (/instr/castWrap Wide ay.raw) (/instr/castWrap Wide by.raw)
+            p2 = /instr/mulWrap Wide (/instr/castWrap Wide az.raw) (/instr/castWrap Wide bz.raw)
+            p3 = /instr/mulWrap Wide (/instr/castWrap Wide aw.raw) (/instr/castWrap Wide bw.raw)
+            sum = /instr/add Wide (/instr/add Wide p0 p1) (/instr/add Wide p2 p3)
+            Self{ .raw = trapWideToS (symShiftRight sum) }
+
+        ;;; Exact pure-integer square root, unwinding `/ctrl/Reject` when `self < 0`.
+        sqrtChecked = fun self: Self -> Self with [/ctrl/Reject].
+            when Signed and self.raw < /instr/castWrap S 0. unwind ()
+            when self.raw == /instr/castWrap S 0. return zero
+            u_raw : U128 = if Signed.
+                /instr/castWrap U128 (/instr/castWrap U64 (/instr/castWrap I64 self.raw))
+            else
+                /instr/castWrap U128 (/instr/castWrap U64 self.raw)
+            rad = u_raw bshl U128 FracU32
+            r = isqrtU128 rad
+            Self{ .raw = /instr/castWrap S r }
+
+        ;;; Exact pure-integer square root, trapping when `self < 0`.
+        sqrt = fun self: Self -> Self.
+            self.sqrtChecked () where
+                /ctrl/Unwind _ => trap
+
+        ;;; Pure-integer reciprocal square root (`1 / sqrt(self)`), trapping when `self <= 0`.
+        rsqrt = fun self: Self -> Self.
+            when self.raw <= /instr/castWrap S 0. trap
+            one.div (self.sqrt ())
+
+        ;;; Overflow-safe pure-integer hypotenuse $\sqrt{\text{self}^2 + y^2}$.
+        hypot = fun self: Self, y: Self -> Self.
+            a_u : U128 = if Signed and self.raw < /instr/castWrap S 0.
+                /instr/castWrap U128 (/instr/negWrap I128 (/instr/castWrap I128 (/instr/castWrap I64 self.raw)))
+            else if Signed.
+                /instr/castWrap U128 (/instr/castWrap U64 (/instr/castWrap I64 self.raw))
+            else
+                /instr/castWrap U128 (/instr/castWrap U64 self.raw)
+            b_u : U128 = if Signed and y.raw < /instr/castWrap S 0.
+                /instr/castWrap U128 (/instr/negWrap I128 (/instr/castWrap I128 (/instr/castWrap I64 y.raw)))
+            else if Signed.
+                /instr/castWrap U128 (/instr/castWrap U64 (/instr/castWrap I64 y.raw))
+            else
+                /instr/castWrap U128 (/instr/castWrap U64 y.raw)
+            sum_sq = U256 a_u * U256 a_u + U256 b_u * U256 b_u
+            r = isqrtU256 sum_sq
+            max_u = U256 (/instr/castWrap U64 max_s)
+            when r > max_u. trap
+            Self{ .raw = /instr/castWrap S r }
+
+        ;;; Pure-integer simultaneous sine and cosine of `self` (radians).
+        sincos = fun self: Self -> SinCos Self.
+            sc = q62SinCos (self.toQ62 ())
+            (SinCos Self){ .sin = fromQ62Sat sc.s, .cos = fromQ62Sat sc.c }
+
+        ;;; Pure-integer sine of `self` (radians).
+        sin = fun self: Self -> Self.
+            sc = q62SinCos (self.toQ62 ())
+            fromQ62Sat sc.s
+
+        ;;; Pure-integer cosine of `self` (radians).
+        cos = fun self: Self -> Self.
+            sc = q62SinCos (self.toQ62 ())
+            fromQ62Sat sc.c
+
+        ;;; Pure-integer tangent of `self` (radians), trapping at poles (`cos(self) == 0`).
+        tan = fun self: Self -> Self.
+            sc = q62SinCos (self.toQ62 ())
+            when sc.c == I128 0. trap
+            fromQ62 (q62Div sc.s sc.c)
+
+        ;;; Pure-integer arctangent of `self` in $[-\pi/2, \pi/2]$.
+        atan = fun self: Self -> Self.
+            fromQ62 (q62Atan (self.toQ62 ()))
+
+        ;;; Pure-integer four-quadrant arctangent `atan2(self, x)` in $[-\pi, \pi]$.
+        atan2 = fun self: Self, x: Self -> Self.
+            fromQ62 (q62Atan2 (self.toQ62 ()) (x.toQ62 ()))
+
+        ;;; Pure-integer arcsine of `self` in $[-\pi/2, \pi/2]$, trapping when $|x| > 1$.
+        asin = fun self: Self -> Self.
+            x = self.toQ62 ()
+            ax = if x < I128 0. -x else x
+            when ax > q62_one. trap
+            rad = /instr/castWrap U256 (I256 q62_one * I256 q62_one - I256 x * I256 x)
+            c = /instr/castWrap I128 (isqrtU256 rad)
+            fromQ62 (q62Atan2 x c)
+
+        ;;; Pure-integer arccosine of `self` in $[0, \pi]$, trapping when $|x| > 1$.
+        acos = fun self: Self -> Self.
+            x = self.toQ62 ()
+            ax = if x < I128 0. -x else x
+            when ax > q62_one. trap
+            rad = /instr/castWrap U256 (I256 q62_one * I256 q62_one - I256 x * I256 x)
+            s = /instr/castWrap I128 (isqrtU256 rad)
+            fromQ62 (q62Atan2 s x)
+
+        ;;; Pure-integer natural exponential $e^{\text{self}}$, trapping on overflow.
+        exp = fun self: Self -> Self.
+            fromQ62 (q62Exp (self.toQ62 ()))
+
+        ;;; Pure-integer base-2 exponential $2^{\text{self}}$, trapping on overflow.
+        exp2 = fun self: Self -> Self.
+            fromQ62 (q62Exp2 (self.toQ62 ()))
+
+        ;;; Pure-integer natural logarithm $\ln(\text{self})$, trapping when `self <= 0`.
+        log = fun self: Self -> Self.
+            q = self.toQ62 ()
+            when q <= I128 0. trap
+            fromQ62 (q62LogPos q)
+
+        ;;; Pure-integer base-2 logarithm $\log_2(\text{self})$, trapping when `self <= 0`.
+        log2 = fun self: Self -> Self.
+            q = self.toQ62 ()
+            when q <= I128 0. trap
+            fromQ62 (q62Log2Pos q)
+
+        ;;; Pure-integer exponentiation `self ^ exponent` (for positive `self`, `self == 0` with `exponent >= 0`, or `exponent == 0`).
+        pow = fun self: Self, exponent: Self -> Self.
+            when exponent.raw == /instr/castWrap S 0. return one
+            when self.raw == one_s. return one
+            when self.raw == /instr/castWrap S 0.
+                when Signed and exponent.raw < /instr/castWrap S 0. trap
+                return zero
+            q_x = self.toQ62 ()
+            when q_x < I128 0. trap
+            q_y = exponent.toQ62 ()
+            fromQ62 (q62Exp2 (q62Mul q_y (q62Log2Pos q_x)))
+
+        instance /ops/Add Self.
+            add = fun a, b. Self{ .raw = /instr/add S a.raw b.raw }
+        instance /ops/Sub Self.
+            sub = fun a, b. Self{ .raw = /instr/sub S a.raw b.raw }
+        instance /ops/Mul Self.
+            mul = fun a, b. a.mul b
+        instance /ops/Div Self.
+            div = fun a, b. a.div b
+        instance /ops/Rem Self.
+            rem = fun a, b. a.rem b
+        instance /ops/Neg Self.
+            neg = fun a. Self{ .raw = /instr/neg S a.raw }
+        instance /ops/Abs Self.
+            abs = fun a. Self{ .raw = /instr/abs S a.raw }
+        instance /ops/Eq Self.
+            eq = fun a, b. a.raw == b.raw
+        instance /ops/Ord Self.
+            lt = fun a, b. a.raw < b.raw
+        instance /hash/Hash Self.
+            hash = fun self.
+                if Bits <= 32. /hash/fnvMixU32 /hash/fnv_offset (/instr/castWrap U32 self.raw)
+                else /hash/fnvMixU64 /hash/fnv_offset (/instr/castWrap U64 self.raw)
+        instance /io/Format Self.
+            format = fun self.
+                ;; Pure-integer decimal formatting with up to 10 fractional digits (trailing zeros trimmed).
+                is_neg = Signed and self.raw < /instr/castWrap S 0
+                when is_neg. /io/writeByte 'Fmt '-'
+                mag : U64 = if is_neg.
+                    /instr/castWrap U64 (/instr/negWrap I128 (/instr/castWrap I128 (/instr/castWrap I64 self.raw)))
+                else if Signed.
+                    /instr/castWrap U64 (/instr/castWrap I64 self.raw)
+                else
+                    /instr/castWrap U64 self.raw
+                int_part = mag bshr U64 FracU32
+                /io/writeUInt 'Fmt int_part
+                frac_mask = (U64 1 bshl U64 FracU32) - U64 1
+                frac = mag band frac_mask
+                when frac == 0. return
+                /io/writeByte 'Fmt '.'
+                ;; Compute `round(frac * 10^max_digits / 2^Frac)` using `U128` for exact decimal digits.
+                max_digits : USize = if FracU32 <= 8. 4 else if FracU32 <= 16. 6 else 10
+                pow10 : U128 = if max_digits == 4. U128 10_000
+                    else if max_digits == 6. U128 1_000_000
+                    else U128 10_000_000_000
+                half_f = U128 1 bshl U128 (FracU32 - 1)
+                scaled = (U128 frac * pow10 + half_f) bshr U128 FracU32
+                ;; Clamp edge case where rounding carries past `pow10 - 1` into `999...9`.
+                clamped = if scaled >= pow10. pow10 - U128 1 else scaled
+                digits = local [U8 '0'] ** 10
+                rem = local /instr/castWrap U64 clamped
+                di = local max_digits
+                while di > 0.
+                    di <- di - 1
+                    digits[di] <- U8 '0' + /instr/castWrap U8 (rem % 10)
+                    rem <- rem / 10
+                end_len = local max_digits
+                while end_len > 1 and digits[end_len - 1] == U8 '0'.
+                    end_len <- end_len - 1
+                /io/write 'Fmt digits[0 ..< end_len]
+
+;;; Checked conversion from `Fixed SrcS SrcFrac` to `Fixed DstS DstFrac`, unwinding `/ctrl/Reject` on overflow.
+public convertChecked = fun
+    erase DstS: Type
+    erase DstFrac: Nat
+    x: Fixed $SrcS $SrcFrac
+-> Fixed DstS DstFrac with [validFixedSpec SrcS SrcFrac, validFixedSpec DstS DstFrac, /ctrl/Reject].
+    erase src_signed = fixedIsSigned SrcS
+    erase dst_signed = fixedIsSigned DstS
+    erase src_frac : I32 = /instr/castWrap I32 SrcFrac
+    erase dst_frac : I32 = /instr/castWrap I32 DstFrac
+    val128 : I128 = if src_signed.
+        /instr/castWrap I128 (/instr/castWrap I64 (x.toRaw ()))
+    else
+        /instr/castWrap I128 (/instr/castWrap U64 (x.toRaw ()))
+    diff = dst_frac - src_frac
+    scaled = if diff >= 0.
+        val128 bshl /instr/castWrap I128 diff
+    else
+        rsh = -diff
+        if val128 < I128 0.
+            -((-val128) bshr /instr/castWrap I128 rsh)
+        else
+            val128 bshr /instr/castWrap I128 rsh
+    if dst_signed.
+        lo = /instr/castWrap I128 (/instr/castWrap I64 (/math/minInt DstS))
+        hi = /instr/castWrap I128 (/instr/castWrap I64 (/math/maxInt DstS))
+        when scaled < lo or scaled > hi. unwind ()
+        (Fixed DstS DstFrac).fromRaw (/instr/castWrap DstS scaled)
+    else
+        hi = /instr/castWrap I128 (/instr/castWrap U64 (/math/maxInt DstS))
+        when scaled < I128 0 or scaled > hi. unwind ()
+        (Fixed DstS DstFrac).fromRaw (/instr/castWrap DstS scaled)
+
+;;; Convert `x` from `Fixed SrcS SrcFrac` to `Fixed DstS DstFrac` by exact bit-shift rescaling, trapping on overflow.
+public convert = fun
+    erase DstS: Type
+    erase DstFrac: Nat
+    x: Fixed $SrcS $SrcFrac
+-> Fixed DstS DstFrac with [validFixedSpec SrcS SrcFrac, validFixedSpec DstS DstFrac].
+    convertChecked DstS DstFrac x where
+        /ctrl/Unwind _ => trap
+
+;;; Saturating conversion from `Fixed SrcS SrcFrac` to `Fixed DstS DstFrac`.
+public convertSat = fun
+    erase DstS: Type
+    erase DstFrac: Nat
+    x: Fixed $SrcS $SrcFrac
+-> Fixed DstS DstFrac with [validFixedSpec SrcS SrcFrac, validFixedSpec DstS DstFrac].
+    convertChecked DstS DstFrac x where
+        /ctrl/Unwind _ => if fixedIsSigned SrcS and x.toRaw () < /instr/castWrap SrcS 0.
+            (Fixed DstS DstFrac).min_val
+        else
+            (Fixed DstS DstFrac).max_val
+
+;;; Signed 32-bit Q16.16 fixed-point number (`[-32768, 32768)`, step $2^{-16}$).
+public Q16_16 = Fixed I32 16
+;;; Signed 32-bit Q24.8 fixed-point number (`[-8388608, 8388608)`, step $2^{-8}$).
+public Q24_8 = Fixed I32 8
+;;; Signed 32-bit Q2.30 fixed-point number (`[-2, 2)`, step $2^{-30}$, suited for unit vectors and angles).
+public Q2_30 = Fixed I32 30
+;;; Signed 64-bit Q32.32 fixed-point number (`[-2.14e9, 2.14e9)`, step $2^{-32}$, recommended for 3D physics).
+public Q32_32 = Fixed I64 32
+;;; Signed 64-bit Q48.16 fixed-point number (`[-1.4e14, 1.4e14)`, step $2^{-16}$, suited for large world coordinates).
+public Q48_16 = Fixed I64 16
+;;; Unsigned 32-bit UQ16.16 fixed-point number (`[0, 65536)`, step $2^{-16}$).
+public UQ16_16 = Fixed U32 16
+;;; Unsigned 64-bit UQ32.32 fixed-point number (`[0, 4.29e9)`, step $2^{-32}$).
+public UQ32_32 = Fixed U64 32
+
+;;; Archimedes' constant $\pi$ in fixed-point format `Fixed S Frac`.
+public pi = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 3 0x243F_6A88_85A3_08D3)
+
+;;; Full circle constant $\tau = 2\pi$ in fixed-point format `Fixed S Frac`.
+public tau = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 6 0x487E_D511_0B46_11A6)
+
+;;; Half pi ($\pi / 2$) in fixed-point format `Fixed S Frac`.
+public fracPi2 = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 1 0x921F_B544_42D1_846A)
+
+;;; Quarter pi ($\pi / 4$) in fixed-point format `Fixed S Frac`.
+public fracPi4 = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 0 0xC90F_DAA2_2168_C235)
+
+;;; Euler's number $e$ in fixed-point format `Fixed S Frac`.
+public e = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 2 0xB7E1_5162_8AED_2A6B)
+
+;;; Natural logarithm of 2 ($\ln 2$) in fixed-point format `Fixed S Frac`.
+public ln2 = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 0 0xB172_17F7_D1CF_79AC)
+
+;;; Square root of 2 ($\sqrt{2}$) in fixed-point format `Fixed S Frac`.
+public sqrt2 = fun erase S: Type, erase Frac: Nat -> Fixed S Frac with [validFixedSpec S Frac].
+    (Fixed S Frac).fromRaw (scaleConstFromQ64 S Frac 1 0x6A09_E667_F3BC_C909)
+
+;;; Two-component deterministic fixed-point vector parameterized over `Fixed S Frac`.
+public Vec2 = fun S: Type, erase Frac: Nat -> Type.
+    newtype struct {
+        ;;; X component.
+        .x: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Y component.
+        .y: Fixed S Frac = (Fixed S Frac).zero
+    } with
+        private F : Type = Fixed S Frac
+        ;;; Zero vector `(0, 0)`.
+        zero : Self = Self{}
+
+        ;;; Construct a vector `(x, y)`.
+        fromXY = fun x: F, y: F -> Self. Self{ .x = x, .y = y }
+
+        ;;; Construct a vector with both components set to `v`.
+        splat = fun v: F -> Self. Self{ .x = v, .y = v }
+
+        ;;; Construct from an `F32` SIMD vector `/math/Vec2`.
+        fromF32 = fun v: /math/Vec2 -> Self.
+            Self{ .x = F.fromF32 v[0], .y = F.fromF32 v[1] }
+
+        ;;; Convert to an `F32` SIMD vector `/math/Vec2`.
+        toF32 = fun self: Self -> /math/Vec2.
+            [self.x.toF32 (), self.y.toF32 ()]
+
+        ;;; Construct from an `F64` SIMD vector `/math/DVec2`.
+        fromF64 = fun v: /math/DVec2 -> Self.
+            Self{ .x = F.fromF64 v[0], .y = F.fromF64 v[1] }
+
+        ;;; Convert to an `F64` SIMD vector `/math/DVec2`.
+        toF64 = fun self: Self -> /math/DVec2.
+            [self.x.toF64 (), self.y.toF64 ()]
+
+        ;;; Multiply every component by scalar `s`.
+        scale = fun self: Self, s: F -> Self.
+            Self{ .x = self.x * s, .y = self.y * s }
+
+        ;;; Divide every component by scalar `s`.
+        divScalar = fun self: Self, s: F -> Self.
+            Self{ .x = self.x / s, .y = self.y / s }
+
+        ;;; Widened dot product `self . other`.
+        dot = fun self: Self, other: Self -> F.
+            F.dot2 self.x self.y other.x other.y
+
+        ;;; 2D scalar cross product (`self.x * other.y - self.y * other.x`).
+        perpDot = fun self: Self, other: Self -> F.
+            self.x * other.y - self.y * other.x
+
+        ;;; Squared Euclidean length.
+        lengthSq = fun self: Self -> F.
+            self.dot self
+
+        ;;; Overflow-safe Euclidean length via pure-integer `hypot`.
+        length = fun self: Self -> F.
+            self.x.hypot self.y
+
+        ;;; Squared Euclidean distance to `other`.
+        distanceSq = fun self: Self, other: Self -> F.
+            (self - other).lengthSq ()
+
+        ;;; Euclidean distance to `other`.
+        distance = fun self: Self, other: Self -> F.
+            (self - other).length ()
+
+        ;;; Zero-safe unit-length normalization.
+        normalize = fun self: Self -> Self.
+            l = self.length ()
+            if l > F.zero. self.divScalar l else zero
+
+        ;;; Component-wise minimum.
+        min = fun self: Self, other: Self -> Self.
+            Self{ .x = self.x.min other.x, .y = self.y.min other.y }
+
+        ;;; Component-wise maximum.
+        max = fun self: Self, other: Self -> Self.
+            Self{ .x = self.x.max other.x, .y = self.y.max other.y }
+
+        ;;; Component-wise clamp to `[lo, hi]`.
+        clamp = fun self: Self, lo: Self, hi: Self -> Self.
+            Self{ .x = self.x.clamp lo.x hi.x, .y = self.y.clamp lo.y hi.y }
+
+        ;;; Component-wise linear interpolation toward `other` by factor `t`.
+        lerp = fun self: Self, other: Self, t: F -> Self.
+            Self{ .x = self.x.lerp other.x t, .y = self.y.lerp other.y t }
+
+        ;;; Reflect `self` about unit surface normal `n`.
+        reflect = fun self: Self, n: Self -> Self.
+            two = F.fromInt (/instr/castWrap S 2)
+            k = two * n.dot self
+            self - n.scale k
+
+        instance /ops/Add Self.
+            add = fun a, b. Self{ .x = a.x + b.x, .y = a.y + b.y }
+        instance /ops/Sub Self.
+            sub = fun a, b. Self{ .x = a.x - b.x, .y = a.y - b.y }
+        instance /ops/Neg Self.
+            neg = fun a. Self{ .x = -a.x, .y = -a.y }
+        instance /ops/Eq Self.
+            eq = fun a, b. a.x == b.x and a.y == b.y
+        instance /hash/Hash Self.
+            hash = fun self.
+                h0 = (/hash/Hash F).hash self.x
+                /hash/mixU64 h0 ((/hash/Hash F).hash self.y)
+        instance /io/Format Self.
+            format = fun self.
+                /io/write 'Fmt "("
+                (/io/Format F).format self.x
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.y
+                /io/write 'Fmt ")"
+
+;;; Three-component deterministic fixed-point vector parameterized over `Fixed S Frac`.
+public Vec3 = fun S: Type, erase Frac: Nat -> Type.
+    newtype struct {
+        ;;; X component.
+        .x: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Y component.
+        .y: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Z component.
+        .z: Fixed S Frac = (Fixed S Frac).zero
+    } with
+        private F : Type = Fixed S Frac
+        ;;; Zero vector `(0, 0, 0)`.
+        zero : Self = Self{}
+
+        ;;; Construct a vector `(x, y, z)`.
+        fromXYZ = fun x: F, y: F, z: F -> Self. Self{ .x = x, .y = y, .z = z }
+
+        ;;; Construct a vector with all components set to `v`.
+        splat = fun v: F -> Self. Self{ .x = v, .y = v, .z = v }
+
+        ;;; Construct from an `F32` SIMD vector `/math/Vec3`.
+        fromF32 = fun v: /math/Vec3 -> Self.
+            Self{ .x = F.fromF32 v[0], .y = F.fromF32 v[1], .z = F.fromF32 v[2] }
+
+        ;;; Convert to an `F32` SIMD vector `/math/Vec3`.
+        toF32 = fun self: Self -> /math/Vec3.
+            [self.x.toF32 (), self.y.toF32 (), self.z.toF32 ()]
+
+        ;;; Construct from an `F64` SIMD vector `/math/DVec3`.
+        fromF64 = fun v: /math/DVec3 -> Self.
+            Self{ .x = F.fromF64 v[0], .y = F.fromF64 v[1], .z = F.fromF64 v[2] }
+
+        ;;; Convert to an `F64` SIMD vector `/math/DVec3`.
+        toF64 = fun self: Self -> /math/DVec3.
+            [self.x.toF64 (), self.y.toF64 (), self.z.toF64 ()]
+
+        ;;; Multiply every component by scalar `s`.
+        scale = fun self: Self, s: F -> Self.
+            Self{ .x = self.x * s, .y = self.y * s, .z = self.z * s }
+
+        ;;; Divide every component by scalar `s`.
+        divScalar = fun self: Self, s: F -> Self.
+            Self{ .x = self.x / s, .y = self.y / s, .z = self.z / s }
+
+        ;;; Widened dot product `self . other`.
+        dot = fun self: Self, other: Self -> F.
+            F.dot3 self.x self.y self.z other.x other.y other.z
+
+        ;;; 3D vector cross product `self x other`.
+        cross = fun self: Self, other: Self -> Self.
+            Self{
+                .x = self.y * other.z - self.z * other.y
+                .y = self.z * other.x - self.x * other.z
+                .z = self.x * other.y - self.y * other.x
+            }
+
+        ;;; Squared Euclidean length.
+        lengthSq = fun self: Self -> F.
+            self.dot self
+
+        ;;; Overflow-safe Euclidean length via pure-integer `hypot`.
+        length = fun self: Self -> F.
+            (self.x.hypot self.y).hypot self.z
+
+        ;;; Squared Euclidean distance to `other`.
+        distanceSq = fun self: Self, other: Self -> F.
+            (self - other).lengthSq ()
+
+        ;;; Euclidean distance to `other`.
+        distance = fun self: Self, other: Self -> F.
+            (self - other).length ()
+
+        ;;; Zero-safe unit-length normalization.
+        normalize = fun self: Self -> Self.
+            l = self.length ()
+            if l > F.zero. self.divScalar l else zero
+
+        ;;; Component-wise minimum.
+        min = fun self: Self, other: Self -> Self.
+            Self{ .x = self.x.min other.x, .y = self.y.min other.y, .z = self.z.min other.z }
+
+        ;;; Component-wise maximum.
+        max = fun self: Self, other: Self -> Self.
+            Self{ .x = self.x.max other.x, .y = self.y.max other.y, .z = self.z.max other.z }
+
+        ;;; Component-wise clamp to `[lo, hi]`.
+        clamp = fun self: Self, lo: Self, hi: Self -> Self.
+            Self{
+                .x = self.x.clamp lo.x hi.x
+                .y = self.y.clamp lo.y hi.y
+                .z = self.z.clamp lo.z hi.z
+            }
+
+        ;;; Component-wise linear interpolation toward `other` by factor `t`.
+        lerp = fun self: Self, other: Self, t: F -> Self.
+            Self{
+                .x = self.x.lerp other.x t
+                .y = self.y.lerp other.y t
+                .z = self.z.lerp other.z t
+            }
+
+        ;;; Reflect `self` about unit surface normal `n`.
+        reflect = fun self: Self, n: Self -> Self.
+            two = F.fromInt (/instr/castWrap S 2)
+            k = two * n.dot self
+            self - n.scale k
+
+        instance /ops/Add Self.
+            add = fun a, b. Self{ .x = a.x + b.x, .y = a.y + b.y, .z = a.z + b.z }
+        instance /ops/Sub Self.
+            sub = fun a, b. Self{ .x = a.x - b.x, .y = a.y - b.y, .z = a.z - b.z }
+        instance /ops/Neg Self.
+            neg = fun a. Self{ .x = -a.x, .y = -a.y, .z = -a.z }
+        instance /ops/Eq Self.
+            eq = fun a, b. a.x == b.x and a.y == b.y and a.z == b.z
+        instance /hash/Hash Self.
+            hash = fun self.
+                h0 = (/hash/Hash F).hash self.x
+                h1 = /hash/mixU64 h0 ((/hash/Hash F).hash self.y)
+                /hash/mixU64 h1 ((/hash/Hash F).hash self.z)
+        instance /io/Format Self.
+            format = fun self.
+                /io/write 'Fmt "("
+                (/io/Format F).format self.x
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.y
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.z
+                /io/write 'Fmt ")"
+
+;;; Four-component deterministic fixed-point vector parameterized over `Fixed S Frac`.
+public Vec4 = fun S: Type, erase Frac: Nat -> Type.
+    newtype struct {
+        ;;; X component.
+        .x: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Y component.
+        .y: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Z component.
+        .z: Fixed S Frac = (Fixed S Frac).zero
+        ;;; W component.
+        .w: Fixed S Frac = (Fixed S Frac).zero
+    } with
+        private F : Type = Fixed S Frac
+        ;;; Zero vector `(0, 0, 0, 0)`.
+        zero : Self = Self{}
+
+        ;;; Construct a vector `(x, y, z, w)`.
+        fromXYZW = fun x: F, y: F, z: F, w: F -> Self. Self{ .x = x, .y = y, .z = z, .w = w }
+
+        ;;; Construct a vector with all components set to `v`.
+        splat = fun v: F -> Self. Self{ .x = v, .y = v, .z = v, .w = v }
+
+        ;;; Construct from an `F32` SIMD vector `/math/Vec4`.
+        fromF32 = fun v: /math/Vec4 -> Self.
+            Self{ .x = F.fromF32 v[0], .y = F.fromF32 v[1], .z = F.fromF32 v[2], .w = F.fromF32 v[3] }
+
+        ;;; Convert to an `F32` SIMD vector `/math/Vec4`.
+        toF32 = fun self: Self -> /math/Vec4.
+            [self.x.toF32 (), self.y.toF32 (), self.z.toF32 (), self.w.toF32 ()]
+
+        ;;; Multiply every component by scalar `s`.
+        scale = fun self: Self, s: F -> Self.
+            Self{ .x = self.x * s, .y = self.y * s, .z = self.z * s, .w = self.w * s }
+
+        ;;; Divide every component by scalar `s`.
+        divScalar = fun self: Self, s: F -> Self.
+            Self{ .x = self.x / s, .y = self.y / s, .z = self.z / s, .w = self.w / s }
+
+        ;;; Widened dot product `self . other`.
+        dot = fun self: Self, other: Self -> F.
+            F.dot4 self.x self.y self.z self.w other.x other.y other.z other.w
+
+        ;;; Squared Euclidean length.
+        lengthSq = fun self: Self -> F.
+            self.dot self
+
+        ;;; Overflow-safe Euclidean length via pure-integer `hypot`.
+        length = fun self: Self -> F.
+            (self.x.hypot self.y).hypot (self.z.hypot self.w)
+
+        ;;; Zero-safe unit-length normalization.
+        normalize = fun self: Self -> Self.
+            l = self.length ()
+            if l > F.zero. self.divScalar l else zero
+
+        ;;; Component-wise linear interpolation toward `other` by factor `t`.
+        lerp = fun self: Self, other: Self, t: F -> Self.
+            Self{
+                .x = self.x.lerp other.x t
+                .y = self.y.lerp other.y t
+                .z = self.z.lerp other.z t
+                .w = self.w.lerp other.w t
+            }
+
+        instance /ops/Add Self.
+            add = fun a, b. Self{ .x = a.x + b.x, .y = a.y + b.y, .z = a.z + b.z, .w = a.w + b.w }
+        instance /ops/Sub Self.
+            sub = fun a, b. Self{ .x = a.x - b.x, .y = a.y - b.y, .z = a.z - b.z, .w = a.w - b.w }
+        instance /ops/Neg Self.
+            neg = fun a. Self{ .x = -a.x, .y = -a.y, .z = -a.z, .w = -a.w }
+        instance /ops/Eq Self.
+            eq = fun a, b. a.x == b.x and a.y == b.y and a.z == b.z and a.w == b.w
+        instance /hash/Hash Self.
+            hash = fun self.
+                h0 = (/hash/Hash F).hash self.x
+                h1 = /hash/mixU64 h0 ((/hash/Hash F).hash self.y)
+                h2 = /hash/mixU64 h1 ((/hash/Hash F).hash self.z)
+                /hash/mixU64 h2 ((/hash/Hash F).hash self.w)
+        instance /io/Format Self.
+            format = fun self.
+                /io/write 'Fmt "("
+                (/io/Format F).format self.x
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.y
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.z
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.w
+                /io/write 'Fmt ")"
+
+;;; Deterministic unit quaternion `(x, y, z, w)` parameterized over signed `Fixed S Frac`.
+public Quat = fun S: Type, erase Frac: Nat -> Type.
+    newtype struct {
+        ;;; X imaginary component.
+        .x: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Y imaginary component.
+        .y: Fixed S Frac = (Fixed S Frac).zero
+        ;;; Z imaginary component.
+        .z: Fixed S Frac = (Fixed S Frac).zero
+        ;;; W real (scalar) component.
+        .w: Fixed S Frac = (Fixed S Frac).one
+    } with
+        private F : Type = Fixed S Frac
+        private V3 : Type = Vec3 S Frac
+        ;;; Identity rotation quaternion `(0, 0, 0, 1)`.
+        identity : Self = Self{}
+
+        ;;; Construct from raw `(x, y, z, w)` components.
+        fromXYZW = fun x: F, y: F, z: F, w: F -> Self. Self{ .x = x, .y = y, .z = z, .w = w }
+
+        ;;; Construct a unit quaternion rotating by `angle` radians around `axis`.
+        fromAxisAngle = fun axis: V3, angle: F -> Self.
+            a = axis.normalize ()
+            sc = (angle * F.half).sincos ()
+            Self{ .x = a.x * sc.sin, .y = a.y * sc.sin, .z = a.z * sc.sin, .w = sc.cos }
+
+        ;;; Normalize to unit length (falling back to identity on zero length).
+        normalize = fun self: Self -> Self.
+            l = (self.x.hypot self.y).hypot (self.z.hypot self.w)
+            if l > F.zero.
+                Self{ .x = self.x / l, .y = self.y / l, .z = self.z / l, .w = self.w / l }
+            else
+                identity
+
+        ;;; Quaternion conjugate `(-x, -y, -z, w)`.
+        conjugate = fun self: Self -> Self.
+            Self{ .x = -self.x, .y = -self.y, .z = -self.z, .w = self.w }
+
+        ;;; Hamilton product composing rotations `self` followed by `other`.
+        mul = fun self: Self, other: Self -> Self.
+            Self{
+                .x = self.w * other.x + self.x * other.w + self.y * other.z - self.z * other.y
+                .y = self.w * other.y - self.x * other.z + self.y * other.w + self.z * other.x
+                .z = self.w * other.z + self.x * other.y - self.y * other.x + self.z * other.w
+                .w = self.w * other.w - self.x * other.x - self.y * other.y - self.z * other.z
+            }
+
+        ;;; Rotate a 3D fixed-point vector `p` by this unit quaternion.
+        rotateVec3 = fun self: Self, p: V3 -> V3.
+            qv = V3.fromXYZ self.x self.y self.z
+            two = F.fromInt (/instr/castWrap S 2)
+            t = (qv.cross p).scale two
+            p + t.scale self.w + qv.cross t
+
+        ;;; Shortest-arc normalized linear interpolation between `a` and `b` by factor `t`.
+        nlerp = fun a: Self, b: Self, t: F -> Self.
+            d = F.dot4 a.x a.y a.z a.w b.x b.y b.z b.w
+            bx = if d < F.zero. -b.x else b.x
+            by = if d < F.zero. -b.y else b.y
+            bz = if d < F.zero. -b.z else b.z
+            bw = if d < F.zero. -b.w else b.w
+            Self{
+                .x = a.x.lerp bx t
+                .y = a.y.lerp by t
+                .z = a.z.lerp bz t
+                .w = a.w.lerp bw t
+            }.normalize ()
+
+        ;;; Convert to floating-point `/math/Quat`.
+        toF32 = fun self: Self -> /math/Quat.
+            /math/Quat.fromXYZW (self.x.toF32 ()) (self.y.toF32 ()) (self.z.toF32 ()) (self.w.toF32 ())
+
+        ;;; Construct from floating-point `/math/Quat`.
+        fromF32 = fun q: /math/Quat -> Self.
+            Self{
+                .x = F.fromF32 q.v[0]
+                .y = F.fromF32 q.v[1]
+                .z = F.fromF32 q.v[2]
+                .w = F.fromF32 q.v[3]
+            }
+
+        instance /ops/Mul Self.
+            mul = fun a, b. a.mul b
+        instance /ops/Eq Self.
+            eq = fun a, b. a.x == b.x and a.y == b.y and a.z == b.z and a.w == b.w
+        instance /hash/Hash Self.
+            hash = fun self.
+                h0 = (/hash/Hash F).hash self.x
+                h1 = /hash/mixU64 h0 ((/hash/Hash F).hash self.y)
+                h2 = /hash/mixU64 h1 ((/hash/Hash F).hash self.z)
+                /hash/mixU64 h2 ((/hash/Hash F).hash self.w)
+        instance /io/Format Self.
+            format = fun self.
+                /io/write 'Fmt "Quat("
+                (/io/Format F).format self.x
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.y
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.z
+                /io/write 'Fmt ", "
+                (/io/Format F).format self.w
+                /io/write 'Fmt ")"
+
+;;; 2D vector with `Q16_16` components.
+public Vec2Q16 = Vec2 I32 16
+;;; 3D vector with `Q16_16` components.
+public Vec3Q16 = Vec3 I32 16
+;;; 4D vector with `Q16_16` components.
+public Vec4Q16 = Vec4 I32 16
+;;; 2D vector with `Q32_32` components.
+public Vec2Q32 = Vec2 I64 32
+;;; 3D vector with `Q32_32` components.
+public Vec3Q32 = Vec3 I64 32
+;;; 4D vector with `Q32_32` components.
+public Vec4Q32 = Vec4 I64 32
+;;; 2D vector with `Q48_16` components.
+public Vec2Q48 = Vec2 I64 16
+;;; 3D vector with `Q48_16` components.
+public Vec3Q48 = Vec3 I64 16
+;;; Unit quaternion with `Q16_16` components.
+public QuatQ16 = Quat I32 16
+;;; Unit quaternion with `Q32_32` components.
+public QuatQ32 = Quat I64 32
