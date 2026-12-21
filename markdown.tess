@@ -1,0 +1,2264 @@
+;;; Freestanding CommonMark and GitHub Flavored Markdown (GFM) to HTML and TOC renderer (`/markdown/*`).
+;;;
+;;; Supports headings with GitHub-compatible deduplicated anchor slugs, table of contents generation,
+;;; fenced and indented code blocks with fence metadata (`lang`, `title`, `noplay`, `output`/`preview`),
+;;; nested lists and blockquotes, GFM pipe tables with column alignment, strikethrough, inline and
+;;; reference links, images, autolinks, code spans, emphasis, backslash escapes, and raw HTML.
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+;;; Configuration options controlling Markdown-to-HTML and table of contents rendering.
+public RenderOptions = struct {
+    ;;; Maximum heading level included in the generated TOC (`0` disables TOC; `2`..`6` includes `h2`..`hN`).
+    .toc_depth: USize = 0
+    ;;; Add `target="_blank" rel="noopener noreferrer"` to external `http://` and `https://` links.
+    .external_links_blank: Bool = true
+    ;;; Pass raw HTML blocks and inline HTML tags through verbatim.
+    .allow_raw_html: Bool = true
+    ;;; Mark all fenced code blocks with `data-noplay="true"` by default.
+    .default_noplay: Bool = false
+    ;;; CSS class applied to the wrapper `<div>` around GFM tables.
+    .table_wrap_class: ptr 'Constant slice U8 = "doc-table-wrap"
+    ;;; CSS class applied to GFM `<table>` elements.
+    .table_class: ptr 'Constant slice U8 = "doc-table"
+    ;;; CSS class applied to `<pre>` code block containers.
+    .code_pre_class: ptr 'Constant slice U8 = "doc-code"
+    ;;; CSS class applied to the generated TOC `<ul>` list.
+    .toc_list_class: ptr 'Constant slice U8 = "toc-list"
+}
+
+;;; Parsed fenced code block info string metadata (`lang`, `title`, `noplay`, and `preview`).
+public FenceMeta = fun R: Region -> Type.
+    newtype struct {
+        ;;; Primary language identifier (first token of the fence info string).
+        .lang: OwnedStr R = (OwnedStr R).empty
+        ;;; Optional `title=...` attribute value.
+        .title: OwnedStr R = (OwnedStr R).empty
+        ;;; Whether the fence carries a `noplay`, `snippet`, or `norun` marker.
+        .noplay: Bool = false
+        ;;; Whether the fence carries an `output` or `preview` marker (and not `noplay`).
+        .preview: Bool = false
+    } with
+        ;;; Release all heap buffers owned by this `FenceMeta`.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            (@self.lang).deinit ()
+            (@self.title).deinit ()
+
+;;; Rendered HTML document and optional table of contents HTML.
+public RenderedDoc = fun R: Region -> Type.
+    newtype struct {
+        ;;; Rendered HTML body.
+        .html: OwnedStr R = (OwnedStr R).empty
+        ;;; Rendered TOC `<ul ...>...</ul>` fragment (empty when `toc_depth == 0`).
+        .toc: OwnedStr R = (OwnedStr R).empty
+    } with
+        ;;; Release all heap buffers owned by this `RenderedDoc`.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            (@self.html).deinit ()
+            (@self.toc).deinit ()
+
+;;; Append `text` into `out` with HTML text characters (`&`, `<`, `>`) escaped.
+public appendHtmlEscaped = fun out: ptr $Ro (OwnedStr $R), text: ptr $Rs slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        i = local USize 0
+        while i < text.len.
+            b = text[i]
+            if b == '&'. out.appendSlice "&amp;"
+            else if b == '<'. out.appendSlice "&lt;"
+            else if b == '>'. out.appendSlice "&gt;"
+            else out.append b
+            i <- i + 1
+
+;;; Append `text` into `out` with HTML attribute characters (`&`, `<`, `>`, `"`) escaped.
+public appendAttrEscaped = fun out: ptr $Ro (OwnedStr $R), text: ptr $Rs slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        i = local USize 0
+        while i < text.len.
+            b = text[i]
+            if b == '&'. out.appendSlice "&amp;"
+            else if b == '<'. out.appendSlice "&lt;"
+            else if b == '>'. out.appendSlice "&gt;"
+            else if b == '"'. out.appendSlice "&quot;"
+            else out.append b
+            i <- i + 1
+
+;;; Return an HTML-escaped copy of `text` allocated in region `R`.
+public escapeHtml = fun R: Region, text: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        appendHtmlEscaped @out text
+        out
+
+;;; Return an HTML-attribute-escaped copy of `text` allocated in region `R`.
+public escapeAttr = fun R: Region, text: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        appendAttrEscaped @out text
+        out
+
+;;; Decode basic HTML entities (`&lt;`, `&gt;`, `&quot;`, `&amp;`) into a newly allocated buffer in `R`.
+public decodeHtml = fun R: Region, text: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        i = local USize 0
+        while i < text.len.
+            rem = text[i ..< text.len]
+            if /str/startsWith rem "&lt;".
+                out.append '<'
+                i <- i + 4
+            else if /str/startsWith rem "&gt;".
+                out.append '>'
+                i <- i + 4
+            else if /str/startsWith rem "&quot;".
+                out.append '"'
+                i <- i + 6
+            else if /str/startsWith rem "&amp;".
+                out.append '&'
+                i <- i + 5
+            else
+                out.append text[i]
+                i <- i + 1
+        out
+
+;;; Compute a URL-safe heading anchor slug from plain heading text.
+public makeSlug = fun R: Region, text: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        i = local USize 0
+        while i < text.len.
+            c = text[i]
+            if c >= 'A' and c <= 'Z'.
+                out.append (c + 32)
+            else if (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-' or c == '_'.
+                out.append c
+            else when c == ' '.
+                out.append '-'
+            i <- i + 1
+        out
+
+private isSep = fun c: U8 -> Bool.
+    c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == ','
+
+private isNoplayWord = fun w: ptr $Rw slice U8 -> Bool with [/mem/Read Rw].
+    /str/eql w "noplay" or /str/eql w "snippet" or /str/eql w "norun"
+
+private isPreviewWord = fun w: ptr $Rw slice U8 -> Bool with [/mem/Read Rw].
+    /str/eql w "output" or /str/eql w "preview"
+
+;;; Parse a fenced code block info string into language, optional `title=...`, `noplay`, and `preview` flags.
+public parseFenceInfo = fun R: Region, info: ptr $Ri slice U8 -> FenceMeta R
+    with [/mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        meta = local (FenceMeta R){}
+        unwind defer meta.deinit ()
+        trimmed = /str/trim info
+        when trimmed.len == 0. return meta
+
+        i = local USize 0
+        while i < trimmed.len, not isSep trimmed[i].
+            i <- i + 1
+        (@meta.lang).appendSlice trimmed[0 ..< i]
+
+        has_noplay = local false
+        has_preview = local false
+
+        while i < trimmed.len.
+            while i < trimmed.len, isSep trimmed[i].
+                i <- i + 1
+            when i >= trimmed.len. break
+            rest = trimmed[i ..< trimmed.len]
+            if /str/startsWith rest "title=".
+                i <- i + 6
+                when i < trimmed.len.
+                    q = trimmed[i]
+                    if q == '"' or q == '\''.
+                        i <- i + 1
+                        t_start : USize = i
+                        while i < trimmed.len, trimmed[i] != q.
+                            i <- i + 1
+                        (@meta.title).clear ()
+                        (@meta.title).appendSlice trimmed[t_start ..< i]
+                        when i < trimmed.len, trimmed[i] == q. i <- i + 1
+                    else
+                        t_start : USize = i
+                        while i < trimmed.len, not isSep trimmed[i].
+                            i <- i + 1
+                        (@meta.title).clear ()
+                        (@meta.title).appendSlice trimmed[t_start ..< i]
+            else
+                w_start : USize = i
+                while i < trimmed.len, not isSep trimmed[i].
+                    i <- i + 1
+                word = trimmed[w_start ..< i]
+                if isNoplayWord word.
+                    has_noplay <- true
+                else when isPreviewWord word.
+                    has_preview <- true
+
+        meta.noplay <- has_noplay
+        meta.preview <- not has_noplay and has_preview
+        meta
+
+private LineSpan = struct {
+    .start: USize
+    .end: USize
+}
+
+private TocEntry = fun R: Region -> Type.
+    struct {
+        .level: U8
+        .slug: OwnedStr R
+        .label_html: OwnedStr R
+    }
+
+private LinkDef = fun R: Region -> Type.
+    struct {
+        .label: OwnedStr R
+        .url: OwnedStr R
+        .title: OwnedStr R
+    }
+
+private SlugEntry = fun R: Region -> Type.
+    struct {
+        .name: OwnedStr R
+        .count: U32
+    }
+
+private RenderState = fun R: Region -> Type.
+    newtype struct {
+        .opts: RenderOptions = RenderOptions{}
+        .slugs: /mem/ArrayList R (SlugEntry R) = (/mem/ArrayList R (SlugEntry R)).empty
+        .toc_entries: /mem/ArrayList R (TocEntry R) = (/mem/ArrayList R (TocEntry R)).empty
+        .link_defs: /mem/ArrayList R (LinkDef R) = (/mem/ArrayList R (LinkDef R)).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+            while i < (@self.slugs).len ().
+                p = (@self.slugs).getPtr i catch unreachable
+                (@p.name).deinit ()
+                i <- i + 1
+            (@self.slugs).deinit ()
+
+            j = local USize 0
+            while j < (@self.toc_entries).len ().
+                p = (@self.toc_entries).getPtr j catch unreachable
+                (@p.slug).deinit ()
+                (@p.label_html).deinit ()
+                j <- j + 1
+            (@self.toc_entries).deinit ()
+
+            k = local USize 0
+            while k < (@self.link_defs).len ().
+                p = (@self.link_defs).getPtr k catch unreachable
+                (@p.label).deinit ()
+                (@p.url).deinit ()
+                (@p.title).deinit ()
+                k <- k + 1
+            (@self.link_defs).deinit ()
+
+private registerSlug = fun st: ptr $Rs (RenderState $R), base: ptr $Rb slice U8 -> OwnedStr R
+    with [/mem/ReadWrite Rs, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        n = (@st.slugs).len ()
+        i = local USize 0
+        while i < n.
+            p = (@st.slugs).getPtr i catch unreachable
+            when /str/eql ((@p.name).slice ()) base.
+                next_c = p.count + 1
+                p.count <- next_c
+                out.appendSlice base
+                out.append '-'
+                ntmp = local [U8 0] ** 32
+                nsl = (/str/formatUInt ntmp[0 ..< 32] (U64 next_c)) catch unreachable
+                out.appendSlice nsl
+                return out
+            i <- i + 1
+
+        stored = local (OwnedStr R).empty
+        unwind defer stored.deinit ()
+        stored.appendSlice base
+        (@st.slugs).append (SlugEntry R){ .name = stored, .count = 0 }
+        out.appendSlice base
+        out
+
+private normalizeRefLabel = fun R: Region, raw: ptr $Rr slice U8 -> OwnedStr R
+    with [/mem/Read Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        trimmed = /str/trim raw
+        prev_ws = local false
+        i = local USize 0
+        while i < trimmed.len.
+            c = trimmed[i]
+            if /str/isWhitespace c.
+                unless prev_ws.
+                    out.append ' '
+                    prev_ws <- true
+            else
+                out.append (/str/toLower c)
+                prev_ws <- false
+            i <- i + 1
+        out
+
+private addLinkDef = fun
+    st: ptr $Rs (RenderState $R)
+    raw_label: ptr $Rl slice U8
+    url: ptr $Ru slice U8
+    title: ptr $Rt slice U8
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/Read Rl
+    /mem/Read Ru
+    /mem/Read Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    norm = local normalizeRefLabel R raw_label
+    when norm.len () == 0.
+        norm.deinit ()
+        return
+
+    ;; CommonMark specifies first-definition-wins for duplicate reference labels.
+    n = (@st.link_defs).len ()
+    i = local USize 0
+    while i < n.
+        p = (@st.link_defs).getPtr i catch unreachable
+        when /str/eql ((@p.label).slice ()) (norm.slice ()).
+            norm.deinit ()
+            return
+        i <- i + 1
+
+    u_owned = local (OwnedStr R).empty
+    unwind defer u_owned.deinit ()
+    u_owned.appendSlice url
+
+    t_owned = local (OwnedStr R).empty
+    unwind defer t_owned.deinit ()
+    t_owned.appendSlice title
+
+    (@st.link_defs).append (LinkDef R){
+        .label = norm
+        .url = u_owned
+        .title = t_owned
+    }
+
+private findLinkDef = fun st: ptr $Rs (RenderState $R), raw_label: ptr $Rl slice U8 -> opt USize
+    with [/mem/Read Rs, /mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        norm = local normalizeRefLabel R raw_label
+        defer norm.deinit ()
+        when norm.len () == 0. return null
+        n = (@st.link_defs).len ()
+        i = local USize 0
+        while i < n.
+            p = (@st.link_defs).getPtr i catch unreachable
+            when /str/eql ((@p.label).slice ()) (norm.slice ()).
+                return i
+            i <- i + 1
+        null
+
+private normalizeNewlines = fun R: Region, src: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        i = local USize 0
+        while i < src.len.
+            c = src[i]
+            if c == '\r'.
+                out.append '\n'
+                if i + 1 < src.len and src[i + 1] == '\n'.
+                    i <- i + 2
+                else
+                    i <- i + 1
+            else if c == 0.
+                ;; Replace NUL bytes with U+FFFD per CommonMark security guidance.
+                out.append 0xEF
+                out.append 0xBF
+                out.append 0xBD
+                i <- i + 1
+            else
+                out.append c
+                i <- i + 1
+        out
+
+private splitLines = fun R: Region, text: ptr $Rt slice U8 -> /mem/ArrayList R LineSpan
+    with [/mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        lines = local (/mem/ArrayList R LineSpan).empty
+        unwind defer lines.deinit ()
+        when text.len == 0. return lines
+        pos = local USize 0
+        while pos < text.len.
+            start : USize = pos
+            while pos < text.len, text[pos] != '\n'.
+                pos <- pos + 1
+            lines.append LineSpan{ .start = start, .end = pos }
+            when pos < text.len, text[pos] == '\n'.
+                pos <- pos + 1
+        lines
+
+private lineSlice = fun text: ptr $Rt slice U8, span: LineSpan -> ptr Rt slice U8
+    with [/mem/Read Rt].
+        text[span.start ..< span.end]
+
+private isBlankLine = fun line: ptr $Rl slice U8 -> Bool with [/mem/Read Rl].
+    i = local USize 0
+    while i < line.len.
+        c = line[i]
+        when c != ' ' and c != '\t'. return false
+        i <- i + 1
+    true
+
+private IndentInfo = struct {
+    .cols: USize
+    .byte_idx: USize
+}
+
+private measureIndent = fun line: ptr $Rl slice U8 -> IndentInfo with [/mem/Read Rl].
+    cols = local USize 0
+    i = local USize 0
+    while i < line.len.
+        c = line[i]
+        if c == ' '.
+            cols <- cols + 1
+            i <- i + 1
+        else if c == '\t'.
+            cols <- (cols + 4) band bnot USize 3
+            i <- i + 1
+        else break
+    IndentInfo{ .cols = cols, .byte_idx = i }
+
+private appendStripColumns = fun out: ptr $Ro (OwnedStr $R), line: ptr $Rl slice U8, max_cols: USize -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        cols = local USize 0
+        i = local USize 0
+        while i < line.len, cols < max_cols.
+            c = line[i]
+            if c == ' '.
+                cols <- cols + 1
+                i <- i + 1
+            else if c == '\t'.
+                next_col = (cols + 4) band bnot USize 3
+                i <- i + 1
+                if next_col > max_cols.
+                    rem = next_col - max_cols
+                    r = local USize 0
+                    while r < rem.
+                        out.append ' '
+                        r <- r + 1
+                    cols <- max_cols
+                else
+                    cols <- next_col
+            else break
+        out.appendSlice line[i ..< line.len]
+
+private isAsciiPunct = fun c: U8 -> Bool.
+    ((c >= '!' and c <= '/')
+        or (c >= ':' and c <= '@')
+        or (c >= '[' and c <= '`')
+        or (c >= '{' and c <= '~'))
+
+private FenceOpen = struct {
+    .ok: Bool = false
+    .marker: U8 = 0
+    .len: USize = 0
+    .indent: USize = 0
+    .info_start: USize = 0
+}
+
+private matchFenceOpen = fun line: ptr $Rl slice U8 -> FenceOpen with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return FenceOpen{}
+    m = line[ind.byte_idx]
+    when m != '`' and m != '~'. return FenceOpen{}
+    i = local ind.byte_idx
+    while i < line.len, line[i] == m.
+        i <- i + 1
+    flen = i - ind.byte_idx
+    when flen < 3. return FenceOpen{}
+    when m == '`'.
+        ;; CommonMark forbids backticks in backtick-fence info strings.
+        j = local i
+        while j < line.len.
+            when line[j] == '`'. return FenceOpen{}
+            j <- j + 1
+    FenceOpen{ .ok = true, .marker = m, .len = flen, .indent = ind.cols, .info_start = i }
+
+private isFenceClose = fun line: ptr $Rl slice U8, marker: U8, min_len: USize -> Bool with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return false
+    when line[ind.byte_idx] != marker. return false
+    i = local ind.byte_idx
+    while i < line.len, line[i] == marker.
+        i <- i + 1
+    when i - ind.byte_idx < min_len. return false
+    while i < line.len.
+        when line[i] != ' ' and line[i] != '\t'. return false
+        i <- i + 1
+    true
+
+private AtxHeading = struct {
+    .level: U8 = 0
+    .content_start: USize = 0
+    .content_end: USize = 0
+}
+
+private matchAtxHeading = fun line: ptr $Rl slice U8 -> AtxHeading with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return AtxHeading{}
+    when line[ind.byte_idx] != '#'. return AtxHeading{}
+    i = local ind.byte_idx
+    while i < line.len, line[i] == '#', i - ind.byte_idx < 7.
+        i <- i + 1
+    lvl = i - ind.byte_idx
+    when lvl == 0 or lvl > 6. return AtxHeading{}
+    when i < line.len, line[i] != ' ' and line[i] != '\t'. return AtxHeading{}
+
+    c_start = local i
+    while c_start < line.len, line[c_start] == ' ' or line[c_start] == '\t'.
+        c_start <- c_start + 1
+
+    c_end = local line.len
+    while c_end > c_start, line[c_end - 1] == ' ' or line[c_end - 1] == '\t'.
+        c_end <- c_end - 1
+
+    ;; Strip optional closing `#` sequence preceded by whitespace (or spanning whole content).
+    scan = local c_end
+    while scan > c_start, line[scan - 1] == '#'.
+        scan <- scan - 1
+    when scan < c_end.
+        if scan == c_start.
+            c_end <- c_start
+        else when line[scan - 1] == ' ' or line[scan - 1] == '\t'.
+            c_end <- scan
+            while c_end > c_start, line[c_end - 1] == ' ' or line[c_end - 1] == '\t'.
+                c_end <- c_end - 1
+
+    AtxHeading{ .level = /instr/castWrap U8 lvl, .content_start = c_start, .content_end = c_end }
+
+private matchSetextUnderline = fun line: ptr $Rl slice U8 -> U8 with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return 0
+    ch = line[ind.byte_idx]
+    when ch != '=' and ch != '-'. return 0
+    i = local ind.byte_idx
+    while i < line.len, line[i] == ch.
+        i <- i + 1
+    while i < line.len.
+        when line[i] != ' ' and line[i] != '\t'. return 0
+        i <- i + 1
+    if ch == '='. 1 else 2
+
+private isThematicBreak = fun line: ptr $Rl slice U8 -> Bool with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return false
+    ch = line[ind.byte_idx]
+    when ch != '-' and ch != '*' and ch != '_'. return false
+    cnt = local USize 0
+    i = local ind.byte_idx
+    while i < line.len.
+        c = line[i]
+        if c == ch.
+            cnt <- cnt + 1
+        else when c != ' ' and c != '\t'.
+            return false
+        i <- i + 1
+    cnt >= 3
+
+private isBlockquoteLine = fun line: ptr $Rl slice U8 -> Bool with [/mem/Read Rl].
+    ind = measureIndent line
+    ind.cols <= 3 and ind.byte_idx < line.len and line[ind.byte_idx] == '>'
+
+private appendStripBlockquote = fun out: ptr $Ro (OwnedStr $R), line: ptr $Rl slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        ind = measureIndent line
+        when ind.cols > 3 or ind.byte_idx >= line.len or line[ind.byte_idx] != '>'.
+            out.appendSlice line
+            return
+        after = ind.byte_idx + 1
+        when after < line.len.
+            if line[after] == ' '.
+                out.appendSlice line[(after + 1) ..< line.len]
+                return
+            else when line[after] == '\t'.
+                ;; Expand a tab immediately after `>` after consuming 1 column.
+                col_after_gt = ind.cols + 1
+                tab_stop = (col_after_gt + 4) band bnot USize 3
+                rem = if tab_stop > col_after_gt + 1. tab_stop - (col_after_gt + 1) else 0
+                r = local USize 0
+                while r < rem.
+                    out.append ' '
+                    r <- r + 1
+                out.appendSlice line[(after + 1) ..< line.len]
+                return
+        out.appendSlice line[after ..< line.len]
+
+private ListMarker = struct {
+    .ok: Bool = false
+    .ordered: Bool = false
+    .delim: U8 = 0
+    .start_num: U32 = 1
+    .content_indent: USize = 0
+    .content_byte: USize = 0
+    .empty_after: Bool = false
+}
+
+private matchListMarker = fun line: ptr $Rl slice U8 -> ListMarker with [/mem/Read Rl].
+    when isThematicBreak line. return ListMarker{}
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return ListMarker{}
+    p = ind.byte_idx
+    c = line[p]
+
+    when c == '-' or c == '*' or c == '+'.
+        after = p + 1
+        when after < line.len, line[after] != ' ' and line[after] != '\t'.
+            return ListMarker{}
+        ws_cols = local USize 0
+        ws_end = local after
+        cur_col = local ind.cols + 1
+        while ws_end < line.len, line[ws_end] == ' ' or line[ws_end] == '\t'.
+            if line[ws_end] == ' '.
+                cur_col <- cur_col + 1
+                ws_cols <- ws_cols + 1
+            else
+                next_c = (cur_col + 4) band bnot USize 3
+                ws_cols <- ws_cols + (next_c - cur_col)
+                cur_col <- next_c
+            ws_end <- ws_end + 1
+        empty_after = ws_end >= line.len
+        c_indent = if empty_after or ws_cols >= 5. ind.cols + 2 else ind.cols + 1 + ws_cols
+        c_byte = if empty_after. line.len else if ws_cols >= 5. after + 1 else ws_end
+        return ListMarker{
+            .ok = true
+            .ordered = false
+            .delim = c
+            .start_num = 1
+            .content_indent = c_indent
+            .content_byte = c_byte
+            .empty_after = empty_after
+        }
+
+    when /str/isDigit c.
+        d_end = local p
+        num = local U32 0
+        while d_end < line.len, /str/isDigit line[d_end], d_end - p < 9.
+            num <- num * 10 + U32 (line[d_end] - '0')
+            d_end <- d_end + 1
+        when d_end >= line.len. return ListMarker{}
+        delim = line[d_end]
+        when delim != '.' and delim != ')'. return ListMarker{}
+        after = d_end + 1
+        when after < line.len, line[after] != ' ' and line[after] != '\t'.
+            return ListMarker{}
+        marker_len = after - p
+        ws_cols = local USize 0
+        ws_end = local after
+        cur_col = local ind.cols + marker_len
+        while ws_end < line.len, line[ws_end] == ' ' or line[ws_end] == '\t'.
+            if line[ws_end] == ' '.
+                cur_col <- cur_col + 1
+                ws_cols <- ws_cols + 1
+            else
+                next_c = (cur_col + 4) band bnot USize 3
+                ws_cols <- ws_cols + (next_c - cur_col)
+                cur_col <- next_c
+            ws_end <- ws_end + 1
+        empty_after = ws_end >= line.len
+        c_indent = if empty_after or ws_cols >= 5. ind.cols + marker_len + 1 else ind.cols + marker_len + ws_cols
+        c_byte = if empty_after. line.len else if ws_cols >= 5. after + 1 else ws_end
+        return ListMarker{
+            .ok = true
+            .ordered = true
+            .delim = delim
+            .start_num = num
+            .content_indent = c_indent
+            .content_byte = c_byte
+            .empty_after = empty_after
+        }
+
+    ListMarker{}
+
+private strEqlIgnoreCase = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+        i = local USize 0
+        while i < a.len.
+            when /str/toLower a[i] != /str/toLower b[i]. return false
+            i <- i + 1
+        true
+
+private strContainsIgnoreCase = fun hay: ptr $Rh slice U8, needle: ptr $Rn slice U8 -> Bool
+    with [/mem/Read Rh, /mem/Read Rn].
+        when needle.len == 0. return true
+        when needle.len > hay.len. return false
+        limit = hay.len - needle.len
+        i = local USize 0
+        while i <= limit.
+            when strEqlIgnoreCase hay[i ..< (i + needle.len)] needle. return true
+            i <- i + 1
+        false
+
+private html_block_tags : array 62 (ptr 'Constant slice U8) = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption"
+    "center", "col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt"
+    "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset"
+    "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe"
+    "legend", "li", "link", "main", "menu", "menuitem", "nav", "noframes", "ol"
+    "optgroup", "option", "p", "param", "search", "section", "summary", "table"
+    "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+]
+
+private isHtmlBlockTagName = fun name: ptr $Rn slice U8 -> Bool with [/mem/Read Rn].
+    i = local USize 0
+    while i < 62.
+        when strEqlIgnoreCase name html_block_tags[i]. return true
+        i <- i + 1
+    false
+
+private HtmlBlockKind = enum {
+    .none
+    .type1_pre
+    .type1_script
+    .type1_style
+    .type1_textarea
+    .type2_comment
+    .type3_pi
+    .type4_decl
+    .type5_cdata
+    .type6_tag
+}
+
+private matchHtmlBlockStart = fun line: ptr $Rl slice U8 -> HtmlBlockKind with [/mem/Read Rl].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return .none
+    s = line[ind.byte_idx ..< line.len]
+    when s.len < 2 or s[0] != '<'. return .none
+
+    when /str/startsWith s "<!--". return .type2_comment
+    when /str/startsWith s "<?". return .type3_pi
+    when /str/startsWith s "<![CDATA[". return .type5_cdata
+    when s.len >= 3 and s[1] == '!' and /str/isAlpha s[2]. return .type4_decl
+
+    tag_start : USize = if s[1] == '/'. 2 else 1
+    when tag_start >= s.len or not /str/isAlpha s[tag_start]. return .none
+    t_end = local tag_start
+    while t_end < s.len, /str/isAlphanumeric s[t_end] or s[t_end] == '-'.
+        t_end <- t_end + 1
+    tag = s[tag_start ..< t_end]
+    delim_ok = (t_end == s.len
+        or s[t_end] == ' '
+        or s[t_end] == '\t'
+        or s[t_end] == '>'
+        or (s[t_end] == '/' and t_end + 1 < s.len and s[t_end + 1] == '>'))
+    unless delim_ok. return .none
+
+    when tag_start == 1.
+        when strEqlIgnoreCase tag "pre". return .type1_pre
+        when strEqlIgnoreCase tag "script". return .type1_script
+        when strEqlIgnoreCase tag "style". return .type1_style
+        when strEqlIgnoreCase tag "textarea". return .type1_textarea
+
+    when isHtmlBlockTagName tag. return .type6_tag
+    .none
+
+private isHtmlBlockEnd = fun kind: HtmlBlockKind, line: ptr $Rl slice U8 -> Bool with [/mem/Read Rl].
+    match kind.
+        .type1_pre => strContainsIgnoreCase line "</pre>"
+        .type1_script => strContainsIgnoreCase line "</script>"
+        .type1_style => strContainsIgnoreCase line "</style>"
+        .type1_textarea => strContainsIgnoreCase line "</textarea>"
+        .type2_comment => /str/contains line "-->"
+        .type3_pi => /str/contains line "?>"
+        .type4_decl => /str/indexOfByte line '>' != null
+        .type5_cdata => /str/contains line "]]>"
+        _ => false
+
+private TableAlign = enum {
+    .none
+    .left
+    .center
+    .right
+}
+
+private splitTableRow = fun R: Region, line: ptr $Rl slice U8 -> /mem/ArrayList R (OwnedStr R)
+    with [/mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        cells = local (/mem/ArrayList R (OwnedStr R)).empty
+        unwind defer do
+            ci = local USize 0
+            while ci < cells.len ().
+                p = cells.getPtr ci catch unreachable
+                p.deinit ()
+                ci <- ci + 1
+            cells.deinit ()
+
+        s = /str/trim line
+        start = local USize 0
+        end = local s.len
+        when start < end, s[start] == '|'. start <- start + 1
+        when end > start, s[end - 1] == '|'.
+            ;; Count preceding backslashes to distinguish escaped `\|` from outer closing `|`.
+            bs = local USize 0
+            k = local end - 1
+            while k > start, s[k - 1] == '\\'.
+                bs <- bs + 1
+                k <- k - 1
+            when bs % 2 == 0. end <- end - 1
+
+        cur = local (OwnedStr R).empty
+        defer cur.deinit ()
+        i = local start
+        while i < end.
+            c = s[i]
+            if c == '\\' and i + 1 < end and s[i + 1] == '|'.
+                cur.append '|'
+                i <- i + 2
+            else if c == '`'.
+                ;; Preserve backtick code spans intact so pipes inside code do not split cells.
+                bt_start : USize = i
+                while i < end, s[i] == '`'.
+                    i <- i + 1
+                bt_len = i - bt_start
+                cur.appendSlice s[bt_start ..< i]
+                ;; Scan for matching closing backtick run of exact length `bt_len`.
+                found_close = local false
+                j = local i
+                while j < end.
+                    if s[j] == '`'.
+                        cs : USize = j
+                        while j < end, s[j] == '`'.
+                            j <- j + 1
+                        when j - cs == bt_len.
+                            cur.appendSlice s[i ..< j]
+                            i <- j
+                            found_close <- true
+                            break
+                    else
+                        j <- j + 1
+                unless found_close.
+                    ;; Leave remaining text to normal scanning.
+                    ()
+            else if c == '|'.
+                cell = local (OwnedStr R).empty
+                unwind defer cell.deinit ()
+                cell.appendSlice (/str/trim (cur.slice ()))
+                cells.append cell
+                cur.clear ()
+                i <- i + 1
+            else
+                cur.append c
+                i <- i + 1
+
+        last_cell = local (OwnedStr R).empty
+        unwind defer last_cell.deinit ()
+        last_cell.appendSlice (/str/trim (cur.slice ()))
+        cells.append last_cell
+        cells
+
+private deinitStrList = fun list: ptr $Rl (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        i = local USize 0
+        while i < list.len ().
+            p = list.getPtr i catch unreachable
+            p.deinit ()
+            i <- i + 1
+        list.deinit ()
+
+private parseTableDelimiterRow = fun R: Region, line: ptr $Rl slice U8, aligns: ptr $Ra (/mem/ArrayList R TableAlign) -> Bool
+    with [/mem/Read Rl, /mem/ReadWrite Ra, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        aligns.clear ()
+        ind = measureIndent line
+        when ind.cols > 3. return false
+        s = /str/trim line
+        when s.len == 0 or /str/indexOfByte s '-' == null. return false
+        ;; Require at least one pipe or hyphen-only cell with pipe separation.
+        when /str/indexOfByte s '|' == null. return false
+
+        cells = local splitTableRow R line
+        defer deinitStrList @cells
+        when cells.len () == 0. return false
+
+        i = local USize 0
+        while i < cells.len ().
+            cp = cells.getPtr i catch unreachable
+            c = /str/trim (cp.slice ())
+            when c.len == 0. return false
+            left = c[0] == ':'
+            right = c[c.len - 1] == ':'
+            lo : USize = if left. 1 else 0
+            hi : USize = if right and c.len > lo. c.len - 1 else c.len
+            when hi <= lo. return false
+            k = local lo
+            while k < hi.
+                when c[k] != '-'. return false
+                k <- k + 1
+            al : TableAlign = if left and right. .center
+                else if left. .left
+                else if right. .right
+                else .none
+            aligns.append al
+            i <- i + 1
+        true
+
+private isTableStart = fun R: Region, header_line: ptr $Rh slice U8, delim_line: ptr $Rd slice U8 -> Bool
+    with [/mem/Read Rh, /mem/Read Rd, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        when /str/indexOfByte header_line '|' == null. return false
+        ind = measureIndent header_line
+        when ind.cols > 3. return false
+        aligns = local (/mem/ArrayList R TableAlign).empty
+        defer aligns.deinit ()
+        unless parseTableDelimiterRow R delim_line @aligns. return false
+        hdr_cells = local splitTableRow R header_line
+        defer deinitStrList @hdr_cells
+        hdr_cells.len () == aligns.len () and aligns.len () > 0
+
+private tryParseLinkDefLine = fun
+    st: ptr $Rs (RenderState $R)
+    line: ptr $Rl slice U8
+    record: Bool
+-> Bool with [/mem/ReadWrite Rs, /mem/Read Rl, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    ind = measureIndent line
+    when ind.cols > 3 or ind.byte_idx >= line.len. return false
+    when line[ind.byte_idx] != '['. return false
+
+    i = local ind.byte_idx + 1
+    lbl_start : USize = i
+    while i < line.len.
+        if line[i] == '\\' and i + 1 < line.len.
+            i <- i + 2
+        else if line[i] == '['.
+            return false
+        else if line[i] == ']'.
+            break
+        else
+            i <- i + 1
+    when i >= line.len or line[i] != ']'. return false
+    lbl = line[lbl_start ..< i]
+    when (/str/trim lbl).len == 0. return false
+    i <- i + 1
+    when i >= line.len or line[i] != ':'. return false
+    i <- i + 1
+
+    while i < line.len, line[i] == ' ' or line[i] == '\t'.
+        i <- i + 1
+    when i >= line.len. return false
+
+    url_start = local i
+    url_end = local i
+    if line[i] == '<'.
+        i <- i + 1
+        url_start <- i
+        while i < line.len, line[i] != '>'.
+            when line[i] == '<'. return false
+            i <- i + 1
+        when i >= line.len or line[i] != '>'. return false
+        url_end <- i
+        i <- i + 1
+    else
+        url_start <- i
+        while i < line.len, line[i] != ' ' and line[i] != '\t'.
+            i <- i + 1
+        url_end <- i
+
+    when url_end == url_start. return false
+    url = line[url_start ..< url_end]
+
+    while i < line.len, line[i] == ' ' or line[i] == '\t'.
+        i <- i + 1
+
+    t_start = local i
+    t_end = local i
+    when i < line.len.
+        q = line[i]
+        close_q : U8 = if q == '"'. '"' else if q == '\''. '\'' else if q == '('. ')' else 0
+        when close_q == 0. return false
+        i <- i + 1
+        t_start <- i
+        while i < line.len, line[i] != close_q.
+            if line[i] == '\\' and i + 1 < line.len. i <- i + 2 else i <- i + 1
+        when i >= line.len or line[i] != close_q. return false
+        t_end <- i
+        i <- i + 1
+        while i < line.len, line[i] == ' ' or line[i] == '\t'.
+            i <- i + 1
+        when i < line.len. return false
+
+    when record.
+        addLinkDef st lbl url line[t_start ..< t_end]
+    true
+
+private collectLinkDefs = fun st: ptr $Rs (RenderState $R), text: ptr $Rt slice U8 -> ()
+    with [/mem/ReadWrite Rs, /mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        lines = local splitLines R text
+        defer lines.deinit ()
+        in_fence = local false
+        fence_marker = local U8 0
+        fence_len = local USize 0
+        i = local USize 0
+        while i < lines.len ().
+            sp = lines.get i catch unreachable
+            ln = lineSlice text sp
+            if in_fence.
+                when isFenceClose ln fence_marker fence_len.
+                    in_fence <- false
+            else
+                fo = matchFenceOpen ln
+                if fo.ok.
+                    in_fence <- true
+                    fence_marker <- fo.marker
+                    fence_len <- fo.len
+                else
+                    _ = tryParseLinkDefLine st ln true
+            i <- i + 1
+
+private isHtmlEntityAt = fun s: ptr $Rs slice U8, pos: USize -> USize with [/mem/Read Rs].
+    when pos >= s.len or s[pos] != '&'. return 0
+    i = local pos + 1
+    when i >= s.len. return 0
+    if s[i] == '#'.
+        i <- i + 1
+        when i >= s.len. return 0
+        if s[i] == 'x' or s[i] == 'X'.
+            i <- i + 1
+            d_start : USize = i
+            while i < s.len, /str/isHexDigit s[i], i - d_start < 6.
+                i <- i + 1
+            when i > d_start and i < s.len and s[i] == ';'.
+                return (i + 1) - pos
+        else
+            d_start : USize = i
+            while i < s.len, /str/isDigit s[i], i - d_start < 7.
+                i <- i + 1
+            when i > d_start and i < s.len and s[i] == ';'.
+                return (i + 1) - pos
+    else when /str/isAlpha s[i].
+        n_start : USize = i
+        while i < s.len, /str/isAlphanumeric s[i], i - n_start < 32.
+            i <- i + 1
+        when i - n_start >= 2 and i < s.len and s[i] == ';'.
+            return (i + 1) - pos
+    0
+
+private matchAutolinkAt = fun s: ptr $Rs slice U8, pos: USize -> USize with [/mem/Read Rs].
+    when pos >= s.len or s[pos] != '<'. return 0
+    i = local pos + 1
+    when i >= s.len or not /str/isAlpha s[i]. return 0
+    s_start : USize = i
+    while i < s.len, /str/isAlphanumeric s[i] or s[i] == '+' or s[i] == '-' or s[i] == '.'.
+        i <- i + 1
+    when i - s_start < 2 or i - s_start > 32 or i >= s.len or s[i] != ':'. return 0
+    i <- i + 1
+    while i < s.len, s[i] != '>'.
+        when s[i] <= 0x20 or s[i] == '<'. return 0
+        i <- i + 1
+    when i < s.len and s[i] == '>'. return (i + 1) - pos
+    0
+
+private matchInlineHtmlAt = fun s: ptr $Rs slice U8, pos: USize -> USize with [/mem/Read Rs].
+    when pos >= s.len or s[pos] != '<'. return 0
+    rem = s[pos ..< s.len]
+    when /str/startsWith rem "<!--".
+        when /str/indexOf rem[4 ..< rem.len] "-->" is val rel.
+            return 4 + rel + 3
+        return 0
+    when /str/startsWith rem "<?".
+        when /str/indexOf rem[2 ..< rem.len] "?>" is val rel.
+            return 2 + rel + 2
+        return 0
+    when rem.len < 3. return 0
+    i = local USize 1
+    is_close = rem[1] == '/'
+    when is_close. i <- 2
+    when i >= rem.len or not /str/isAlpha rem[i]. return 0
+    while i < rem.len, /str/isAlphanumeric rem[i] or rem[i] == '-'.
+        i <- i + 1
+    when is_close.
+        while i < rem.len, /str/isWhitespace rem[i].
+            i <- i + 1
+        when i < rem.len and rem[i] == '>'. return i + 1
+        return 0
+    ;; Scan optional HTML attributes on opening/self-closing tag.
+    while i < rem.len.
+        c = rem[i]
+        if c == '>'.
+            return i + 1
+        else if c == '/' and i + 1 < rem.len and rem[i + 1] == '>'.
+            return i + 2
+        else if /str/isWhitespace c.
+            i <- i + 1
+        else if /str/isAlpha c or c == '_' or c == ':'.
+            while
+                i < rem.len
+                /str/isAlphanumeric rem[i] or rem[i] == '_' or rem[i] == ':' or rem[i] == '.' or rem[i] == '-'
+            .
+                i <- i + 1
+            while i < rem.len, /str/isWhitespace rem[i].
+                i <- i + 1
+            when i < rem.len and rem[i] == '='.
+                i <- i + 1
+                while i < rem.len, /str/isWhitespace rem[i].
+                    i <- i + 1
+                when i >= rem.len. return 0
+                if rem[i] == '"' or rem[i] == '\''.
+                    q = rem[i]
+                    i <- i + 1
+                    while i < rem.len, rem[i] != q.
+                        i <- i + 1
+                    when i >= rem.len. return 0
+                    i <- i + 1
+                else
+                    while
+                        i < rem.len
+                        not /str/isWhitespace rem[i]
+                        rem[i] != '>'
+                        rem[i] != '"'
+                        rem[i] != '\''
+                        rem[i] != '='
+                        rem[i] != '<'
+                        rem[i] != '`'
+                    .
+                        i <- i + 1
+        else
+            return 0
+    0
+
+private findCodeSpanClose = fun s: ptr $Rs slice U8, start: USize, ticks: USize -> opt USize
+    with [/mem/Read Rs].
+        i = local start
+        while i < s.len.
+            if s[i] == '`'.
+                run_start : USize = i
+                while i < s.len, s[i] == '`'.
+                    i <- i + 1
+                when i - run_start == ticks. return run_start
+            else
+                i <- i + 1
+        null
+
+private formatCodeSpanContent = fun R: Region, raw: ptr $Rr slice U8 -> OwnedStr R
+    with [/mem/Read Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        unwind defer out.deinit ()
+        i = local USize 0
+        while i < raw.len.
+            c = raw[i]
+            out.append (if c == '\n'. ' ' else c)
+            i <- i + 1
+        sl = out.slice ()
+        when sl.len >= 2 and sl[0] == ' ' and sl[sl.len - 1] == ' '.
+            all_spaces = local true
+            k = local USize 0
+            while k < sl.len.
+                when sl[k] != ' '.
+                    all_spaces <- false
+                    break
+                k <- k + 1
+            unless all_spaces.
+                trimmed = local (OwnedStr R).empty
+                unwind defer trimmed.deinit ()
+                trimmed.appendSlice sl[1 ..< (sl.len - 1)]
+                out.deinit ()
+                return trimmed
+        out
+
+private findClosingBracket = fun s: ptr $Rs slice U8, open_pos: USize -> opt USize
+    with [/mem/Read Rs].
+        depth = local USize 1
+        i = local open_pos + 1
+        while i < s.len.
+            c = s[i]
+            if c == '\\' and i + 1 < s.len.
+                i <- i + 2
+            else if c == '`'.
+                t_start : USize = i
+                while i < s.len, s[i] == '`'.
+                    i <- i + 1
+                when findCodeSpanClose s i (i - t_start) is val ce.
+                    i <- ce + (i - t_start)
+            else if c == '['.
+                depth <- depth + 1
+                i <- i + 1
+            else if c == ']'.
+                depth <- depth - 1
+                when depth == 0. return i
+                i <- i + 1
+            else
+                i <- i + 1
+        null
+
+private LinkDest = struct {
+    .ok: Bool = false
+    .url_start: USize = 0
+    .url_end: USize = 0
+    .title_start: USize = 0
+    .title_end: USize = 0
+    .next_pos: USize = 0
+}
+
+private parseInlineLinkDest = fun s: ptr $Rs slice U8, open_paren: USize -> LinkDest
+    with [/mem/Read Rs].
+        when open_paren >= s.len or s[open_paren] != '('. return LinkDest{}
+        i = local open_paren + 1
+        while i < s.len, /str/isWhitespace s[i].
+            i <- i + 1
+        when i >= s.len. return LinkDest{}
+        when s[i] == ')'.
+            return LinkDest{ .ok = true, .url_start = i, .url_end = i, .title_start = i, .title_end = i, .next_pos = i + 1 }
+
+        u_start = local i
+        u_end = local i
+        if s[i] == '<'.
+            i <- i + 1
+            u_start <- i
+            while i < s.len, s[i] != '>'.
+                when s[i] == '\n' or s[i] == '<'. return LinkDest{}
+                if s[i] == '\\' and i + 1 < s.len. i <- i + 2 else i <- i + 1
+            when i >= s.len or s[i] != '>'. return LinkDest{}
+            u_end <- i
+            i <- i + 1
+        else
+            u_start <- i
+            pdepth = local USize 0
+            while i < s.len.
+                c = s[i]
+                if c == '\\' and i + 1 < s.len.
+                    i <- i + 2
+                else if /str/isWhitespace c.
+                    break
+                else if c == '('.
+                    pdepth <- pdepth + 1
+                    i <- i + 1
+                else if c == ')'.
+                    when pdepth == 0. break
+                    pdepth <- pdepth - 1
+                    i <- i + 1
+                else
+                    i <- i + 1
+            u_end <- i
+
+        while i < s.len, /str/isWhitespace s[i].
+            i <- i + 1
+
+        t_start = local i
+        t_end = local i
+        when i < s.len, s[i] != ')'.
+            q = s[i]
+            close_q : U8 = if q == '"'. '"' else if q == '\''. '\'' else if q == '('. ')' else 0
+            when close_q == 0. return LinkDest{}
+            i <- i + 1
+            t_start <- i
+            while i < s.len, s[i] != close_q.
+                if s[i] == '\\' and i + 1 < s.len. i <- i + 2 else i <- i + 1
+            when i >= s.len or s[i] != close_q. return LinkDest{}
+            t_end <- i
+            i <- i + 1
+            while i < s.len, /str/isWhitespace s[i].
+                i <- i + 1
+
+        when i >= s.len or s[i] != ')'. return LinkDest{}
+        LinkDest{
+            .ok = true
+            .url_start = u_start
+            .url_end = u_end
+            .title_start = t_start
+            .title_end = t_end
+            .next_pos = i + 1
+        }
+
+private appendUnescapedAttr = fun out: ptr $Ro (OwnedStr $R), s: ptr $Rs slice U8 -> ()
+    with [/mem/ReadWrite Ro, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        i = local USize 0
+        while i < s.len.
+            if s[i] == '\\' and i + 1 < s.len and isAsciiPunct s[i + 1].
+                appendAttrEscaped out s[(i + 1) ..< (i + 2)]
+                i <- i + 2
+            else
+                appendAttrEscaped out s[i ..< (i + 1)]
+                i <- i + 1
+
+private isWordChar = fun c: U8 -> Bool.
+    /str/isAlphanumeric c or c >= 0x80
+
+private isFlankSpace = fun s: ptr $Rs slice U8, idx: USize, is_before: Bool -> Bool with [/mem/Read Rs].
+    if is_before.
+        if idx == 0. true else /str/isWhitespace s[idx - 1]
+    else
+        if idx >= s.len. true else /str/isWhitespace s[idx]
+
+private isFlankPunct = fun s: ptr $Rs slice U8, idx: USize, is_before: Bool -> Bool with [/mem/Read Rs].
+    if is_before.
+        if idx == 0. false else isAsciiPunct s[idx - 1]
+    else
+        if idx >= s.len. false else isAsciiPunct s[idx]
+
+private canOpenDelim = fun s: ptr $Rs slice U8, pos: USize, run_len: USize, ch: U8 -> Bool with [/mem/Read Rs].
+    after_ws = isFlankSpace s (pos + run_len) false
+    when after_ws. return false
+    after_p = isFlankPunct s (pos + run_len) false
+    before_ws = isFlankSpace s pos true
+    before_p = isFlankPunct s pos true
+    left_flanking = not after_p or before_ws or before_p
+    unless left_flanking. return false
+    when ch == '_'.
+        right_flanking = not before_ws and (not before_p or after_ws or after_p)
+        when right_flanking and not before_p. return false
+        when pos > 0 and isWordChar s[pos - 1]. return false
+    true
+
+private canCloseDelim = fun s: ptr $Rs slice U8, pos: USize, run_len: USize, ch: U8 -> Bool with [/mem/Read Rs].
+    before_ws = isFlankSpace s pos true
+    when before_ws. return false
+    before_p = isFlankPunct s pos true
+    after_ws = isFlankSpace s (pos + run_len) false
+    after_p = isFlankPunct s (pos + run_len) false
+    right_flanking = not before_p or after_ws or after_p
+    unless right_flanking. return false
+    when ch == '_'.
+        left_flanking = not after_ws and (not after_p or before_ws or before_p)
+        when left_flanking and not after_p. return false
+        when pos + run_len < s.len and isWordChar s[pos + run_len]. return false
+    true
+
+private findDelimClose = fun s: ptr $Rs slice U8, start: USize, ch: U8, need: USize -> opt USize
+    with [/mem/Read Rs].
+        i = local start
+        while i < s.len.
+            c = s[i]
+            if c == '\\' and i + 1 < s.len.
+                i <- i + 2
+            else if c == '`'.
+                t_start : USize = i
+                while i < s.len, s[i] == '`'.
+                    i <- i + 1
+                when findCodeSpanClose s i (i - t_start) is val ce.
+                    i <- ce + (i - t_start)
+            else if c == ch.
+                run_start : USize = i
+                while i < s.len, s[i] == ch.
+                    i <- i + 1
+                rlen = i - run_start
+                when rlen >= need and canCloseDelim s run_start rlen ch.
+                    ;; When looking for a single `*`/`_`, skip a double `**`/`__` that opens inner strong text.
+                    if need == 1 and rlen == 2 and canOpenDelim s run_start rlen ch.
+                        ()
+                    else
+                        return run_start + (rlen - need)
+            else
+                i <- i + 1
+        null
+
+private extractInlinePlainText = fun
+    st: ptr $Rs (RenderState $R)
+    text: ptr $Rt slice U8
+    out: ptr $Ro (OwnedStr R)
+-> () with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < text.len.
+        c = text[i]
+        if c == '\\' and i + 1 < text.len and isAsciiPunct text[i + 1].
+            out.append text[i + 1]
+            i <- i + 2
+        else if c == '`'.
+            t_start : USize = i
+            while i < text.len, text[i] == '`'.
+                i <- i + 1
+            ticks = i - t_start
+            if findCodeSpanClose text i ticks is val ce.
+                cs = local formatCodeSpanContent R text[i ..< ce]
+                defer cs.deinit ()
+                out.appendSlice (cs.slice ())
+                i <- ce + ticks
+            else
+                out.appendSlice text[t_start ..< i]
+        else if c == '\n'.
+            out.append ' '
+            i <- i + 1
+        else if c == '!' and i + 1 < text.len and text[i + 1] == '['.
+            if findClosingBracket text (i + 1) is val cb.
+                after = cb + 1
+                matched = local false
+                when after < text.len and text[after] == '('.
+                    dest = parseInlineLinkDest text after
+                    when dest.ok.
+                        extractInlinePlainText st text[(i + 2) ..< cb] out
+                        i <- dest.next_pos
+                        matched <- true
+                unless matched.
+                    out.append '!'
+                    i <- i + 1
+            else
+                out.append '!'
+                i <- i + 1
+        else if c == '['.
+            if findClosingBracket text i is val cb.
+                after = cb + 1
+                matched = local false
+                if after < text.len and text[after] == '('.
+                    dest = parseInlineLinkDest text after
+                    when dest.ok.
+                        extractInlinePlainText st text[(i + 1) ..< cb] out
+                        i <- dest.next_pos
+                        matched <- true
+                else if after < text.len and text[after] == '['.
+                    when findClosingBracket text after is val cb2.
+                        ref_lbl = if cb2 == after + 1. text[(i + 1) ..< cb] else text[(after + 1) ..< cb2]
+                        when findLinkDef st ref_lbl != null.
+                            extractInlinePlainText st text[(i + 1) ..< cb] out
+                            i <- cb2 + 1
+                            matched <- true
+                else when findLinkDef st text[(i + 1) ..< cb] != null.
+                    extractInlinePlainText st text[(i + 1) ..< cb] out
+                    i <- after
+                    matched <- true
+                unless matched.
+                    out.append '['
+                    i <- i + 1
+            else
+                out.append '['
+                i <- i + 1
+        else if c == '<'.
+            alen = matchAutolinkAt text i
+            if alen > 0.
+                out.appendSlice text[(i + 1) ..< (i + alen - 1)]
+                i <- i + alen
+            else
+                hlen = if st.opts.allow_raw_html. matchInlineHtmlAt text i else 0
+                if hlen > 0.
+                    i <- i + hlen
+                else
+                    out.append '<'
+                    i <- i + 1
+        else if c == '*' or c == '_' or c == '~'.
+            r_start : USize = i
+            while i < text.len, text[i] == c.
+                i <- i + 1
+            rlen = i - r_start
+            consumed = local false
+            if c == '~' and rlen == 2 and canOpenDelim text r_start 2 c.
+                when findDelimClose text i c 2 is val cl.
+                    extractInlinePlainText st text[i ..< cl] out
+                    i <- cl + 2
+                    consumed <- true
+            else if (c == '*' or c == '_') and rlen >= 2 and canOpenDelim text r_start rlen c.
+                when findDelimClose text i c 2 is val cl.
+                    extractInlinePlainText st text[i ..< cl] out
+                    i <- cl + 2
+                    consumed <- true
+            else when (c == '*' or c == '_') and rlen == 1 and canOpenDelim text r_start 1 c.
+                when findDelimClose text i c 1 is val cl.
+                    extractInlinePlainText st text[i ..< cl] out
+                    i <- cl + 1
+                    consumed <- true
+            unless consumed.
+                out.appendSlice text[r_start ..< i]
+        else
+            out.append c
+            i <- i + 1
+
+private emitLink = fun
+    st: ptr $Rs (RenderState $R)
+    label: ptr $Rl slice U8
+    url: ptr $Ru slice U8
+    title: ptr $Rt slice U8
+    out: ptr $Ro (OwnedStr R)
+    strip_links: Bool
+-> () with [
+    /mem/Read Rs
+    /mem/Read Rl
+    /mem/Read Ru
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when strip_links.
+        renderInline st label out true
+        return
+
+    out.appendSlice "<a href=\""
+    appendUnescapedAttr out url
+    out.append '"'
+    when title.len > 0.
+        out.appendSlice " title=\""
+        appendUnescapedAttr out title
+        out.append '"'
+    when
+        st.opts.external_links_blank
+        /str/startsWith url "http://" or /str/startsWith url "https://"
+    .
+        out.appendSlice " target=\"_blank\" rel=\"noopener noreferrer\""
+    out.append '>'
+    renderInline st label out false
+    out.appendSlice "</a>"
+
+private renderInline = fun
+    st: ptr $Rs (RenderState $R)
+    text: ptr $Rt slice U8
+    out: ptr $Ro (OwnedStr R)
+    strip_links: Bool
+-> () with [
+    /mem/Read Rs
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    i = local USize 0
+    while i < text.len.
+        c = text[i]
+
+        ;; Backslash hard line break (`\` at end of line) or punctuation escape.
+        if c == '\\' and i + 1 < text.len.
+            nxt = text[i + 1]
+            if nxt == '\n'.
+                out.appendSlice "<br />\n"
+                i <- i + 2
+            else if isAsciiPunct nxt.
+                appendHtmlEscaped out text[(i + 1) ..< (i + 2)]
+                i <- i + 2
+            else
+                out.append '\\'
+                i <- i + 1
+        ;; Two or more trailing spaces before newline create a hard line break.
+        else if c == ' '.
+            sp_start : USize = i
+            while i < text.len, text[i] == ' '.
+                i <- i + 1
+            if i < text.len and text[i] == '\n'.
+                if i - sp_start >= 2.
+                    out.appendSlice "<br />\n"
+                else
+                    out.append '\n'
+                i <- i + 1
+            else
+                out.appendSlice text[sp_start ..< i]
+        else if c == '`'.
+            t_start : USize = i
+            while i < text.len, text[i] == '`'.
+                i <- i + 1
+            ticks = i - t_start
+            if findCodeSpanClose text i ticks is val ce.
+                cs = local formatCodeSpanContent R text[i ..< ce]
+                defer cs.deinit ()
+                out.appendSlice "<code>"
+                appendHtmlEscaped out (cs.slice ())
+                out.appendSlice "</code>"
+                i <- ce + ticks
+            else
+                out.appendSlice text[t_start ..< i]
+        else if c == '!' and i + 1 < text.len and text[i + 1] == '['.
+            matched = local false
+            when findClosingBracket text (i + 1) is val cb.
+                after = cb + 1
+                alt = text[(i + 2) ..< cb]
+                when after < text.len and text[after] == '('.
+                    dest = parseInlineLinkDest text after
+                    when dest.ok.
+                        alt_plain = local (OwnedStr R).empty
+                        defer alt_plain.deinit ()
+                        extractInlinePlainText st alt @alt_plain
+                        out.appendSlice "<img src=\""
+                        appendUnescapedAttr out text[dest.url_start ..< dest.url_end]
+                        out.appendSlice "\" alt=\""
+                        appendAttrEscaped out (alt_plain.slice ())
+                        out.append '"'
+                        when dest.title_end > dest.title_start.
+                            out.appendSlice " title=\""
+                            appendUnescapedAttr out text[dest.title_start ..< dest.title_end]
+                            out.append '"'
+                        out.appendSlice " />"
+                        i <- dest.next_pos
+                        matched <- true
+            unless matched.
+                out.append '!'
+                i <- i + 1
+        else if c == '['.
+            matched = local false
+            when findClosingBracket text i is val cb.
+                after = cb + 1
+                lbl = text[(i + 1) ..< cb]
+                if after < text.len and text[after] == '('.
+                    dest = parseInlineLinkDest text after
+                    when dest.ok.
+                        emitLink st lbl text[dest.url_start ..< dest.url_end] text[dest.title_start ..< dest.title_end] out strip_links
+                        i <- dest.next_pos
+                        matched <- true
+                else if after < text.len and text[after] == '['.
+                    when findClosingBracket text after is val cb2.
+                        ref_lbl = if cb2 == after + 1. lbl else text[(after + 1) ..< cb2]
+                        when findLinkDef st ref_lbl is val didx.
+                            dp = (@st.link_defs).getPtr didx catch unreachable
+                            emitLink st lbl ((@dp.url).slice ()) ((@dp.title).slice ()) out strip_links
+                            i <- cb2 + 1
+                            matched <- true
+                else when findLinkDef st lbl is val didx.
+                    dp = (@st.link_defs).getPtr didx catch unreachable
+                    emitLink st lbl ((@dp.url).slice ()) ((@dp.title).slice ()) out strip_links
+                    i <- after
+                    matched <- true
+            unless matched.
+                out.append '['
+                i <- i + 1
+        else if c == '<'.
+            alen = matchAutolinkAt text i
+            if alen > 0.
+                url = text[(i + 1) ..< (i + alen - 1)]
+                if strip_links.
+                    appendHtmlEscaped out url
+                else
+                    out.appendSlice "<a href=\""
+                    appendAttrEscaped out url
+                    out.append '"'
+                    when
+                        st.opts.external_links_blank
+                        /str/startsWith url "http://" or /str/startsWith url "https://"
+                    .
+                        out.appendSlice " target=\"_blank\" rel=\"noopener noreferrer\""
+                    out.append '>'
+                    appendHtmlEscaped out url
+                    out.appendSlice "</a>"
+                i <- i + alen
+            else
+                hlen = if st.opts.allow_raw_html. matchInlineHtmlAt text i else 0
+                if hlen > 0.
+                    out.appendSlice text[i ..< (i + hlen)]
+                    i <- i + hlen
+                else
+                    out.appendSlice "&lt;"
+                    i <- i + 1
+        else if c == '>'.
+            out.appendSlice "&gt;"
+            i <- i + 1
+        else if c == '&'.
+            elen = isHtmlEntityAt text i
+            if elen > 0.
+                out.appendSlice text[i ..< (i + elen)]
+                i <- i + elen
+            else
+                out.appendSlice "&amp;"
+                i <- i + 1
+        else if c == '~'.
+            if i + 1 < text.len and text[i + 1] == '~' and canOpenDelim text i 2 '~'.
+                if findDelimClose text (i + 2) '~' 2 is val cl.
+                    out.appendSlice "<del>"
+                    renderInline st text[(i + 2) ..< cl] out strip_links
+                    out.appendSlice "</del>"
+                    i <- cl + 2
+                else
+                    out.appendSlice "~~"
+                    i <- i + 2
+            else
+                out.append '~'
+                i <- i + 1
+        else if c == '*' or c == '_'.
+            r_start : USize = i
+            while i < text.len, text[i] == c.
+                i <- i + 1
+            rlen = i - r_start
+            consumed = local false
+            when canOpenDelim text r_start rlen c.
+                when rlen >= 3.
+                    when findDelimClose text i c 3 is val cl.
+                        out.appendSlice "<em><strong>"
+                        renderInline st text[i ..< cl] out strip_links
+                        out.appendSlice "</strong></em>"
+                        i <- cl + 3
+                        consumed <- true
+                when not consumed and rlen >= 2.
+                    when findDelimClose text i c 2 is val cl.
+                        ;; Keep any extra leading delimiter chars literal outside `<strong>`.
+                        when rlen > 2. out.appendSlice text[r_start ..< (i - 2)]
+                        out.appendSlice "<strong>"
+                        renderInline st text[i ..< cl] out strip_links
+                        out.appendSlice "</strong>"
+                        i <- cl + 2
+                        consumed <- true
+                when not consumed and rlen >= 1.
+                    when findDelimClose text i c 1 is val cl.
+                        when rlen > 1. out.appendSlice text[r_start ..< (i - 1)]
+                        out.appendSlice "<em>"
+                        renderInline st text[i ..< cl] out strip_links
+                        out.appendSlice "</em>"
+                        i <- cl + 1
+                        consumed <- true
+            unless consumed.
+                out.appendSlice text[r_start ..< i]
+        else
+            out.append c
+            i <- i + 1
+
+private emitHeading = fun
+    st: ptr $Rs (RenderState $R)
+    level: U8
+    raw_content: ptr $Rc slice U8
+    out: ptr $Ro (OwnedStr R)
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/Read Rc
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    plain = local (OwnedStr R).empty
+    defer plain.deinit ()
+    extractInlinePlainText st raw_content @plain
+
+    base_slug = local makeSlug R (plain.slice ())
+    defer base_slug.deinit ()
+    slug = local registerSlug st (base_slug.slice ())
+    defer slug.deinit ()
+
+    out.appendSlice "<h"
+    out.append (U8 '0' + level)
+    out.appendSlice " id=\""
+    appendAttrEscaped out (slug.slice ())
+    out.appendSlice "\">"
+    renderInline st raw_content out false
+    out.appendSlice "</h"
+    out.append (U8 '0' + level)
+    out.appendSlice ">\n"
+
+    when st.opts.toc_depth > 0 and level >= 2 and USize level <= st.opts.toc_depth.
+        toc_slug = local (OwnedStr R).empty
+        unwind defer toc_slug.deinit ()
+        toc_slug.appendSlice (slug.slice ())
+
+        toc_label = local (OwnedStr R).empty
+        unwind defer toc_label.deinit ()
+        renderInline st raw_content @toc_label true
+
+        (@st.toc_entries).append (TocEntry R){
+            .level = level
+            .slug = toc_slug
+            .label_html = toc_label
+        }
+
+private canInterruptParagraph = fun
+    st: ptr $Rs (RenderState $R)
+    lines: ptr $Rl (/mem/ArrayList R LineSpan)
+    text: ptr $Rt slice U8
+    idx: USize
+-> Bool with [/mem/Read Rs, /mem/Read Rl, /mem/Read Rt, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    sp = lines.get idx catch unreachable
+    ln = lineSlice text sp
+    when isBlankLine ln. return true
+    when (matchAtxHeading ln).level > 0. return true
+    when (matchFenceOpen ln).ok. return true
+    when isBlockquoteLine ln. return true
+    when isThematicBreak ln. return true
+    when st.opts.allow_raw_html, matchHtmlBlockStart ln != .none. return true
+    lm = matchListMarker ln
+    when lm.ok and not lm.empty_after.
+        when not lm.ordered or lm.start_num == 1. return true
+    when idx + 1 < lines.len ().
+        nxt = lineSlice text (lines.get (idx + 1) catch unreachable)
+        when isTableStart R ln nxt. return true
+    false
+
+private emitTableCellTag = fun out: ptr $Ro (OwnedStr $R), tag: ptr 'Constant slice U8, align: TableAlign -> ()
+    with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out.append '<'
+        out.appendSlice tag
+        match align.
+            .left => out.appendSlice " style=\"text-align:left\">"
+            .center => out.appendSlice " style=\"text-align:center\">"
+            .right => out.appendSlice " style=\"text-align:right\">"
+            .none => out.append '>'
+
+private ListItemBuf = fun R: Region -> Type.
+    struct {
+        .content: OwnedStr R
+        .has_internal_blank: Bool
+    }
+
+private deinitListItems = fun items: ptr $Ri (/mem/ArrayList $R (ListItemBuf R)) -> ()
+    with [/mem/ReadWrite Ri, /mem/ReadWrite R, /mem/Alloc R].
+        i = local USize 0
+        while i < items.len ().
+            p = items.getPtr i catch unreachable
+            (@p.content).deinit ()
+            i <- i + 1
+        items.deinit ()
+
+private renderBlocks = fun
+    st: ptr $Rs (RenderState $R)
+    text: ptr $Rt slice U8
+    out: ptr $Ro (OwnedStr R)
+    tight_item: Bool
+-> () with [
+    /mem/ReadWrite Rs
+    /mem/Read Rt
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    lines = local splitLines R text
+    defer lines.deinit ()
+    n = lines.len ()
+    i = local USize 0
+    first_block = local true
+
+    while i < n.
+        ln = lineSlice text (lines.get i catch unreachable)
+
+        when isBlankLine ln.
+            i <- i + 1
+            continue
+
+        ;; Skip link reference definitions (already collected during the document pre-pass).
+        when tryParseLinkDefLine st ln false.
+            i <- i + 1
+            continue
+
+        ;; Indented code block (`>= 4` visual columns).
+        ind = measureIndent ln
+        when ind.cols >= 4.
+            when tight_item and not first_block. out.append '\n'
+            code_buf = local (OwnedStr R).empty
+            defer code_buf.deinit ()
+            last_nonblank = local i
+            j = local i
+            while j < n.
+                jl = lineSlice text (lines.get j catch unreachable)
+                if isBlankLine jl.
+                    j <- j + 1
+                else if (measureIndent jl).cols >= 4.
+                    last_nonblank <- j
+                    j <- j + 1
+                else break
+            k = local i
+            while k <= last_nonblank.
+                kl = lineSlice text (lines.get k catch unreachable)
+                when k > i. code_buf.append '\n'
+                unless isBlankLine kl.
+                    appendStripColumns @code_buf kl 4
+                k <- k + 1
+            out.appendSlice "<pre class=\""
+            appendAttrEscaped out st.opts.code_pre_class
+            out.appendSlice "\"><code>"
+            appendHtmlEscaped out (code_buf.slice ())
+            out.appendSlice "</code></pre>\n"
+            first_block <- false
+            i <- last_nonblank + 1
+            continue
+
+        ;; Fenced code block.
+        fo = matchFenceOpen ln
+        when fo.ok.
+            when tight_item and not first_block. out.append '\n'
+            meta = local parseFenceInfo R ln[fo.info_start ..< ln.len]
+            defer meta.deinit ()
+            code_buf = local (OwnedStr R).empty
+            defer code_buf.deinit ()
+            i <- i + 1
+            line_idx = local USize 0
+            while i < n.
+                cl = lineSlice text (lines.get i catch unreachable)
+                when isFenceClose cl fo.marker fo.len.
+                    i <- i + 1
+                    break
+                when line_idx > 0. code_buf.append '\n'
+                appendStripColumns @code_buf cl fo.indent
+                line_idx <- line_idx + 1
+                i <- i + 1
+            out.appendSlice "<pre class=\""
+            appendAttrEscaped out st.opts.code_pre_class
+            out.appendSlice "\"><code"
+            when (@meta.lang).len () > 0.
+                out.appendSlice " data-lang=\""
+                appendAttrEscaped out ((@meta.lang).slice ())
+                out.append '"'
+            when (@meta.title).len () > 0.
+                out.appendSlice " data-title=\""
+                appendAttrEscaped out ((@meta.title).slice ())
+                out.append '"'
+            eff_noplay = meta.noplay or st.opts.default_noplay
+            when eff_noplay.
+                out.appendSlice " data-noplay=\"true\""
+            when meta.preview and not eff_noplay.
+                out.appendSlice " data-preview=\"true\""
+            out.append '>'
+            appendHtmlEscaped out (code_buf.slice ())
+            out.appendSlice "</code></pre>\n"
+            first_block <- false
+            continue
+
+        ;; ATX heading.
+        atx = matchAtxHeading ln
+        when atx.level > 0.
+            when tight_item and not first_block. out.append '\n'
+            emitHeading st atx.level ln[atx.content_start ..< atx.content_end] out
+            first_block <- false
+            i <- i + 1
+            continue
+
+        ;; Thematic break.
+        when isThematicBreak ln.
+            when tight_item and not first_block. out.append '\n'
+            out.appendSlice "<hr />\n"
+            first_block <- false
+            i <- i + 1
+            continue
+
+        ;; Raw HTML block (CommonMark types 1-6).
+        hkind = if st.opts.allow_raw_html. matchHtmlBlockStart ln else .none
+        when hkind != .none.
+            when tight_item and not first_block. out.append '\n'
+            if hkind == .type6_tag.
+                while i < n.
+                    hl = lineSlice text (lines.get i catch unreachable)
+                    when isBlankLine hl. break
+                    out.appendSlice hl
+                    out.append '\n'
+                    i <- i + 1
+            else
+                while i < n.
+                    hl = lineSlice text (lines.get i catch unreachable)
+                    out.appendSlice hl
+                    out.append '\n'
+                    i <- i + 1
+                    when isHtmlBlockEnd hkind hl. break
+            first_block <- false
+            continue
+
+        ;; Blockquote container (supports nested blocks and lazy paragraph continuations).
+        when isBlockquoteLine ln.
+            when tight_item and not first_block. out.append '\n'
+            bq_buf = local (OwnedStr R).empty
+            defer bq_buf.deinit ()
+            bq_lines = local USize 0
+            in_bq_fence = local false
+            bq_f_mark = local U8 0
+            bq_f_len = local USize 0
+            last_was_para = local false
+
+            while i < n.
+                bl = lineSlice text (lines.get i catch unreachable)
+                if isBlockquoteLine bl.
+                    stripped = local (OwnedStr R).empty
+                    defer stripped.deinit ()
+                    appendStripBlockquote @stripped bl
+                    sl = stripped.slice ()
+                    when bq_lines > 0. bq_buf.append '\n'
+                    bq_buf.appendSlice sl
+                    bq_lines <- bq_lines + 1
+                    if in_bq_fence.
+                        when isFenceClose sl bq_f_mark bq_f_len. in_bq_fence <- false
+                        last_was_para <- false
+                    else
+                        bfo = matchFenceOpen sl
+                        if bfo.ok.
+                            in_bq_fence <- true
+                            bq_f_mark <- bfo.marker
+                            bq_f_len <- bfo.len
+                            last_was_para <- false
+                        else
+                            last_was_para <- (not isBlankLine sl
+                                and (matchAtxHeading sl).level == 0
+                                and not isThematicBreak sl
+                                and not isBlockquoteLine sl
+                                and not (matchListMarker sl).ok)
+                    i <- i + 1
+                else if last_was_para and not in_bq_fence and not canInterruptParagraph st @lines text i.
+                    bq_buf.append '\n'
+                    bq_buf.appendSlice bl
+                    bq_lines <- bq_lines + 1
+                    i <- i + 1
+                else break
+
+            out.appendSlice "<blockquote>\n"
+            renderBlocks st (bq_buf.slice ()) out false
+            out.appendSlice "</blockquote>\n"
+            first_block <- false
+            continue
+
+        ;; Unordered or ordered list container.
+        lm0 = matchListMarker ln
+        when lm0.ok.
+            when tight_item and not first_block. out.append '\n'
+            list_ordered = lm0.ordered
+            list_delim = lm0.delim
+            list_start = lm0.start_num
+            is_loose = local false
+
+            items = local (/mem/ArrayList R (ListItemBuf R)).empty
+            defer deinitListItems @items
+
+            while i < n.
+                cur_ln = lineSlice text (lines.get i catch unreachable)
+                lm = matchListMarker cur_ln
+                unless lm.ok and lm.ordered == list_ordered and lm.delim == list_delim. break
+
+                ibuf = local (OwnedStr R).empty
+                unwind defer ibuf.deinit ()
+                first_rest = if lm.content_byte < cur_ln.len. cur_ln[lm.content_byte ..< cur_ln.len] else cur_ln[cur_ln.len ..< cur_ln.len]
+                ibuf.appendSlice first_rest
+                i <- i + 1
+
+                item_in_fence = local false
+                item_f_mark = local U8 0
+                item_f_len = local USize 0
+                unless lm.empty_after.
+                    ffo = matchFenceOpen first_rest
+                    when ffo.ok.
+                        item_in_fence <- true
+                        item_f_mark <- ffo.marker
+                        item_f_len <- ffo.len
+
+                item_last_para = local (not lm.empty_after
+                    and not item_in_fence
+                    and (matchAtxHeading first_rest).level == 0
+                    and not isThematicBreak first_rest
+                    and not isBlockquoteLine first_rest
+                    and not (matchListMarker first_rest).ok)
+                item_has_blank = local false
+                pending_blanks = local USize 0
+
+                while i < n.
+                    nl = lineSlice text (lines.get i catch unreachable)
+                    when isBlankLine nl.
+                        pending_blanks <- pending_blanks + 1
+                        i <- i + 1
+                        continue
+
+                    nind = measureIndent nl
+                    if nind.cols >= lm.content_indent.
+                        when pending_blanks > 0.
+                            unless item_in_fence. item_has_blank <- true
+                            b = local USize 0
+                            while b < pending_blanks.
+                                ibuf.append '\n'
+                                b <- b + 1
+                            pending_blanks <- 0
+                        ibuf.append '\n'
+                        dedented = local (OwnedStr R).empty
+                        defer dedented.deinit ()
+                        appendStripColumns @dedented nl lm.content_indent
+                        dsl = dedented.slice ()
+                        ibuf.appendSlice dsl
+                        if item_in_fence.
+                            when isFenceClose dsl item_f_mark item_f_len. item_in_fence <- false
+                            item_last_para <- false
+                        else
+                            dfo = matchFenceOpen dsl
+                            if dfo.ok.
+                                item_in_fence <- true
+                                item_f_mark <- dfo.marker
+                                item_f_len <- dfo.len
+                                item_last_para <- false
+                            else
+                                item_last_para <- ((matchAtxHeading dsl).level == 0
+                                    and not isThematicBreak dsl
+                                    and not isBlockquoteLine dsl
+                                    and not (matchListMarker dsl).ok)
+                        i <- i + 1
+                    else if pending_blanks == 0 and item_last_para and not item_in_fence and not (matchListMarker nl).ok and not canInterruptParagraph st @lines text i.
+                        ibuf.append '\n'
+                        ibuf.appendSlice (/str/trimStart nl)
+                        i <- i + 1
+                    else break
+
+                ;; Blank lines between two items in the same list make the list loose.
+                when pending_blanks > 0 and i < n.
+                    peek_ln = lineSlice text (lines.get i catch unreachable)
+                    peek_m = matchListMarker peek_ln
+                    when
+                        peek_m.ok
+                        peek_m.ordered == list_ordered
+                        peek_m.delim == list_delim
+                    .
+                        is_loose <- true
+
+                when item_has_blank. is_loose <- true
+                items.append (ListItemBuf R){ .content = ibuf, .has_internal_blank = item_has_blank }
+
+            if list_ordered.
+                if list_start != 1.
+                    out.appendSlice "<ol start=\""
+                    ntmp = local [U8 0] ** 32
+                    nsl = (/str/formatUInt ntmp[0 ..< 32] (U64 list_start)) catch unreachable
+                    out.appendSlice nsl
+                    out.appendSlice "\">\n"
+                else
+                    out.appendSlice "<ol>\n"
+            else
+                out.appendSlice "<ul>\n"
+
+            ii = local USize 0
+            while ii < items.len ().
+                ip = items.getPtr ii catch unreachable
+                content_sl = (@ip.content).slice ()
+                if is_loose.
+                    out.appendSlice "<li>\n"
+                    renderBlocks st content_sl out false
+                    out.appendSlice "</li>\n"
+                else
+                    out.appendSlice "<li>"
+                    renderBlocks st content_sl out true
+                    out.appendSlice "</li>\n"
+                ii <- ii + 1
+
+            if list_ordered.
+                out.appendSlice "</ol>\n"
+            else
+                out.appendSlice "</ul>\n"
+            first_block <- false
+            continue
+
+        ;; GFM pipe table.
+        when i + 1 < n and isTableStart R ln (lineSlice text (lines.get (i + 1) catch unreachable)).
+            when tight_item and not first_block. out.append '\n'
+            aligns = local (/mem/ArrayList R TableAlign).empty
+            defer aligns.deinit ()
+            _ = parseTableDelimiterRow R (lineSlice text (lines.get (i + 1) catch unreachable)) @aligns
+
+            hdr_cells = local splitTableRow R ln
+            defer deinitStrList @hdr_cells
+            ncols = aligns.len ()
+
+            out.appendSlice "<div class=\""
+            appendAttrEscaped out st.opts.table_wrap_class
+            out.appendSlice "\"><table class=\""
+            appendAttrEscaped out st.opts.table_class
+            out.appendSlice "\">\n<thead>\n<tr>\n"
+
+            ci = local USize 0
+            while ci < ncols.
+                al = aligns.get ci catch .none
+                emitTableCellTag out "th" al
+                when ci < hdr_cells.len ().
+                    cp = hdr_cells.getPtr ci catch unreachable
+                    renderInline st (cp.slice ()) out false
+                out.appendSlice "</th>\n"
+                ci <- ci + 1
+            out.appendSlice "</tr>\n</thead>\n"
+
+            i <- i + 2
+            has_body = local false
+            while i < n.
+                rl = lineSlice text (lines.get i catch unreachable)
+                when isBlankLine rl or canInterruptParagraph st @lines text i. break
+                when /str/indexOfByte rl '|' == null. break
+                unless has_body.
+                    out.appendSlice "<tbody>\n"
+                    has_body <- true
+                row_cells = local splitTableRow R rl
+                defer deinitStrList @row_cells
+                out.appendSlice "<tr>\n"
+                rci = local USize 0
+                while rci < ncols.
+                    al = aligns.get rci catch .none
+                    emitTableCellTag out "td" al
+                    when rci < row_cells.len ().
+                        cp = row_cells.getPtr rci catch unreachable
+                        renderInline st (cp.slice ()) out false
+                    out.appendSlice "</td>\n"
+                    rci <- rci + 1
+                out.appendSlice "</tr>\n"
+                i <- i + 1
+            when has_body.
+                out.appendSlice "</tbody>\n"
+            out.appendSlice "</table></div>\n"
+            first_block <- false
+            continue
+
+        ;; Paragraph (or Setext heading if underlined by `===` / `---`).
+        para = local (OwnedStr R).empty
+        defer para.deinit ()
+        para.appendSlice (/str/trimStart ln)
+        i <- i + 1
+        setext_lvl = local U8 0
+
+        while i < n.
+            nl = lineSlice text (lines.get i catch unreachable)
+            when isBlankLine nl. break
+            slvl = matchSetextUnderline nl
+            when slvl > 0.
+                setext_lvl <- slvl
+                i <- i + 1
+                break
+            when canInterruptParagraph st @lines text i. break
+            para.append '\n'
+            para.appendSlice (/str/trimStart nl)
+            i <- i + 1
+
+        para_trimmed = /str/trimEnd (para.slice ())
+        if setext_lvl > 0.
+            when tight_item and not first_block. out.append '\n'
+            emitHeading st setext_lvl para_trimmed out
+        else if tight_item.
+            when not first_block. out.append '\n'
+            renderInline st para_trimmed out false
+        else
+            out.appendSlice "<p>"
+            renderInline st para_trimmed out false
+            out.appendSlice "</p>\n"
+        first_block <- false
+
+;;; Render CommonMark + GFM Markdown source `src` into HTML and an optional TOC list.
+public render = fun R: Region, src: ptr $Rs slice U8, opts: RenderOptions -> RenderedDoc R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        norm = local normalizeNewlines R src
+        defer norm.deinit ()
+
+        st = local (RenderState R){ .opts = opts }
+        defer st.deinit ()
+
+        collectLinkDefs @st (norm.slice ())
+
+        doc = local (RenderedDoc R){}
+        unwind defer doc.deinit ()
+
+        renderBlocks @st (norm.slice ()) (@doc.html) false
+
+        when opts.toc_depth > 0.
+            (@doc.toc).appendSlice "<ul class=\""
+            appendAttrEscaped (@doc.toc) opts.toc_list_class
+            (@doc.toc).appendSlice "\">\n"
+            ti = local USize 0
+            while ti < (@st.toc_entries).len ().
+                ep = (@st.toc_entries).getPtr ti catch unreachable
+                (@doc.toc).appendSlice "<li class=\"toc-item toc-h"
+                (@doc.toc).append (U8 '0' + ep.level)
+                (@doc.toc).appendSlice "\"><a href=\"#"
+                appendAttrEscaped (@doc.toc) ((@ep.slug).slice ())
+                (@doc.toc).appendSlice "\">"
+                (@doc.toc).appendSlice ((@ep.label_html).slice ())
+                (@doc.toc).appendSlice "</a></li>\n"
+                ti <- ti + 1
+            (@doc.toc).appendSlice "</ul>\n"
+
+        doc
+
+;;; Render CommonMark + GFM Markdown source `src` to HTML using default options.
+public renderHtml = fun R: Region, src: ptr $Rs slice U8 -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        doc = local render R src RenderOptions{}
+        defer (@doc.toc).deinit ()
+        doc.html
