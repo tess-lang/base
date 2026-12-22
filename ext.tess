@@ -1315,7 +1315,7 @@ public PolicySpec = fun R: Region -> Type.
         .allow_tess_rt: Bool = false
     } with
         ;;; Create an empty default-deny policy specification.
-        init = fun () -> Self.
+        init = fun -> Self.
             Self{}
 
         ;;; Release all memory owned by this policy specification.
@@ -2101,7 +2101,7 @@ public HookRegistry = fun R: Region -> Type.
         .next_token: U32 = 1
     } with
         ;;; Initialize an empty hook registry.
-        init = fun () -> Self.
+        init = fun -> Self.
             Self{}
 
         ;;; Release all hook points, registered entries (invoking owned context destructors), and active frames.

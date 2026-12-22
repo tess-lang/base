@@ -296,7 +296,7 @@ public Sha256 = newtype struct {
     .total_bytes: U64 = 0
 } with
     ;;; Create a new SHA-256 hasher initialized to the FIPS 180-4 IV.
-    init = fun () -> Self. {}
+    init = fun -> Self. {}
 
     ;;; Absorb a single byte `b` into the SHA-256 state.
     updateByte = fun self: ptr $R Self, b: U8 -> () with [/mem/ReadWrite R].

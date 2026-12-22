@@ -5,9 +5,9 @@
 ;;; `step`, `smoothstep`, `reflect`, `refract`) live in `/math/*`.
 
 ;;; Compute workgroup execution and shared-memory synchronization barrier.
-public workgroupBarrier = fun () -> (). /instr/workgroupBarrier ()
+public workgroupBarrier = fun -> (). /instr/workgroupBarrier ()
 ;;; Compute storage-buffer memory visibility barrier.
-public storageBarrier = fun () -> (). /instr/storageBarrier ()
+public storageBarrier = fun -> (). /instr/storageBarrier ()
 
 ;;; Opaque 2D GPU sampled-image descriptor handle.
 public Image2D = /instr/Image2D

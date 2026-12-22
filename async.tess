@@ -2,8 +2,8 @@
 ;;; effects, OS readiness polling, non-blocking pipes, nurseries, and worker thread pools.
 ;;;
 ;;; ```tess
-;;; /time/host_clock.run. fun ().
-;;;     ans = /async/blockOn. fun ().
+;;; /time/host_clock.run fun.
+;;;     ans = /async/blockOn fun.
 ;;;         /async/sleep (/time/Duration.fromMs 10)
 ;;;         I32 42
 ;;;     _ = ans
@@ -16,7 +16,7 @@ private rt_poll_fd2 =
 
 private rt_poll_create =
     external "tess_rt"/"poll_create"
-        fun () -> I32
+        fun -> I32
         with [/host/Interop]
 
 private rt_poll_destroy =
@@ -81,7 +81,7 @@ public Poller = newtype private struct {
     .fd: I32 = -1
 } with
     ;;; Create a new OS readiness poller instance.
-    init = fun () -> Self with [/host/Interop, /ctrl/Err].
+    init = fun -> Self with [/host/Interop, /ctrl/Err].
         pfd = rt_poll_create ()
         when pfd < 0.
             unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create OS poller" }
@@ -177,7 +177,7 @@ public AsyncEffects = [
 ]
 
 ;;; Cooperatively yield execution back to the async executor.
-public yieldNow = fun () -> () with [Async].
+public yieldNow = fun -> () with [Async].
     _ = Async.suspend (.yield_now ())
 
 ;;; Suspend the current async task for duration `dur`.
@@ -203,7 +203,7 @@ public waitWritable = fun fd: I32 -> () with [Async].
 ;;; Run `body` with a monotonic timeout `dur`; abandons the continuation (triggering `unwind defer`) and returns `null` if time expires.
 public withTimeout = fun
     dur: /time/Duration
-    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+    body: fun -> $O with [Async, /time/Clock, ...$Rest]
 -> opt O
 with [Async, /time/Clock, ...Rest].
     deadline = (/time/now ()).add dur
@@ -293,7 +293,7 @@ with [/mem/Read 'C, /time/Clock, /host/Interop].
 
 ;;; Execute an async computation to completion on the current thread, preserving caller `Affinity` and ambient effects.
 public blockOn = fun
-    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+    body: fun -> $O with [Async, /time/Clock, ...$Rest]
 -> O
 with [/time/Clock, /host/Interop, ...Rest].
     do
@@ -306,7 +306,7 @@ with [/time/Clock, /host/Interop, ...Rest].
 private runCancellable = fun
     cancel_flag: ptr 'C (/thread/Atomic U32)
     wake_fd: I32
-    body: fun () -> $O with [Async, /time/Clock, ...$Rest]
+    body: fun -> $O with [Async, /time/Clock, ...$Rest]
 -> opt O
 with [/mem/Read 'C, /time/Clock, /host/Interop, ...Rest].
     do
@@ -324,7 +324,7 @@ public Pipe = newtype private struct {
     .write_fd: I32 = -1
 } with
     ;;; Create a new non-blocking OS pipe.
-    init = fun () -> Self with [/host/Interop, /ctrl/Err].
+    init = fun -> Self with [/host/Interop, /ctrl/Err].
         fds = local [I32 -1, -1]
         when rt_pipe_create @fds != 0.
             unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create non-blocking pipe" }
@@ -421,7 +421,7 @@ private recordNurseryErr = fun sh: ptr 'C NurseryShared, msg: ptr 'Constant slic
     /mem/ReadWrite 'C
     /host/Interop
 ].
-    sh.first_err.withLock. fun slot.
+    sh.first_err.withLock fun slot.
         when slot.* == null. slot.* <- msg
     signalWake sh
 
@@ -466,10 +466,10 @@ public Nursery = fun R: Region -> Type.
             /ctrl/Err
         ].
             task_arg = (NurseryTaskArg Arg){ .shared = self.shared, .arg = arg }
-            jh = /thread/spawn task_arg. fun ta: NurseryTaskArg Arg -> () with /thread/ThreadEffects.
+            jh = /thread/spawn task_arg fun ta: NurseryTaskArg Arg -> () with /thread/ThreadEffects.
                 sh = ta.shared
                 do
-                    _ = runCancellable (@sh.cancel) sh.wake_read_fd. fun ().
+                    _ = runCancellable (@sh.cancel) sh.wake_read_fd fun.
                         entry ta.arg
                 where
                     /ctrl/Unwind e => recordNurseryErr sh e.msg
@@ -535,7 +535,7 @@ with [
     out = body @n
     unwound <- false
     n.joinAll ()
-    err_opt = sh.first_err.withLock. fun slot. slot.*
+    err_opt = sh.first_err.withLock fun slot. slot.*
     when err_opt is val msg. unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
     out
 
@@ -605,10 +605,10 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
         rt_fd_close st.shared.wake_read_fd
         rt_fd_close st.shared.wake_write_fd
         /mem/rtFreeRaw raw
-    ja = local /thread/spawn (RaceArgA A B ArgA){ .state = st, .arg = arg_a }. fun ra: RaceArgA A B ArgA -> () with /thread/ThreadEffects.
+    ja = local /thread/spawn (RaceArgA A B ArgA){ .state = st, .arg = arg_a } fun ra: RaceArgA A B ArgA -> () with /thread/ThreadEffects.
         s = ra.state
         do
-            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_a ra.arg
             when r_opt is val v.
                 when s.winner.tryCompareExchange 0 1 .acq_rel .relaxed.
@@ -616,10 +616,10 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
                     signalWake @s.shared
         where
             /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
-    jb = local /thread/spawn (RaceArgB A B ArgB){ .state = st, .arg = arg_b }. fun rb: RaceArgB A B ArgB -> () with /thread/ThreadEffects.
+    jb = local /thread/spawn (RaceArgB A B ArgB){ .state = st, .arg = arg_b } fun rb: RaceArgB A B ArgB -> () with /thread/ThreadEffects.
         s = rb.state
         do
-            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_b rb.arg
             when r_opt is val v.
                 when s.winner.tryCompareExchange 0 2 .acq_rel .relaxed.
@@ -639,7 +639,7 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             val v => .second v
             null => unwind /ctrl/Error{ .tag = 'ThreadError, .msg = "race winner missing result" }
     else
-        err_opt = st.shared.first_err.withLock. fun slot. slot.*
+        err_opt = st.shared.first_err.withLock fun slot. slot.*
         match err_opt.
             val msg => unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
             null => unwind /ctrl/Error{ .tag = 'Cancelled, .msg = "both raced tasks cancelled" }
@@ -698,25 +698,25 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
         rt_fd_close st.shared.wake_read_fd
         rt_fd_close st.shared.wake_write_fd
         /mem/rtFreeRaw raw
-    ja = local /thread/spawn (JoinArgA A B ArgA){ .state = st, .arg = arg_a }. fun ra: JoinArgA A B ArgA -> () with /thread/ThreadEffects.
+    ja = local /thread/spawn (JoinArgA A B ArgA){ .state = st, .arg = arg_a } fun ra: JoinArgA A B ArgA -> () with /thread/ThreadEffects.
         s = ra.state
         do
-            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_a ra.arg
             when r_opt is val v. s.res_a <- v
         where
             /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
-    jb = local /thread/spawn (JoinArgB A B ArgB){ .state = st, .arg = arg_b }. fun rb: JoinArgB A B ArgB -> () with /thread/ThreadEffects.
+    jb = local /thread/spawn (JoinArgB A B ArgB){ .state = st, .arg = arg_b } fun rb: JoinArgB A B ArgB -> () with /thread/ThreadEffects.
         s = rb.state
         do
-            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd. fun ().
+            r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_b rb.arg
             when r_opt is val v. s.res_b <- v
         where
             /ctrl/Unwind e => recordNurseryErr @s.shared e.msg
     _ = (ja.join ()) catch ()
     _ = (jb.join ()) catch ()
-    err_opt = st.shared.first_err.withLock. fun slot. slot.*
+    err_opt = st.shared.first_err.withLock fun slot. slot.*
     when err_opt is val msg.
         unwind /ctrl/Error{ .tag = 'AsyncError, .msg = msg }
     a_val = st.res_a orelse unwind /ctrl/Error{ .tag = 'Cancelled, .msg = "join2 first task cancelled" }

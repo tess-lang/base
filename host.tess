@@ -8,7 +8,7 @@ private host_stdin_read =
 
 private host_args_count =
     external "tess_rt"/"args_count"
-        fun () -> USize
+        fun -> USize
         with [/host/Interop]
 
 private host_args_get =
@@ -23,17 +23,17 @@ private host_argv0 =
 
 private host_os_raw =
     external "tess_rt"/"host_os"
-        fun () -> U32
+        fun -> U32
         with [/host/Interop]
 
 private host_arch_raw =
     external "tess_rt"/"host_arch"
-        fun () -> U32
+        fun -> U32
         with [/host/Interop]
 
 private host_cpu_count =
     external "tess_rt"/"cpu_count"
-        fun () -> U32
+        fun -> U32
         with [/host/Interop]
 
 private host_exit =
@@ -43,12 +43,12 @@ private host_exit =
 
 private host_clock_now =
     external "tess_rt"/"clock_now"
-        fun () -> I64
+        fun -> I64
         with [/host/Interop]
 
 private host_clock_wall_ns =
     external "tess_rt"/"clock_wall_ns"
-        fun () -> I64
+        fun -> I64
         with [/host/Interop]
 
 private host_clock_now_parts =
@@ -153,7 +153,7 @@ public stdinRead = fun buf: ptr $R slice U8 -> USize with [/mem/ReadWrite R, /ho
     host_stdin_read buf.ptr buf.len
 
 ;;; Return the number of CLI passthrough arguments supplied after `--`.
-public argsCount = fun () -> USize with [/host/Interop].
+public argsCount = fun -> USize with [/host/Interop].
     host_args_count ()
 
 ;;; Return the `idx`-th CLI passthrough argument (empty slice if out of bounds).
@@ -164,7 +164,7 @@ public arg = fun idx: USize -> ptr 'Constant slice U8 with [/host/Interop].
         null => /mem/emptySlice 'Constant U8
 
 ;;; Return the raw `argv[0]` executable invocation name.
-public argv0 = fun () -> ptr 'Constant slice U8 with [/host/Interop].
+public argv0 = fun -> ptr 'Constant slice U8 with [/host/Interop].
     out_len = local USize 0
     match host_argv0 @out_len.
         val bp => /unsafe/eraseAction bp[0 ..< out_len]
@@ -195,7 +195,7 @@ public HostArch = enum {
 }
 
 ;;; Return the host operating system.
-public os = fun () -> HostOs with [/host/Interop].
+public os = fun -> HostOs with [/host/Interop].
     c = host_os_raw ()
     if c == 1. .linux
     else if c == 2. .macos
@@ -203,7 +203,7 @@ public os = fun () -> HostOs with [/host/Interop].
     else .unknown
 
 ;;; Return the host CPU architecture.
-public arch = fun () -> HostArch with [/host/Interop].
+public arch = fun -> HostArch with [/host/Interop].
     c = host_arch_raw ()
     if c == 1. .x86_64
     else if c == 2. .aarch64
@@ -211,7 +211,7 @@ public arch = fun () -> HostArch with [/host/Interop].
     else .unknown
 
 ;;; Return the number of logical CPU cores available on the host (at least `1`).
-public cpuCount = fun () -> USize with [/host/Interop].
+public cpuCount = fun -> USize with [/host/Interop].
     c = host_cpu_count ()
     if c > 0. USize c else USize 1
 
@@ -220,22 +220,22 @@ public exit = fun code: I32 -> () with [/host/Interop].
     host_exit code
 
 ;;; Monotonic clock timestamp in nanoseconds (`I64`, wrapping after ~292 years).
-public clockNow = fun () -> I64 with [/host/Interop].
+public clockNow = fun -> I64 with [/host/Interop].
     host_clock_now ()
 
 ;;; Monotonic clock timestamp in signed 128-bit nanoseconds with zero overflow UB.
-public clockNow128 = fun () -> I128 with [/host/Interop].
+public clockNow128 = fun -> I128 with [/host/Interop].
     sec = local I64 0
     nsec = local U32 0
     host_clock_now_parts @sec @nsec
     I128 sec * I128 1_000_000_000 + I128 nsec
 
 ;;; Wall-clock UTC timestamp in nanoseconds since Unix epoch (`I64`, overflows in year 2262).
-public clockWallNs = fun () -> I64 with [/host/Interop].
+public clockWallNs = fun -> I64 with [/host/Interop].
     host_clock_wall_ns ()
 
 ;;; Wall-clock UTC timestamp in signed 128-bit nanoseconds since Unix epoch (1970-01-01T00:00:00Z).
-public clockWallNs128 = fun () -> I128 with [/host/Interop].
+public clockWallNs128 = fun -> I128 with [/host/Interop].
     sec = local I64 0
     nsec = local U32 0
     host_clock_wall_parts @sec @nsec
@@ -266,7 +266,7 @@ private envFlagEq1 = fun key: ptr 'Constant slice U8 -> Bool with [/host/Interop
 private sbIsSep = fun c: U8 -> Bool.
     c == '/' or c == '\\'
 
-private sbActive = fun () -> Bool with [/host/Interop].
+private sbActive = fun -> Bool with [/host/Interop].
     envFlagEq1 "TESS_SANDBOX_MODE"
 
 private sbNormPath = fun
@@ -454,7 +454,7 @@ public sandboxCanEnv = fun key: ptr $Rk slice U8 -> Bool with [/mem/Read Rk, /ho
     false
 
 ;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits spawning subprocesses.
-public sandboxCanRun = fun () -> Bool with [/host/Interop].
+public sandboxCanRun = fun -> Bool with [/host/Interop].
     unless sbActive (). return true
     envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_RUN"
 

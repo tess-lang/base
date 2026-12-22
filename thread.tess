@@ -2,7 +2,7 @@
 ;;; scoped threads, bounded MPMC channels, and zero-cost compile-time thread affinity.
 ;;;
 ;;; ```tess
-;;; h = local /thread/spawn (I32 21). fun n: I32 -> I32 with /thread/ThreadEffects.
+;;; h = local /thread/spawn (I32 21) fun n: I32 -> I32 with /thread/ThreadEffects.
 ;;;     n * 2
 ;;; res = h.join ()
 ;;; ```
@@ -136,17 +136,17 @@ private rt_thread_detach =
 
 private rt_thread_yield =
     external "tess_rt"/"thread_yield"
-        fun () -> ()
+        fun -> ()
         with [/host/Interop]
 
 private rt_thread_current_id =
     external "tess_rt"/"thread_current_id"
-        fun () -> U64
+        fun -> U64
         with [/host/Interop]
 
 private rt_thread_is_main =
     external "tess_rt"/"thread_is_main"
-        fun () -> Bool
+        fun -> Bool
         with [/host/Interop]
 
 private rt_futex_wait =
@@ -441,7 +441,7 @@ public Condvar = newtype private struct {
     .seq: Atomic U32 = (Atomic U32).init 0
 } with
     ;;; Create a new condition variable.
-    init = fun () -> Self. Self{ .seq = (Atomic U32).init 0 }
+    init = fun -> Self. Self{ .seq = (Atomic U32).init 0 }
 
     ;;; Atomically release `mutex`, sleep until notified, and re-acquire `mutex` before returning.
     wait = fun self: ptr $Rc Self, mutex: ptr $Rm (Mutex $T) -> () with [
@@ -537,7 +537,7 @@ public Once = newtype private struct {
     .state: Atomic U32 = (Atomic U32).init 0
 } with
     ;;; Create a new uninitialized `Once` cell.
-    init = fun () -> Self. Self{ .state = (Atomic U32).init 0 }
+    init = fun -> Self. Self{ .state = (Atomic U32).init 0 }
 
     ;;; Return `true` if initialization has already completed.
     isCompleted = fun self: ptr $R Self -> Bool with [/mem/Read R, /host/Interop].
@@ -546,7 +546,7 @@ public Once = newtype private struct {
     ;;; Run `body` at most once across all calling threads; concurrent callers wait until completion.
     callOnce = fun
         self: ptr $R Self
-        body: fun () -> () with [...$E]
+        body: fun -> () with [...$E]
     -> ()
     with [/mem/ReadWrite R, /host/Interop, ...E].
         when self.state.load .acquire == 2. return ()
@@ -676,7 +676,7 @@ public Channel = fun R: Region, T: Type -> Type.
             /mem/Alloc R
             /host/Interop
         ].
-            self.mu.withLock. fun inner.
+            self.mu.withLock fun inner.
                 when inner.buf is val b.
                     /mem/free b
                     inner.buf <- null
@@ -709,7 +709,7 @@ public Channel = fun R: Region, T: Type -> Type.
             /mem/ReadWrite R
             /host/Interop
         ].
-            self.mu.withLock. fun inner.
+            self.mu.withLock fun inner.
                 when inner.closed. return .closed
                 b = inner.buf orelse return .closed
                 when inner.len >= b.len. return .full
@@ -745,7 +745,7 @@ public Channel = fun R: Region, T: Type -> Type.
             /mem/ReadWrite R
             /host/Interop
         ].
-            self.mu.withLock. fun inner -> RecvStatus T with [
+            self.mu.withLock fun inner -> RecvStatus T with [
                 /mem/ReadWrite R
                 /mem/ReadWrite R2
                 /host/Interop
@@ -761,14 +761,14 @@ public Channel = fun R: Region, T: Type -> Type.
 
         ;;; Close the channel and wake all blocked senders and receivers.
         close = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /host/Interop].
-            self.mu.withLock. fun inner.
+            self.mu.withLock fun inner.
                 inner.closed <- true
             self.not_empty.notifyAll ()
             self.not_full.notifyAll ()
 
         ;;; Return `true` if the channel has been closed.
         isClosed = fun self: ptr $R2 Self -> Bool with [/mem/ReadWrite R2, /host/Interop].
-            self.mu.withLock. fun inner. inner.closed
+            self.mu.withLock fun inner. inner.closed
 
 ;;; Unique identifier for an OS thread (`ThreadId 1` is always the process main thread).
 public ThreadId = newtype U64 with
@@ -782,19 +782,19 @@ public ThreadId = newtype U64 with
         lt = fun a, b. U64 a < U64 b
 
 ;;; Return the current OS thread's unique identifier.
-public currentId = fun () -> ThreadId with [/host/Interop].
+public currentId = fun -> ThreadId with [/host/Interop].
     ThreadId (rt_thread_current_id ())
 
 ;;; Return `true` when executing on the process main OS thread.
-public isMainThread = fun () -> Bool with [/host/Interop].
+public isMainThread = fun -> Bool with [/host/Interop].
     rt_thread_is_main ()
 
 ;;; Hint the OS scheduler to yield the current thread's time slice.
-public yieldNow = fun () -> () with [/host/Interop].
+public yieldNow = fun -> () with [/host/Interop].
     rt_thread_yield ()
 
 ;;; Return the number of available logical hardware threads (at least 1).
-public availableParallelism = fun () -> USize with [/host/Interop].
+public availableParallelism = fun -> USize with [/host/Interop].
     n = /host/cpuCount ()
     if n == 0. 1 else n
 
@@ -802,11 +802,11 @@ public availableParallelism = fun () -> USize with [/host/Interop].
 ;;; Functions requiring `Affinity Tag` cannot be called from threads spawned without that tag.
 public Affinity = effect Tag: Symbol.
     ;;; Verify that the current thread carries affinity `Tag` (no-op once discharged at thread entry).
-    check : fun () -> ()
+    check : fun -> ()
 
 ;;; Assert once that execution is on the main OS thread and discharge `Affinity 'Main` for `body`.
 public onMainThread = fun
-    body: fun () -> $O with [Affinity 'Main, ...$Rest]
+    body: fun -> $O with [Affinity 'Main, ...$Rest]
 -> O
 with [/host/Interop, /ctrl/Err, ...Rest].
     unless isMainThread ().
@@ -940,9 +940,9 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     ].
         p: ptr 'C (ThreadPacket Arg Ret) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ThreadPacket Arg Ret)) raw_arg)
         res: ThreadResult Ret = do
-            (/mem/systemAllocator 'C).run. fun ().
-                /time/host_clock.run. fun ().
-                    /time/host_wall_clock.run. fun ().
+            (/mem/systemAllocator 'C).run fun.
+                /time/host_clock.run fun.
+                    /time/host_wall_clock.run fun.
                         r: ThreadResult Ret = .ok (entry p.arg)
                         r
         where
@@ -980,9 +980,9 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     ].
         p: ptr 'C (ThreadPacket Arg Ret) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ThreadPacket Arg Ret)) raw_arg)
         res: ThreadResult Ret = do
-            (/mem/systemAllocator 'C).run. fun ().
-                /time/host_clock.run. fun ().
-                    /time/host_wall_clock.run. fun ().
+            (/mem/systemAllocator 'C).run fun.
+                /time/host_clock.run fun.
+                    /time/host_wall_clock.run fun.
                         do
                             r: ThreadResult Ret = .ok (entry p.arg)
                             r
@@ -1051,9 +1051,9 @@ public Scope = fun R: Region, Borrow: Region -> Type.
                 ;; Soundness: `scope` joins every spawned thread in `defer` before `Borrow` ends.
                 /unsafe/eraseAction do
                     do
-                        (/mem/systemAllocator 'C).run. fun ().
-                            /time/host_clock.run. fun ().
-                                /time/host_wall_clock.run. fun ().
+                        (/mem/systemAllocator 'C).run fun.
+                            /time/host_clock.run fun.
+                                /time/host_wall_clock.run fun.
                                     entry p.arg
                     where
                         /ctrl/Unwind e => p.err_msg <- e.msg

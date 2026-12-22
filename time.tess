@@ -2,7 +2,7 @@
 ;;; and ambient `Clock` / `WallClock` effects (`/time/*`).
 ;;;
 ;;; ```tess
-;;; /time/host_clock.run. fun ().
+;;; /time/host_clock.run fun.
 ;;;     t0 = /time/now ()
 ;;;     dt = /time/elapsed t0
 ;;;     _ = dt.asMs ()
@@ -149,19 +149,19 @@ public Timestamp = newtype I128 with
 ;;; Ambient tail-resumptive monotonic clock effect.
 public Clock = effect.
     ;;; Return the current monotonic timestamp in signed 128-bit nanoseconds.
-    nowNs : fun () -> I128
+    nowNs : fun -> I128
 
 ;;; Ambient tail-resumptive UTC wall-clock effect.
 public WallClock = effect.
     ;;; Return the current UTC wall-clock timestamp in signed 128-bit nanoseconds since Unix epoch.
-    wallNowNs : fun () -> I128
+    wallNowNs : fun -> I128
 
 ;;; Query current monotonic timestamp in nanoseconds via ambient `Clock`.
-public nowNs = fun () -> I128 with [Clock].
+public nowNs = fun -> I128 with [Clock].
     Clock.nowNs ()
 
 ;;; Query current monotonic `Instant` via ambient `Clock`.
-public now = fun () -> Instant with [Clock].
+public now = fun -> Instant with [Clock].
     Instant (Clock.nowNs ())
 
 ;;; Elapsed non-negative `Duration` since `earlier` via ambient `Clock`.
@@ -169,15 +169,15 @@ public elapsed = fun earlier: Instant -> Duration with [Clock].
     (now ()).since earlier
 
 ;;; Query current UTC `Timestamp` via ambient `WallClock`.
-public wallNowAmbient = fun () -> Timestamp with [WallClock].
+public wallNowAmbient = fun -> Timestamp with [WallClock].
     Timestamp (WallClock.wallNowNs ())
 
 ;;; Query current host UTC wall-clock timestamp in signed 128-bit nanoseconds since Unix epoch.
-public wallNowNs = fun () -> I128 with [/host/Interop].
+public wallNowNs = fun -> I128 with [/host/Interop].
     /host/clockWallNs128 ()
 
 ;;; Query current host UTC wall-clock `Timestamp`.
-public wallNow = fun () -> Timestamp with [/host/Interop].
+public wallNow = fun -> Timestamp with [/host/Interop].
     Timestamp (/host/clockWallNs128 ())
 
 ;;; Sleep for at least `ms` milliseconds.
@@ -196,7 +196,7 @@ public sleep = fun d: Duration -> () with [/host/Interop].
 ;;; Host runtime monotonic clock handler backed by `/host/clockNow128`.
 public HostClock = newtype () with
     ;;; Execute `body` with `Clock` backed by the host monotonic clock.
-    run = fun self: Self, body: fun () -> $O with [Clock, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [Clock, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             body () where
                 Clock.nowNs () => /host/clockNow128 ()
@@ -207,7 +207,7 @@ public host_clock : HostClock = HostClock ()
 ;;; Host runtime UTC wall-clock handler backed by `/host/clockWallNs128`.
 public HostWallClock = newtype () with
     ;;; Execute `body` with `WallClock` backed by the host UTC wall clock.
-    run = fun self: Self, body: fun () -> $O with [WallClock, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [WallClock, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             body () where
                 WallClock.wallNowNs () => /host/clockWallNs128 ()
@@ -225,7 +225,7 @@ public FixedClock = newtype struct {
         { .now_ns = ns }
 
     ;;; Execute `body` with `Clock` always returning `self.now_ns`.
-    run = fun self: Self, body: fun () -> $O with [Clock, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [Clock, ...$Rest] -> O
         with [...Rest].
             body () where
                 Clock.nowNs () => self.now_ns
@@ -240,7 +240,7 @@ public FixedWallClock = newtype struct {
         { .wall_ns = ns }
 
     ;;; Execute `body` with `WallClock` always returning `self.wall_ns`.
-    run = fun self: Self, body: fun () -> $O with [WallClock, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [WallClock, ...$Rest] -> O
         with [...Rest].
             body () where
                 WallClock.wallNowNs () => self.wall_ns
@@ -261,7 +261,7 @@ public StepClock = newtype struct {
         self.now_ns <- self.now_ns + delta_ns
 
     ;;; Execute `body` with `Clock` advancing by `self.step_ns` on every query.
-    run = fun self: ptr $R Self, body: fun () -> $O with [Clock, ...$Rest] -> O
+    run = fun self: ptr $R Self, body: fun -> $O with [Clock, ...$Rest] -> O
         with [/mem/ReadWrite R, ...Rest].
             body () where
                 Clock.nowNs () => do

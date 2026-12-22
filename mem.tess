@@ -586,7 +586,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                     self.offset <- buf_addr - base_addr
 
         ;;; Execute `body` with ambient `Alloc RBuf` handled by this bump allocator.
-        run = fun self: ptr $R2 Self, body: fun () -> $O with [Alloc RBuf, ...$Rest] -> O
+        run = fun self: ptr $R2 Self, body: fun -> $O with [Alloc RBuf, ...$Rest] -> O
             with [/mem/ReadWrite R2, ...Rest].
                 body () where
                     (Alloc RBuf).allocRaw n al => self.allocRaw n al
@@ -702,7 +702,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                         self.count <- buf_addr - base_addr
 
         ;;; Execute `body` with ambient `Alloc R` handled by this virtual-memory arena.
-        run = fun self: ptr $R2 Self, body: fun () -> $O with [Alloc R, ...$Rest] -> O
+        run = fun self: ptr $R2 Self, body: fun -> $O with [Alloc R, ...$Rest] -> O
             with [/mem/ReadWrite R2, ...Rest].
                 body () where
                     (Alloc R).allocRaw n al => self.allocRaw n al
@@ -823,7 +823,7 @@ public ArenaAllocator = fun R: Region -> Type.
                         h.used <- buf_addr - base_addr
 
         ;;; Execute `body` with ambient `Alloc R` handled by this arena allocator.
-        run = fun self: ptr $R2 Self, body: fun () -> $O with [Alloc R, ...$Rest] -> O
+        run = fun self: ptr $R2 Self, body: fun -> $O with [Alloc R, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, ...Rest].
                 body () where
                     (Alloc R).allocRaw n al => self.allocRaw n al
@@ -1075,7 +1075,7 @@ public SlotMap = fun R: Region, T: Type -> Type.
         .freelist: FreeList = FreeList.empty
     } with
         ;;; Construct an empty `SlotMap` with no heap allocation.
-        init = fun () -> Self.
+        init = fun -> Self.
             Self{
                 .slots = SlotList.empty
                 .freelist = FreeList.empty
@@ -1969,7 +1969,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 self.coalesceAndInsert blk sz prev_used
 
         ;;; Execute `body` with ambient `Alloc R` handled by this free-list allocator.
-        run = fun self: ptr $R2 Self, body: fun () -> $O with [Alloc R, ...$Rest] -> O
+        run = fun self: ptr $R2 Self, body: fun -> $O with [Alloc R, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite R, ...Rest].
                 body () where
                     (Alloc R).allocRaw n al => self.allocRaw n al
@@ -2042,7 +2042,7 @@ public WasmAllocator = newtype struct {
             self.heap.freeRaw buf alignment
 
     ;;; Execute `body` with ambient `Alloc 'Shared` handled by this Wasm32 allocator.
-    run = fun self: ptr $R2 Self, body: fun () -> $O with [Alloc 'Shared, ...$Rest] -> O
+    run = fun self: ptr $R2 Self, body: fun -> $O with [Alloc 'Shared, ...$Rest] -> O
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared, ...Rest].
             body () where
                 (Alloc 'Shared).allocRaw n al => self.allocRaw n al
@@ -2097,7 +2097,7 @@ public SystemAllocator = fun R: Region -> Type.
                     host_rt_free (/unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) raw_addr))
 
         ;;; Execute `body` with `/mem/Alloc R` discharged by this freestanding system allocator.
-        run = fun self: Self, body: fun () -> $O with [Alloc R, ...$Rest] -> O
+        run = fun self: Self, body: fun -> $O with [Alloc R, ...$Rest] -> O
             with [/host/Interop, ...Rest].
                 body () where
                     (Alloc R).allocRaw n al => self.allocRaw n al

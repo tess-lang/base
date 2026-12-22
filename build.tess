@@ -35,12 +35,12 @@ private host_build_log =
 
 private host_build_out_dir =
     external "tess_build"/"out_dir"
-        fun () -> ptr 'Constant slice U8
+        fun -> ptr 'Constant slice U8
         with [Build]
 
 private host_build_step =
     external "tess_build"/"step"
-        fun () -> ptr 'Constant slice U8
+        fun -> ptr 'Constant slice U8
         with [Build]
 
 private host_build_write_artifact =
@@ -63,11 +63,11 @@ public log = fun msg: ptr $R slice U8 -> () with [/mem/Read R, Build].
     host_build_log msg
 
 ;;; Return the project's configured artifact output directory (`out_dir`) in sandboxed mode.
-public outDir = fun () -> ptr 'Constant slice U8 with [Build].
+public outDir = fun -> ptr 'Constant slice U8 with [Build].
     host_build_out_dir ()
 
 ;;; Return the requested build step name (`"default"` unless `tess build <step>` was invoked) in sandboxed mode.
-public step = fun () -> ptr 'Constant slice U8 with [Build].
+public step = fun -> ptr 'Constant slice U8 with [Build].
     host_build_step ()
 
 ;;; Write a generated artifact file relative to `out_dir` in sandboxed mode.
@@ -210,7 +210,7 @@ public BuildCtx = fun R: Region -> Type.
         .passthrough: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
     } with
         ;;; Initialize a `BuildCtx R` from the `TESS_BUILD_*` environment variables and CLI args.
-        initFromEnv = fun () -> Self with (NativeBuildEffects R).
+        initFromEnv = fun -> Self with (NativeBuildEffects R).
             ctx = local Self{}
             unwind defer ctx.deinit ()
 
@@ -566,7 +566,7 @@ public BuildCtx = fun R: Region -> Type.
                     while oi < n_cnt.
                         ord.append oi
                         oi <- oi + 1
-                    /mem/sort (ord.slice ()). fun a: USize, b: USize -> Bool.
+                    /mem/sort (ord.slice ()) fun a: USize, b: USize -> Bool.
                         /str/cmp (names[a].slice ()) (names[b].slice ()) < 0
                     i = local USize 0
                     while i < n_cnt.
@@ -654,10 +654,10 @@ private RawTaskFn = fun R: Region -> Type.
 
 private wrapTask = fun R: Region, erase fn_cb: TaskFn R -> RawTaskFn R.
     fun ctx: ptr R (BuildCtx R) -> () with [/mem/ReadWrite R, /host/Interop, /ctrl/Err].
-        (/mem/systemAllocator R).run. fun ().
-            (/fs/hostFsRead R).run. fun ().
-                (/fs/hostFsWrite R).run. fun ().
-                    (/process/hostProcess R).run. fun ().
+        (/mem/systemAllocator R).run fun.
+            (/fs/hostFsRead R).run fun.
+                (/fs/hostFsWrite R).run fun.
+                    (/process/hostProcess R).run fun.
                         fn_cb ctx
 
 private StepNode = fun R: Region -> Type.
@@ -708,7 +708,7 @@ public Builder = fun R: Region -> Type.
         .steps: /mem/ArrayList R (StepNode R) = (/mem/ArrayList R (StepNode R)).empty
     } with
         ;;; Initialize a `Builder R` from the `TESS_BUILD_*` environment variables.
-        initFromEnv = fun () -> Self with (NativeBuildEffects R).
+        initFromEnv = fun -> Self with (NativeBuildEffects R).
             { .ctx_val = (BuildCtx R).initFromEnv () }
 
         ;;; Release all build steps and owned context buffers.

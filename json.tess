@@ -890,5 +890,5 @@ public writeUIntBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
 ;;; Append a quoted and escaped JSON string directly to a byte `ArrayList`.
 public writeStringBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), s: ptr $Rs slice U8 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rs, /ctrl/Err].
-        /io/withArrayListOut 'Json out. fun ().
+        /io/withArrayListOut 'Json out fun.
             writeString 'Json s

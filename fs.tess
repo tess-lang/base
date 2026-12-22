@@ -7,7 +7,7 @@
 ;;;     vfs = local (/fs/MemoryFs R).empty
 ;;;     defer vfs.deinit ()
 ;;;     vfs.putFile "hello.txt" "world" 1
-;;;     data = vfs.runRead. fun (). /fs/readFile R "hello.txt"
+;;;     data = vfs.runRead fun. /fs/readFile R "hello.txt"
 ;;;     defer when data.len > 0. /mem/free data
 ;;;     /testing/expect. /str/eql data "world"
 ;;; ```
@@ -295,7 +295,7 @@ public FileReader = fun R: Region -> Type.
                 if self.read tmp[0 ..< 1] == 0. null else tmp[0]
 
         ;;; Discharge ambient `/io/In Tag` by reading chunks from this file reader.
-        runIn = fun self: Self, Tag: Symbol, body: fun () -> $O with [/io/In Tag, ...$Rest] -> O
+        runIn = fun self: Self, Tag: Symbol, body: fun -> $O with [/io/In Tag, ...$Rest] -> O
             with [/mem/ReadWrite R, FsRead R, /ctrl/Err, ...Rest].
                 body () where
                     (/io/In Tag).readChunk max_len => do
@@ -350,7 +350,7 @@ public FileWriter = fun R: Region -> Type.
                     written <- written + n
 
         ;;; Discharge ambient `/io/Out Tag` by writing chunks to this file writer.
-        runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [/io/Out Tag, ...$Rest] -> O
+        runOut = fun self: Self, Tag: Symbol, body: fun -> $O with [/io/Out Tag, ...$Rest] -> O
             with [/mem/ReadWrite R, FsWrite R, /ctrl/Err, ...Rest].
                 body () where
                     (/io/Out Tag).writeChunk ch => do
@@ -760,7 +760,7 @@ public pathJoin = fun R: Region, a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> ptr
 public HostFsRead = fun R: Region -> Type.
     newtype () with
         ;;; Execute `body` with `FsRead R` discharged against the host filesystem.
-        run = fun self: Self, body: fun () -> $O with [FsRead R, ...$Rest] -> O
+        run = fun self: Self, body: fun -> $O with [FsRead R, ...$Rest] -> O
             with [/mem/Write R, /host/Interop, ...Rest].
                 body () where
                     (FsRead R).statRaw pbuf => do
@@ -856,7 +856,7 @@ public hostFsRead = fun R: Region -> HostFsRead R.
 public HostFsWrite = fun R: Region -> Type.
     newtype () with
         ;;; Execute `body` with `FsWrite R` discharged against the host filesystem.
-        run = fun self: Self, body: fun () -> $O with [FsWrite R, ...$Rest] -> O
+        run = fun self: Self, body: fun -> $O with [FsWrite R, ...$Rest] -> O
             with [/mem/Read R, /host/Interop, ...Rest].
                 body () where
                     (FsWrite R).openWriteRaw pbuf => do
@@ -1005,7 +1005,7 @@ public MemoryFs = fun R: Region -> Type.
                 null
 
         ;;; Discharge read-only `FsRead R` against this in-memory filesystem.
-        runRead = fun self: ptr $R2 Self, body: fun () -> $O with [FsRead R, ...$Rest] -> O
+        runRead = fun self: ptr $R2 Self, body: fun -> $O with [FsRead R, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite R, ...Rest].
                 body () where
                     (FsRead R).statRaw pbuf => do
@@ -1133,7 +1133,7 @@ public MemoryFs = fun R: Region -> Type.
                         { .status = if overflow. .buffer_too_small else .ok, .count = total }
 
         ;;; Discharge write-only `FsWrite R` against this in-memory filesystem.
-        runWrite = fun self: ptr $R2 Self, body: fun () -> $O with [FsWrite R, ...$Rest] -> O
+        runWrite = fun self: ptr $R2 Self, body: fun -> $O with [FsWrite R, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, ...Rest].
                 body () where
                     (FsWrite R).openWriteRaw pbuf => do

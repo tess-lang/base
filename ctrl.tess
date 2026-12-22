@@ -65,7 +65,7 @@ public Some = patt x: opt $T -> T with [/ctrl/Reject]. x.?
 ;;; Standard tail-resumptive mutable state effect.
 public State = effect T: Type.
     ;;; Read the current state value.
-    get : fun () -> T
+    get : fun -> T
     ;;; Replace the current state value with `v`.
     put : fun v: T -> ()
 

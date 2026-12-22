@@ -143,7 +143,7 @@ public CAllocator = fun R: Region -> Type.
                     free (/unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) raw_addr))
 
         ;;; Execute `body` with `/mem/Alloc R` discharged by this C allocator.
-        run = fun self: Self, body: fun () -> $O with [/mem/Alloc R, ...$Rest] -> O
+        run = fun self: Self, body: fun -> $O with [/mem/Alloc R, ...$Rest] -> O
             with [/host/Interop, ...Rest].
                 body () where
                     (/mem/Alloc R).allocRaw n al => self.allocRaw n al

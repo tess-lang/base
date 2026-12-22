@@ -4,7 +4,7 @@
 ;;; (no shell interpolation, executes via `execvp`, portable across native and Wasm32).
 ;;;
 ;;; ```tess
-;;; (/process/hostProcess 'C).run. fun ().
+;;; (/process/hostProcess 'C).run fun.
 ;;;     cmd = local (/process/Command 'C).init "echo"
 ;;;     defer cmd.deinit ()
 ;;;     cmd.arg "hello"
@@ -207,7 +207,7 @@ public WaitResult = struct {
 }
 
 ;;; Wait for any child process to terminate; returns `null` if no children remain.
-public waitAny = fun () -> opt WaitResult with [/host/Interop].
+public waitAny = fun -> opt WaitResult with [/host/Interop].
     pid = local I64 0
     exit_code = local I32 -1
     rc = host_proc_wait_any @pid @exit_code
@@ -503,7 +503,7 @@ public Command = fun R: Region -> Type.
 public HostProcess = fun R: Region -> Type.
     newtype () with
         ;;; Execute `body` with `Process R` backed by the host operating system.
-        run = fun self: Self, body: fun () -> $O with [Process R, ...$Rest] -> O
+        run = fun self: Self, body: fun -> $O with [Process R, ...$Rest] -> O
             with [/mem/ReadWrite R, /host/Interop, ...Rest].
                 body () where
                     (Process R).runRaw argv_packed => do
@@ -581,7 +581,7 @@ public MockProcess = fun R: Region -> Type.
         .next_stderr: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
     } with
         ;;; Create a new `MockProcess R` initialized to return exit code `0`.
-        init = fun () -> Self. {}
+        init = fun -> Self. {}
 
         ;;; Release all internal capture and recorded-argv buffers.
         deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
@@ -618,7 +618,7 @@ public MockProcess = fun R: Region -> Type.
             self.last_argv.slice ()
 
         ;;; Execute `body` with `Process R` handled by this mock runner.
-        run = fun self: ptr $R2 Self, body: fun () -> $O with [Process R, ...$Rest] -> O
+        run = fun self: ptr $R2 Self, body: fun -> $O with [Process R, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Alloc R, ...Rest].
                 body () where
                     (Process R).runRaw argv_packed => do

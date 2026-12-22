@@ -8,10 +8,10 @@
 ;;;     /io/write 'Log " #"
 ;;;     /io/printVal 'Log count
 ;;;
-;;; demo = fun () -> () with [/ctrl/Err].
+;;; demo = fun -> () with [/ctrl/Err].
 ;;;     buf = local [U8 0] ** 64
 ;;;     stream = local /io/fixedBufferStream buf[0 ..< 64]
-;;;     stream.runOut 'Log. fun (). greet "tess" 1
+;;;     stream.runOut 'Log fun. greet "tess" 1
 ;;;     /testing/expect. /str/eql (stream.getWritten ()) "hello, tess #1"
 ;;; ```
 
@@ -370,7 +370,7 @@ public Stdout = newtype () with
     ;;; Format `v` using its `Format` instance directly to host `stdout`.
     printVal = fun self: Self, v: (T: impl Format) -> ()
         with [/host/Interop, ...(Format T).Effects].
-            self.runOut 'Fmt. fun (). v.format ()
+            self.runOut 'Fmt fun. v.format ()
 
     ;;; Format `v` followed by `\n` directly to host `stdout`.
     printlnVal = fun self: Self, v: (T: impl Format) -> ()
@@ -379,7 +379,7 @@ public Stdout = newtype () with
             self.writeAll "\n"
 
     ;;; Discharge ambient `Out Tag` by forwarding written chunks directly to host `stdout`.
-    runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+    runOut = fun self: Self, Tag: Symbol, body: fun -> $O with [Out Tag, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             body () where
                 (Out Tag).writeChunk ch => do
@@ -442,7 +442,7 @@ public Stderr = newtype () with
     ;;; Format `v` using its `Format` instance directly to host `stderr`.
     printVal = fun self: Self, v: (T: impl Format) -> ()
         with [/host/Interop, ...(Format T).Effects].
-            self.runOut 'Fmt. fun (). v.format ()
+            self.runOut 'Fmt fun. v.format ()
 
     ;;; Format `v` followed by `\n` directly to host `stderr`.
     printlnVal = fun self: Self, v: (T: impl Format) -> ()
@@ -451,7 +451,7 @@ public Stderr = newtype () with
             self.writeAll "\n"
 
     ;;; Discharge ambient `Out Tag` by forwarding written chunks directly to host `stderr`.
-    runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+    runOut = fun self: Self, Tag: Symbol, body: fun -> $O with [Out Tag, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             body () where
                 (Out Tag).writeChunk ch => do
@@ -483,7 +483,7 @@ public Stdin = newtype () with
         if self.read tmp[0 ..< 1] == 0. null else tmp[0]
 
     ;;; Discharge ambient `In Tag` by reading chunks directly from host `stdin`.
-    runIn = fun self: Self, Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+    runIn = fun self: Self, Tag: Symbol, body: fun -> $O with [In Tag, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             body () where
                 (In Tag).readChunk max_len => do
@@ -510,17 +510,17 @@ public println = fun s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
     stdout.println s
 
 ;;; Discharge `Out Tag` to direct host `stdout`.
-public withStdout = fun Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+public withStdout = fun Tag: Symbol, body: fun -> $O with [Out Tag, ...$Rest] -> O
     with [/host/Interop, ...Rest].
         stdout.runOut Tag body
 
 ;;; Discharge `Out Tag` to direct host `stderr`.
-public withStderr = fun Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+public withStderr = fun Tag: Symbol, body: fun -> $O with [Out Tag, ...$Rest] -> O
     with [/host/Interop, ...Rest].
         stderr.runOut Tag body
 
 ;;; Discharge `In Tag` from direct host `stdin`.
-public withStdin = fun Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+public withStdin = fun Tag: Symbol, body: fun -> $O with [In Tag, ...$Rest] -> O
     with [/host/Interop, ...Rest].
         stdin.runIn Tag body
 
@@ -603,7 +603,7 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                 b
 
         ;;; Discharge ambient `Out Tag` by appending chunks into this buffer stream.
-        runOut = fun self: ptr $R2 Self, Tag: Symbol, body: fun () -> $O with [
+        runOut = fun self: ptr $R2 Self, Tag: Symbol, body: fun -> $O with [
             Out Tag
             ...$Rest
         ] -> O
@@ -616,7 +616,7 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                             _ = self.write c.data[0 ..< n]
 
         ;;; Discharge ambient `In Tag` by reading chunks from this buffer stream.
-        runIn = fun self: ptr $R2 Self, Tag: Symbol, body: fun () -> $O with [In Tag, ...$Rest] -> O
+        runIn = fun self: ptr $R2 Self, Tag: Symbol, body: fun -> $O with [In Tag, ...$Rest] -> O
             with [/mem/ReadWrite R2, /mem/Read RBuf, ...Rest].
                 body () where
                     (In Tag).readChunk max_len => do
@@ -635,7 +635,7 @@ public fixedBufferStream = fun buf: ptr $RBuf slice U8 -> FixedBufferStream RBuf
 public withSliceIn = fun
     Tag: Symbol
     src: ptr $Rs slice U8
-    body: fun () -> $O with [In Tag, ...$Rest]
+    body: fun -> $O with [In Tag, ...$Rest]
 -> O with [/mem/Read Rs, ...Rest].
     fbs = local fixedBufferStream src
     fbs.runIn Tag body
@@ -751,7 +751,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
                 /ctrl/Err
                 ...(Format T).Effects
             ].
-                self.runOut 'Fmt. fun (). v.format ()
+                self.runOut 'Fmt fun. v.format ()
 
         ;;; Format `v` followed by `\n` and append the output to the underlying list.
         printlnVal = fun self: Self, v: (T: impl Format) -> ()
@@ -766,7 +766,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
                 self.list.append '\n'
 
         ;;; Discharge ambient `Out Tag` by appending written chunks to the underlying list.
-        runOut = fun self: Self, Tag: Symbol, body: fun () -> $O with [Out Tag, ...$Rest] -> O
+        runOut = fun self: Self, Tag: Symbol, body: fun -> $O with [Out Tag, ...$Rest] -> O
             with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err, ...Rest].
                 body () where
                     (Out Tag).writeChunk ch => do
@@ -783,7 +783,7 @@ public arrayListWriter = fun list: ptr $RPtr (/mem/ArrayList $RList U8) -> Array
 public withArrayListOut = fun
     Tag: Symbol
     list: ptr $RPtr (/mem/ArrayList $RList U8)
-    body: fun () -> $O with [Out Tag, ...$Rest]
+    body: fun -> $O with [Out Tag, ...$Rest]
 -> O with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err, ...Rest].
     (arrayListWriter list).runOut Tag body
 
@@ -792,7 +792,7 @@ public toStringAlloc = fun R: Region, v: (T: impl Format) -> ptr R slice U8
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...(Format T).Effects].
         out = local (/mem/ArrayList R U8).empty
         defer out.deinit ()
-        withArrayListOut 'Fmt @out. fun (). v.format ()
+        withArrayListOut 'Fmt @out fun. v.format ()
         res = /mem/alloc R U8 (out.len ())
         when res.len > 0.
             /mem/move res (out.slice ())
@@ -844,7 +844,7 @@ public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
                 self.pos <- bytes.len
 
         ;;; Discharge ambient `Out InnerTag` through this buffered writer, flushing on exit.
-        runOut = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun () -> $O with [
+        runOut = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun -> $O with [
             Out InnerTag
             ...$Rest
         ] -> O
@@ -969,7 +969,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 dst[0 ..< out_len]
 
         ;;; Discharge ambient `In InnerTag` by reading chunks through this buffered reader.
-        runIn = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun () -> $O with [
+        runIn = fun self: ptr $R2 Self, InnerTag: Symbol, body: fun -> $O with [
             In InnerTag
             ...$Rest
         ] -> O
@@ -990,21 +990,21 @@ public bufReader = fun Tag: Symbol, buf: ptr $RBuf slice U8 -> BufReader RBuf Ta
 ;;; Host handler discharging `Out 'Stdout` into direct host `stdout`.
 public HostStdout = newtype () with
     ;;; Execute `body` with `Out 'Stdout` discharged to host `stdout`.
-    run = fun self: Self, body: fun () -> $O with [Out 'Stdout, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [Out 'Stdout, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             stdout.runOut 'Stdout body
 
 ;;; Host handler discharging `Out 'Stderr` into direct host `stderr`.
 public HostStderr = newtype () with
     ;;; Execute `body` with `Out 'Stderr` discharged to host `stderr`.
-    run = fun self: Self, body: fun () -> $O with [Out 'Stderr, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [Out 'Stderr, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             stderr.runOut 'Stderr body
 
 ;;; Host handler discharging `In 'Stdin` from direct host `stdin`.
 public HostStdin = newtype () with
     ;;; Execute `body` with `In 'Stdin` discharged from host `stdin`.
-    run = fun self: Self, body: fun () -> $O with [In 'Stdin, ...$Rest] -> O
+    run = fun self: Self, body: fun -> $O with [In 'Stdin, ...$Rest] -> O
         with [/host/Interop, ...Rest].
             stdin.runIn 'Stdin body
 
