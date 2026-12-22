@@ -33,6 +33,48 @@ public fnv1aBytes = fun bytes: ptr $R slice U8 -> U64 with [/mem/Read R].
         i <- i + 1
     h
 
+private fnv1aConstStep = fun bytes: ptr 'Constant slice U8, i: USize, h: U64 -> U64.
+    if i + 4 <= bytes.len.
+        h1 = fnvMixByte h bytes[i]
+        h2 = fnvMixByte h1 bytes[i + 1]
+        h3 = fnvMixByte h2 bytes[i + 2]
+        h4 = fnvMixByte h3 bytes[i + 3]
+        fnv1aConstStep bytes (i + 4) h4
+    else if i < bytes.len.
+        fnv1aConstStep bytes (i + 1) (fnvMixByte h bytes[i])
+    else
+        h
+
+;;; Pure compile-time and runtime 64-bit FNV-1a hash over a `'Constant` byte slice.
+public fnv1aConst = fun bytes: ptr 'Constant slice U8 -> U64.
+    fnv1aConstStep bytes 0 fnv_offset
+
+;;; Derive a deterministic non-zero 64-bit UID from a compile-time `/comptime/SourceLoc`.
+;;; Pure at both compile time (`erase id = /hash/uidFromLoc loc`) and runtime.
+public uidFromLoc = fun loc: /comptime/SourceLoc -> U64.
+    h0 = mixU64 fnv_offset (fnv1aConst loc.module)
+    h1 = mixU64 h0 (fnv1aConst loc.file)
+    h2 = mixU64 h1 (fnv1aConst loc.fn_name)
+    h3 = fnvMixU32 h2 loc.line
+    h4 = fnvMixU32 h3 loc.column
+    h5 = fnvMixU32 h4 loc.byte_offset
+    if h5 == 0. U64 1 else h5
+
+;;; Generate a unique deterministic non-zero 64-bit call-site UID using implicit `/comptime/SourceLoc`.
+;;; Each distinct call site produces a distinct constant UID at both compile time and runtime.
+public uid = fun infer loc: /comptime/SourceLoc -> U64.
+    uidFromLoc loc
+
+;;; Generate a deterministic non-zero 64-bit call-site UID mixed with a dynamic 64-bit `salt` (e.g. loop index).
+public uidWith = fun infer loc: /comptime/SourceLoc, salt: U64 -> U64.
+    h = mixU64 (uidFromLoc loc) salt
+    if h == 0. U64 1 else h
+
+;;; Generate a deterministic non-zero 64-bit call-site UID mixed with a UTF-8 `label`.
+public uidLabel = fun infer loc: /comptime/SourceLoc, label: ptr $R slice U8 -> U64 with [/mem/Read R].
+    h = mixU64 (uidFromLoc loc) (fnv1aBytes label)
+    if h == 0. U64 1 else h
+
 ;;; Compute the 64-bit FNV-1a hash over the raw bytes of a value `v` (suitable for scalars and padding-free structs).
 public fnv1aValue = fun v: $T -> U64.
     :'H do

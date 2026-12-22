@@ -263,3 +263,194 @@ public Index = interface Self: Type, Idx: Type.
     get: fun self: Self, idx: Idx -> Result with [...Effects] = fun self, idx.
         getChecked self idx where
             /ctrl/Unwind _ => unreachable
+
+private swizzleLaneIndex = fun erase len: U64, erase elem: Any -> opt USize.
+    if /refl/asInt elem is val iv.
+        if iv >= 0 and /refl/convert U64 iv < len. /refl/convert USize iv else null
+    else if /refl/asSymbol elem is val sym.
+        if sym == 'x or sym == 'r or sym == 'u or sym == 's.
+            if U64 0 < len. USize 0 else null
+        else if sym == 'y or sym == 'g or sym == 'v or sym == 't.
+            if U64 1 < len. USize 1 else null
+        else if sym == 'z or sym == 'b.
+            if U64 2 < len. USize 2 else null
+        else if sym == 'w or sym == 'a.
+            if U64 3 < len. USize 3 else null
+        else null
+    else
+        null
+
+private swizzleLaneOrZero = fun erase len: U64, erase elem: Any -> USize.
+    swizzleLaneIndex len elem orelse 0
+
+private swizzleFindField = fun erase fields: Pack, erase key: Any -> opt /refl/FieldInfo.
+    /refl/packFold fields (null : opt /refl/FieldInfo) (fun found, i, fi: /refl/FieldInfo. do
+        if found != null.
+            found
+        else if /refl/asInt key is val iv.
+            if iv >= 0 and /refl/convert USize iv == i. fi else null
+        else if /refl/asSymbol key is val sym.
+            if fi.name == sym. fi else null
+        else
+            null
+    )
+
+private swizzleFindFieldOrFirst = fun erase fields: Pack, erase key: Any -> /refl/FieldInfo.
+    swizzleFindField fields key orelse /refl/packGet fields 0
+
+private swizzleStructTableMap = fun erase fields: Pack, erase sel: Table -> Table.
+    /refl/mapTable sel (fun src_k. swizzleFindFieldOrFirst fields src_k)
+
+private swizzleStructRowMap = fun erase fields: Pack, erase sp: Pack -> Table.
+    /refl/packFold sp {} (fun acc, _, k. /refl/tablePut acc k (swizzleFindFieldOrFirst fields k))
+
+private swizzleStructPackMap = fun erase fields: Pack, erase sp: Pack -> Table.
+    /refl/packFold sp {} (fun acc, i, k. /refl/tablePut acc i (swizzleFindFieldOrFirst fields k))
+
+private swizzleTableVal = fun erase tbl: Table, erase S: Type, erase sel: S -> (if S == Table or S == Row. Table else Pack).
+    if S == Table.
+        /refl/mapTable sel (fun src_k. /refl/tableGet tbl src_k)
+    else if S == Row. do
+        erase sp = /refl/toPack sel
+        /refl/packFold sp {} (fun acc, _, k. /refl/tablePut acc k (/refl/tableGet tbl k))
+    else do
+        erase sp = /refl/toPack sel
+        /refl/mapPack sp (fun k. /refl/tableGet tbl k)
+
+private swizzlePackVal = fun erase pk: Pack, erase S: Type, erase sel: S -> (if S == Table. Table else Pack).
+    erase len = U64 (/refl/packLen pk)
+    if S == Table.
+        /refl/mapTable sel (fun elem. /refl/packGet pk (swizzleLaneOrZero len elem))
+    else do
+        erase sp = /refl/toPack sel
+        /refl/mapPack sp (fun elem. /refl/packGet pk (swizzleLaneOrZero len elem))
+
+private swizzleEffects = fun erase T: Type -> Row.
+    match /refl/typeInfo T.
+        .ptr pi => [/mem/Read pi.region, ...(swizzleEffects pi.pointee)]
+        .newtype ni => swizzleEffects ni.underlying
+        _ => []
+
+private validSwizzle = fun erase T: Type, erase S: Type, erase sel: S -> Bool.
+    match /refl/typeInfo T.
+        .comptime _ => if T == Table. do
+                if S == Table.
+                    erase keys = /refl/tableKeys sel
+                    /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and /refl/tableHas sel k)
+                else do
+                    erase sp = /refl/toPack sel
+                    /refl/packLen sp > 0
+            else if T == Pack. do
+                if S == Table. do
+                    erase keys = /refl/tableKeys sel
+                    /refl/packLen keys > 0
+                else do
+                    erase sp = /refl/toPack sel
+                    /refl/packLen sp > 0
+            else false
+        .ptr pi => validSwizzle pi.pointee S sel
+        .newtype ni => validSwizzle ni.underlying S sel
+        .vec vi => if S == Table. do
+                erase keys = /refl/tableKeys sel
+                /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleLaneIndex vi.len (/refl/tableGet sel k) != null)
+            else do
+                erase sp = /refl/toPack sel
+                /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, elem. ok and swizzleLaneIndex vi.len elem != null)
+        .array ai => if S == Table. do
+                erase keys = /refl/tableKeys sel
+                /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleLaneIndex ai.len (/refl/tableGet sel k) != null)
+            else do
+                erase sp = /refl/toPack sel
+                /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, elem. ok and swizzleLaneIndex ai.len elem != null)
+        .struct si => if S == Table. do
+                erase keys = /refl/tableKeys sel
+                /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleFindField si.fields (/refl/tableGet sel k) != null)
+            else do
+                erase sp = /refl/toPack sel
+                /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, k. ok and swizzleFindField si.fields k != null)
+        _ => false
+
+private SwizzleType = fun erase T: Type, erase S: Type, erase sel: S -> Type.
+    match /refl/typeInfo T.
+        .comptime _ => if T == Table. (if S == Table or S == Row. Table else Pack) else if T == Pack. (if S == Table. Table else Pack) else ()
+        .ptr pi => SwizzleType pi.pointee S sel
+        .newtype ni => SwizzleType ni.underlying S sel
+        .vec vi => if S == Table.
+                struct (/refl/mapTable sel (fun _. vi.elem))
+            else do
+                erase sp = /refl/toPack sel
+                if /refl/packLen sp == 1. vi.elem
+                else vec (/refl/packLen sp) vi.elem
+        .array ai => if S == Table.
+                struct (/refl/mapTable sel (fun _. ai.elem))
+            else do
+                erase sp = /refl/toPack sel
+                if /refl/packLen sp == 1. ai.elem
+                else array (/refl/packLen sp) ai.elem
+        .struct si => if S == Table. do
+                erase fmap = swizzleStructTableMap si.fields sel
+                struct (/refl/mapTable fmap (fun fi: /refl/FieldInfo. fi.ty))
+            else if S == Row. do
+                erase fmap = swizzleStructRowMap si.fields (/refl/toPack sel)
+                struct (/refl/mapTable fmap (fun fi: /refl/FieldInfo. fi.ty))
+            else do
+                erase sp = /refl/toPack sel
+                if /refl/packLen sp == 1.
+                    (swizzleFindFieldOrFirst si.fields (/refl/packGet sp 0)).ty
+                else do
+                    erase fmap = swizzleStructPackMap si.fields sp
+                    struct (/refl/mapTable fmap (fun fi: /refl/FieldInfo. fi.ty))
+        _ => ()
+
+private swizzleVec = fun erase len: U64, erase A: Row, erase E: Type, x: vec len A E, erase sp: Pack, erase single: Bool -> (if single. E else vec (/refl/packLen sp) E).
+    if single.
+        x[swizzleLaneOrZero len (/refl/packGet sp 0)]
+    else
+        /refl/buildVec sp (fun elem. x[swizzleLaneOrZero len elem])
+
+private swizzleArray = fun erase len: U64, erase A: Row, erase E: Type, x: array len A E, erase sp: Pack, erase single: Bool -> (if single. E else array (/refl/packLen sp) E).
+    if single.
+        x[swizzleLaneOrZero len (/refl/packGet sp 0)]
+    else
+        /refl/buildArray sp (fun elem. x[swizzleLaneOrZero len elem])
+
+private swizzleStructSeq = fun $T: Type, x: T, erase fields: Pack, erase sp: Pack, erase single: Bool -> (if single. (swizzleFindFieldOrFirst fields (/refl/packGet sp 0)).ty else struct (/refl/mapTable (swizzleStructPackMap fields sp) (fun fi: /refl/FieldInfo. fi.ty))).
+    if single.
+        /refl/field x (swizzleFindFieldOrFirst fields (/refl/packGet sp 0))
+    else
+        /refl/buildStruct (swizzleStructPackMap fields sp) (fun fi: /refl/FieldInfo. /refl/field x fi)
+
+;;; Universal compile-time-directed swizzle, permutation, duplication, and projection over
+;;; vectors (`vec N T`), fixed arrays (`array N T`), structs, tuples, newtypes, pointers,
+;;; compile-time `Table`s, and compile-time `Pack`s.
+;;;
+;;; Accepts a compile-time selector passed inline or by name:
+;;; - List / `Pack` of indices or `.x`/`.y`/`.z`/`.w` / `.r`/`.g`/`.b`/`.a` / `.u`/`.v` / field
+;;;   names (e.g. `/ops/swizzle v [.x, .x, .y, .y]`, `/ops/swizzle pt ['z, 'x]`).
+;;; - Key-remapping `Table` (e.g. `/ops/swizzle pt { .u = .x, .v = .z }`).
+;;; - Closed `Row` projection (e.g. `/ops/swizzle tbl cols`).
+public swizzle = fun $T: Type, x: T, erase $S: Type, erase sel: S -> SwizzleType T S sel
+    with [validSwizzle T S sel, ...(swizzleEffects T)].
+        match /refl/typeInfo T.
+            .comptime _ => if T == Table.
+                    swizzleTableVal x S sel
+                else if T == Pack.
+                    swizzlePackVal x S sel
+                else undefined
+            .ptr pi => swizzle x.* sel
+            .newtype ni => swizzle (/refl/convert ni.underlying x) sel
+            .vec vi => if S == Table.
+                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero vi.len elem])
+                else
+                    swizzleVec vi.len vi.attrs vi.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+            .array ai => if S == Table.
+                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero ai.len elem])
+                else
+                    swizzleArray ai.len ai.attrs ai.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+            .struct si => if S == Table.
+                    /refl/buildStruct (swizzleStructTableMap si.fields sel) (fun fi: /refl/FieldInfo. /refl/field x fi)
+                else if S == Row.
+                    /refl/buildStruct (swizzleStructRowMap si.fields (/refl/toPack sel)) (fun fi: /refl/FieldInfo. /refl/field x fi)
+                else
+                    swizzleStructSeq x si.fields (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+            _ => undefined

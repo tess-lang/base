@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: base-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TESS_TOOLCHAIN: latest
+
+jobs:
+  verify-base:
+    name: Verify Base Library (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+          - target: macos-aarch64
+            os: macos-latest
+
+    steps:
+      - name: Checkout base
+        uses: actions/checkout@v4
+        with:
+          path: base
+
+      - name: Install Tess toolchain via tessup
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TESSUP_TOOLCHAIN: ${{ env.TESS_TOOLCHAIN }}
+        run: |
+          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESSUP_TOOLCHAIN"
+          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
+          "$HOME/.tess/bin/tess" version
+
+      - name: Format check & typecheck all base modules (native & wasm32)
+        shell: bash
+        working-directory: base
+        run: |
+          tess fmt --check *.tess
+          for f in *.tess; do
+            case "$f" in
+              build.tess|c.tess|fs.tess|host.tess|process.tess|thread.tess|time.tess|gpu.tess)
+                tess check --target=native --stdlib-root . "$f"
+                ;;
+              *)
+                tess check --target=native --stdlib-root . "$f"
+                tess check --target=wasm32 --stdlib-root . "$f"
+                ;;
+            esac
+          done
