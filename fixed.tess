@@ -27,7 +27,7 @@ private q62_inv_ln2 : I128 = I128 6653256548922161246
 private q62_sqrt1_2 : I128 = I128 3260954456333195553
 
 ;; Exact Q2.62 (`1 / k!` and `1 / (2k + 1)`) constants verified to <= 1 LSB on Q32.32.
-private q62_sin_c : array 9 I128 = [
+private q62_sin_c : array _ I128 = [
     I128 -768614336404564651
     I128 38430716820228233
     I128 -915017067148291
@@ -39,7 +39,7 @@ private q62_sin_c : array 9 I128 = [
     I128 -38
 ]
 
-private q62_cos_c : array 9 I128 = [
+private q62_cos_c : array _ I128 = [
     I128 -2305843009213693952
     I128 192153584101141163
     I128 -6405119470038039
@@ -51,7 +51,7 @@ private q62_cos_c : array 9 I128 = [
     I128 -720
 ]
 
-private q62_exp_c : array 16 I128 = [
+private q62_exp_c : array _ I128 = [
     I128 4611686018427387904
     I128 2305843009213693952
     I128 768614336404564651
@@ -70,7 +70,7 @@ private q62_exp_c : array 16 I128 = [
     I128 220414
 ]
 
-private q62_log_c : array 14 I128 = [
+private q62_log_c : array _ I128 = [
     I128 4611686018427387904
     I128 1537228672809129301
     I128 922337203685477581
@@ -87,7 +87,7 @@ private q62_log_c : array 14 I128 = [
     I128 170803185867681033
 ]
 
-private q62_atan_c : array 14 I128 = [
+private q62_atan_c : array _ I128 = [
     I128 4611686018427387904
     I128 -1537228672809129301
     I128 922337203685477581

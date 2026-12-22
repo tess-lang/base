@@ -6,7 +6,7 @@
 ;;; ```
 
 ;;; Allocate a new byte slice in region `R` containing `a` followed by `b`.
-public concat = fun R: Region, a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> ptr R slice U8
+public concat = fun R: Region, a: str $R1, b: str $R2 -> str R
     with [/mem/Read R1, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = /mem/alloc R U8 (a.len + b.len)
         when a.len > 0. /mem/move out[0 ..< a.len] a
@@ -14,17 +14,17 @@ public concat = fun R: Region, a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> ptr R
         out
 
 ;;; Byte length of `s`.
-public len = fun s: ptr $R slice U8 -> USize. s.len
+public len = fun s: str $R -> USize. s.len
 ;;; Returns `true` if `s` has length 0.
-public isEmpty = fun s: ptr $R slice U8 -> Bool. s.len == 0
+public isEmpty = fun s: str $R -> Bool. s.len == 0
 
 ;;; Returns `true` if `a` and `b` have identical byte contents.
-public eql = fun a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> Bool
+public eql = fun a: str $R1, b: str $R2 -> Bool
     with [/mem/Read R1, /mem/Read R2].
         /mem/eql a b
 
 ;;; Lexicographic byte comparison: returns `< 0`, `0`, or `> 0`.
-public cmp = fun a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> I32
+public cmp = fun a: str $R1, b: str $R2 -> I32
     with [/mem/Read R1, /mem/Read R2].
         n = if a.len < b.len. a.len else b.len
         i = local USize 0
@@ -37,22 +37,22 @@ public cmp = fun a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> I32
         else 0
 
 ;;; Returns `true` if `s` starts with byte slice `prefix`.
-public startsWith = fun s: ptr $R1 slice U8, prefix: ptr $R2 slice U8 -> Bool
+public startsWith = fun s: str $R1, prefix: str $R2 -> Bool
     with [/mem/Read R1, /mem/Read R2].
         /mem/startsWith s prefix
 
 ;;; Returns `true` if `s` ends with byte slice `suffix`.
-public endsWith = fun s: ptr $R1 slice U8, suffix: ptr $R2 slice U8 -> Bool
+public endsWith = fun s: str $R1, suffix: str $R2 -> Bool
     with [/mem/Read R1, /mem/Read R2].
         /mem/endsWith s suffix
 
 ;;; Index of the first occurrence of byte `b` in `s`, or `null` if absent.
-public indexOfByte = fun s: ptr $R slice U8, b: U8 -> opt USize
+public indexOfByte = fun s: str $R, b: U8 -> opt USize
     with [/mem/Read R].
         /mem/indexOf s b
 
 ;;; Index of the first occurrence of `needle` in `haystack`, or `null` if absent.
-public indexOf = fun haystack: ptr $R1 slice U8, needle: ptr $R2 slice U8 -> opt USize
+public indexOf = fun haystack: str $R1, needle: str $R2 -> opt USize
     with [/mem/Read R1, /mem/Read R2].
         when needle.len == 0. return 0
         when needle.len > haystack.len. return null
@@ -64,7 +64,7 @@ public indexOf = fun haystack: ptr $R1 slice U8, needle: ptr $R2 slice U8 -> opt
         null
 
 ;;; Returns `true` if `needle` occurs anywhere inside `haystack`.
-public contains = fun haystack: ptr $R1 slice U8, needle: ptr $R2 slice U8 -> Bool
+public contains = fun haystack: str $R1, needle: str $R2 -> Bool
     with [/mem/Read R1, /mem/Read R2].
         indexOf haystack needle != null
 
@@ -102,7 +102,7 @@ public toLower = fun c: U8 -> U8. if isUpper c. c + 32 else c
 public toUpper = fun c: U8 -> U8. if isLower c. c - 32 else c
 
 ;;; Strip leading ASCII whitespace from `s` without allocating.
-public trimStart = fun s: ptr $R slice U8 -> ptr R slice U8
+public trimStart = fun s: str $R -> str R
     with [/mem/Read R].
         i = local USize 0
         while i < s.len, isWhitespace s[i].
@@ -110,7 +110,7 @@ public trimStart = fun s: ptr $R slice U8 -> ptr R slice U8
         s[i ..< s.len]
 
 ;;; Strip trailing ASCII whitespace from `s` without allocating.
-public trimEnd = fun s: ptr $R slice U8 -> ptr R slice U8
+public trimEnd = fun s: str $R -> str R
     with [/mem/Read R].
         end = local s.len
         while end > 0, isWhitespace s[end - 1].
@@ -118,12 +118,12 @@ public trimEnd = fun s: ptr $R slice U8 -> ptr R slice U8
         s[0 ..< end]
 
 ;;; Strip leading and trailing ASCII whitespace from `s` without allocating.
-public trim = fun s: ptr $R slice U8 -> ptr R slice U8
+public trim = fun s: str $R -> str R
     with [/mem/Read R].
         trimEnd (trimStart s)
 
 ;;; Parse a base-10 unsigned 32-bit integer, unwinding `/ctrl/Reject` on invalid syntax or overflow.
-public parseU32 = fun s: ptr $R slice U8 -> U32
+public parseU32 = fun s: str $R -> U32
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         acc = local U32 0
@@ -137,7 +137,7 @@ public parseU32 = fun s: ptr $R slice U8 -> U32
         acc
 
 ;;; Parse a base-10 unsigned 64-bit integer, unwinding `/ctrl/Reject` on invalid syntax or overflow.
-public parseU64 = fun s: ptr $R slice U8 -> U64
+public parseU64 = fun s: str $R -> U64
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         acc = local U64 0
@@ -151,7 +151,7 @@ public parseU64 = fun s: ptr $R slice U8 -> U64
         acc
 
 ;;; Parse a base-10 signed 32-bit integer (optional leading `+`/`-`), unwinding `/ctrl/Reject` on error or overflow.
-public parseI32 = fun s: ptr $R slice U8 -> I32
+public parseI32 = fun s: str $R -> I32
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         first = s[0]
@@ -174,7 +174,7 @@ public parseI32 = fun s: ptr $R slice U8 -> I32
         acc
 
 ;;; Parse a base-10 signed 64-bit integer (optional leading `+`/`-`), unwinding `/ctrl/Reject` on error or overflow.
-public parseI64 = fun s: ptr $R slice U8 -> I64
+public parseI64 = fun s: str $R -> I64
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         first = s[0]
@@ -197,7 +197,7 @@ public parseI64 = fun s: ptr $R slice U8 -> I64
         acc
 
 ;;; formats a signed 64-bit integer into `buf` in base 10 and returns the written sub-slice
-public formatInt = fun buf: ptr $R slice U8, val_in: I64 -> ptr R slice U8
+public formatInt = fun buf: str $R, val_in: I64 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         when buf.len == 0. unwind ()
         when val_in == 0.
@@ -228,7 +228,7 @@ public formatInt = fun buf: ptr $R slice U8, val_in: I64 -> ptr R slice U8
         buf[0 ..< written]
 
 ;;; formats an unsigned 64-bit integer into `buf` in base 10 and returns the written sub-slice
-public formatUInt = fun buf: ptr $R slice U8, val_in: U64 -> ptr R slice U8
+public formatUInt = fun buf: str $R, val_in: U64 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         when buf.len == 0. unwind ()
         when val_in == 0.
@@ -250,7 +250,7 @@ public formatUInt = fun buf: ptr $R slice U8, val_in: U64 -> ptr R slice U8
         buf[0 ..< written]
 
 ;;; formats a signed 256-bit integer into `buf` in base 10 and returns the written sub-slice
-public formatI256 = fun buf: ptr $R slice U8, val_in: I256 -> ptr R slice U8
+public formatI256 = fun buf: str $R, val_in: I256 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         when buf.len == 0. unwind ()
         when val_in == I256 0.
@@ -281,7 +281,7 @@ public formatI256 = fun buf: ptr $R slice U8, val_in: I256 -> ptr R slice U8
         buf[0 ..< written]
 
 ;;; formats an unsigned 256-bit integer into `buf` in base 10 and returns the written sub-slice
-public formatU256 = fun buf: ptr $R slice U8, val_in: U256 -> ptr R slice U8
+public formatU256 = fun buf: str $R, val_in: U256 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         when buf.len == 0. unwind ()
         when val_in == U256 0.
@@ -303,7 +303,7 @@ public formatU256 = fun buf: ptr $R slice U8, val_in: U256 -> ptr R slice U8
         buf[0 ..< written]
 
 ;;; formats an IEEE-754 `F64` into `buf` (`%g`-style, 6 significant digits) and returns the written sub-slice
-public formatF64 = fun buf: ptr $R slice U8, val_in: F64 -> ptr R slice U8
+public formatF64 = fun buf: str $R, val_in: F64 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         bits : U64 = /refl/bitCast U64 val_in
         neg = bits bshr 63 != 0
@@ -316,23 +316,23 @@ public formatF64 = fun buf: ptr $R slice U8, val_in: F64 -> ptr R slice U8
         when exp_bits == 0x7ff.
             when mant_bits != 0.
                 when buf.len < 3. unwind ()
-                s_nan : ptr 'Constant slice U8 = "nan"
+                s_nan : str 'Constant = "nan"
                 /mem/move buf[0 ..< 3] s_nan
                 return buf[0 ..< 3]
             when neg.
                 when buf.len < 4. unwind ()
-                s_ninf : ptr 'Constant slice U8 = "-inf"
+                s_ninf : str 'Constant = "-inf"
                 /mem/move buf[0 ..< 4] s_ninf
                 return buf[0 ..< 4]
             when buf.len < 3. unwind ()
-            s_inf : ptr 'Constant slice U8 = "inf"
+            s_inf : str 'Constant = "inf"
             /mem/move buf[0 ..< 3] s_inf
             return buf[0 ..< 3]
 
         when val_in == F64 0.0.
             when neg.
                 when buf.len < 2. unwind ()
-                s_nz : ptr 'Constant slice U8 = "-0"
+                s_nz : str 'Constant = "-0"
                 /mem/move buf[0 ..< 2] s_nz
                 return buf[0 ..< 2]
             when buf.len < 1. unwind ()
@@ -468,7 +468,7 @@ public formatF64 = fun buf: ptr $R slice U8, val_in: F64 -> ptr R slice U8
         buf[0 ..< pos]
 
 ;;; formats an unsigned 64-bit integer into `buf` in lowercase base 16 and returns the written sub-slice
-public formatHex = fun buf: ptr $R slice U8, val_in: U64 -> ptr R slice U8
+public formatHex = fun buf: str $R, val_in: U64 -> str R
     with [/mem/ReadWrite R, /ctrl/Reject].
         when buf.len == 0. unwind ()
         when val_in == 0.
@@ -491,7 +491,7 @@ public formatHex = fun buf: ptr $R slice U8, val_in: U64 -> ptr R slice U8
         buf[0 ..< written]
 
 ;;; parses an unsigned hexadecimal integer (without `0x` prefix) into `U64`
-public parseHexU64 = fun s: ptr $R slice U8 -> U64
+public parseHexU64 = fun s: str $R -> U64
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         acc = local U64 0
@@ -503,7 +503,7 @@ public parseHexU64 = fun s: ptr $R slice U8 -> U64
         acc
 
 ;;; Parse an unsigned hexadecimal integer with an optional `0x` or `0X` prefix into `U64`.
-public parseHexU64Prefixed = fun s: ptr $R slice U8 -> U64
+public parseHexU64Prefixed = fun s: str $R -> U64
     with [/mem/Read R, /ctrl/Reject].
         trimmed = if s.len >= 2, s[0] == '0', s[1] == 'x' or s[1] == 'X'.
             s[2 ..< s.len]
@@ -512,7 +512,7 @@ public parseHexU64Prefixed = fun s: ptr $R slice U8 -> U64
         parseHexU64 trimmed
 
 ;;; parses a decimal floating-point number (`[+-]?digits(.digits)?([eE][+-]?digits)?`) into `F64`
-public parseF64 = fun s: ptr $R slice U8 -> F64
+public parseF64 = fun s: str $R -> F64
     with [/mem/Read R, /ctrl/Reject].
         when s.len == 0. unwind ()
         i = local USize 0

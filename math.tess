@@ -724,7 +724,7 @@ private pio4_lo : F64 = f64FromBits 0x3C81_A626_3314_5C07
 
 ;; Fractional words of `2 / pi` padded with one leading zero word and three trailing zeros
 ;; so `b = biased_exp - 1013` indexes cleanly across the full IEEE-754 `F64` exponent range.
-private two_over_pi_words : array 26 U64 = [
+private two_over_pi_words : array _ U64 = [
     0x0000_0000_0000_0000
     0xA2F9_836E_4E44_1529
     0xFC27_57D1_F534_DDC0

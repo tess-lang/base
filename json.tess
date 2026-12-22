@@ -45,7 +45,7 @@ public Token = fun R: Region -> Type.
         ;;; Lexical token kind.
         .kind: TokenKind = .eof
         ;;; Raw byte slice of the token (for `.string`, the unescaped content between quotes).
-        .raw: ptr R slice U8
+        .raw: str R
         ;;; Whether a `.string` token contains backslash escape sequences.
         .has_escapes: Bool = false
         ;;; Whether a `.number` token contains a fractional part or exponent.
@@ -60,7 +60,7 @@ private Span = struct {
 private isJsonSpace = fun c: U8 -> Bool.
     c == ' ' or c == '\t' or c == '\n' or c == '\r'
 
-private parseHex4 = fun s: ptr $R slice U8, off: USize -> U32
+private parseHex4 = fun s: str $R, off: USize -> U32
     with [/mem/Read R, /ctrl/Err].
         /ctrl/assert 'InvalidJson (off + 4 <= s.len). "truncated \\uXXXX escape"
         d0 = U32 (/str/parseHexDigit s[off + 0] orelse /ctrl/fail 'InvalidJson "invalid hex digit in \\u escape")
@@ -70,7 +70,7 @@ private parseHex4 = fun s: ptr $R slice U8, off: USize -> U32
         (d0 * 4096) + (d1 * 256) + (d2 * 16) + d3
 
 ;;; Decode JSON string escape sequences (including `\uXXXX` and UTF-16 surrogate pairs) into `out`.
-public unescapeInto = fun ROut: Region, raw: ptr $RS slice U8, out: ptr $RO (/mem/ArrayList ROut U8) -> ()
+public unescapeInto = fun ROut: Region, raw: str $RS, out: ptr $RO (/mem/ArrayList ROut U8) -> ()
     with [/mem/Read RS, /mem/ReadWrite RO, /mem/ReadWrite ROut, /mem/Alloc ROut, /ctrl/Err].
         i = local USize 0
         while i < raw.len.
@@ -115,12 +115,12 @@ public Scanner = fun R: Region -> Type.
     Tok = Token R
     newtype struct {
         ;;; Underlying UTF-8 JSON input slice.
-        .src: ptr R slice U8
+        .src: str R
         ;;; Current byte offset into `src`.
         .pos: USize = 0
     } with
         ;;; Construct a scanner positioned at the start of `src`.
-        init = fun src: ptr R slice U8 -> Self.
+        init = fun src: str R -> Self.
             { .src = src }
 
         ;;; Advance past any leading RFC 8259 whitespace bytes.
@@ -336,7 +336,7 @@ public Scanner = fun R: Region -> Type.
                             _ => /ctrl/fail 'InvalidJson "expected string key or '}' in JSON object"
 
 ;;; Construct a `Scanner R` over JSON byte slice `src`.
-public scanner = fun src: ptr $R slice U8 -> Scanner R.
+public scanner = fun src: str $R -> Scanner R.
     (Scanner R).init src
 
 ;;; Opaque handle indexing a value node inside a `Document R`.
@@ -496,7 +496,7 @@ public Document = fun R: Region -> Type.
             else /ctrl/fail 'TypeMismatch "JSON node is not a number"
 
         ;;; Return the unescaped UTF-8 string slice of node `id`, unwinding `/ctrl/Err` on type mismatch.
-        asStr = fun self: ptr $R2 Self, id: NodeId -> ptr R slice U8 with [
+        asStr = fun self: ptr $R2 Self, id: NodeId -> str R with [
             /mem/Read R2
             /mem/Read R
             /ctrl/Err
@@ -542,7 +542,7 @@ public Document = fun R: Region -> Type.
             /instr/castWrap USize n.len
 
         ;;; Return the unescaped UTF-8 key slice for an `ObjectEntry`.
-        entryKey = fun self: ptr $R2 Self, entry: ObjectEntry -> ptr R slice U8 with [
+        entryKey = fun self: ptr $R2 Self, entry: ObjectEntry -> str R with [
             /mem/Read R2
             /mem/Read R
         ].
@@ -565,7 +565,7 @@ public Document = fun R: Region -> Type.
             self.object_entries.get (s + index) catch unreachable
 
         ;;; Look up `key` in object node `obj_id` and return its value `NodeId`, or `null` if absent.
-        getField = fun self: ptr $R2 Self, obj_id: NodeId, key: ptr $RK slice U8 -> opt NodeId
+        getField = fun self: ptr $R2 Self, obj_id: NodeId, key: str $RK -> opt NodeId
             with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
                 n = self.getNode obj_id
                 /ctrl/assert 'TypeMismatch (n.kind == .object). "JSON node is not an object"
@@ -586,8 +586,8 @@ public Document = fun R: Region -> Type.
         requireField = fun
             self: ptr $R2 Self
             obj_id: NodeId
-            key: ptr $RK slice U8
-            msg: ptr 'Constant slice U8
+            key: str $RK
+            msg: str 'Constant
         -> NodeId with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
             self.getField obj_id key orelse /ctrl/fail 'MissingField msg
 
@@ -595,17 +595,17 @@ public Document = fun R: Region -> Type.
         requireStr = fun
             self: ptr $R2 Self
             obj_id: NodeId
-            key: ptr $RK slice U8
-            msg: ptr 'Constant slice U8
-        -> ptr R slice U8 with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
+            key: str $RK
+            msg: str 'Constant
+        -> str R with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
             self.asStr (self.requireField obj_id key msg)
 
         ;;; Look up required unsigned 64-bit integer field `key` in object node `obj_id`.
         requireU64 = fun
             self: ptr $R2 Self
             obj_id: NodeId
-            key: ptr $RK slice U8
-            msg: ptr 'Constant slice U8
+            key: str $RK
+            msg: str 'Constant
         -> U64 with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
             self.asU64 (self.requireField obj_id key msg)
 
@@ -613,8 +613,8 @@ public Document = fun R: Region -> Type.
         requireU32 = fun
             self: ptr $R2 Self
             obj_id: NodeId
-            key: ptr $RK slice U8
-            msg: ptr 'Constant slice U8
+            key: str $RK
+            msg: str 'Constant
         -> U32 with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
             /instr/castWrap U32 (self.requireU64 obj_id key msg)
 
@@ -622,15 +622,15 @@ public Document = fun R: Region -> Type.
         requireBool = fun
             self: ptr $R2 Self
             obj_id: NodeId
-            key: ptr $RK slice U8
-            msg: ptr 'Constant slice U8
+            key: str $RK
+            msg: str 'Constant
         -> Bool with [/mem/Read R2, /mem/Read R, /mem/Read RK, /ctrl/Err].
             self.asBool (self.requireField obj_id key msg)
 
 private pushString = fun
     R: Region
     doc: ptr $RD (Document R)
-    raw: ptr $RS slice U8
+    raw: str $RS
     has_escapes: Bool
 -> Span with [/mem/ReadWrite RD, /mem/ReadWrite R, /mem/Read RS, /mem/Alloc R, /ctrl/Err].
     start_pos = doc.strings.len ()
@@ -696,7 +696,7 @@ private ParseFrame = struct {
 }
 
 ;;; Parse a complete JSON document iteratively into a flat `Document R` allocated via ambient `/mem/Alloc R`.
-public parse = fun R: Region, src: ptr $RS slice U8 -> Document R
+public parse = fun R: Region, src: str $RS -> Document R
     with [/mem/Read RS, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         /ctrl/assert 'InvalidJson (U64 src.len <= U64 0xFFFF_FFFF). "JSON document exceeds 4 GiB limit"
         doc = local (Document R).empty
@@ -841,7 +841,7 @@ public writeUInt = fun Tag: Symbol, v: U64 -> () with [/io/Out Tag].
     /io/writeUInt Tag v
 
 ;;; Write a properly quoted and escaped JSON string to ambient `/io/Out Tag`.
-public writeString = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+public writeString = fun Tag: Symbol, s: str $R -> ()
     with [/mem/Read R, /io/Out Tag].
         /io/writeByte Tag '"'
         i = local USize 0
@@ -888,7 +888,7 @@ public writeUIntBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
         out.appendSlice s
 
 ;;; Append a quoted and escaped JSON string directly to a byte `ArrayList`.
-public writeStringBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), s: ptr $Rs slice U8 -> ()
+public writeStringBuf = fun out: ptr $Ro (/mem/ArrayList $R U8), s: str $Rs -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /mem/Read Rs, /ctrl/Err].
         /io/withArrayListOut 'Json out fun.
             writeString 'Json s

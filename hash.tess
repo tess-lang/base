@@ -25,7 +25,7 @@ public fnvMixU64 = fun h: U64, v: U64 -> U64.
     mixU64 h v
 
 ;;; Compute the 64-bit FNV-1a hash of a byte slice.
-public fnv1aBytes = fun bytes: ptr $R slice U8 -> U64 with [/mem/Read R].
+public fnv1aBytes = fun bytes: str $R -> U64 with [/mem/Read R].
     h = local fnv_offset
     i = local USize 0
     while i < bytes.len.
@@ -33,7 +33,7 @@ public fnv1aBytes = fun bytes: ptr $R slice U8 -> U64 with [/mem/Read R].
         i <- i + 1
     h
 
-private fnv1aConstStep = fun bytes: ptr 'Constant slice U8, i: USize, h: U64 -> U64.
+private fnv1aConstStep = fun bytes: str 'Constant, i: USize, h: U64 -> U64.
     if i + 4 <= bytes.len.
         h1 = fnvMixByte h bytes[i]
         h2 = fnvMixByte h1 bytes[i + 1]
@@ -46,7 +46,7 @@ private fnv1aConstStep = fun bytes: ptr 'Constant slice U8, i: USize, h: U64 -> 
         h
 
 ;;; Pure compile-time and runtime 64-bit FNV-1a hash over a `'Constant` byte slice.
-public fnv1aConst = fun bytes: ptr 'Constant slice U8 -> U64.
+public fnv1aConst = fun bytes: str 'Constant -> U64.
     fnv1aConstStep bytes 0 fnv_offset
 
 ;;; Derive a deterministic non-zero 64-bit UID from a compile-time `/comptime/SourceLoc`.
@@ -71,7 +71,7 @@ public uidWith = fun infer loc: /comptime/SourceLoc, salt: U64 -> U64.
     if h == 0. U64 1 else h
 
 ;;; Generate a deterministic non-zero 64-bit call-site UID mixed with a UTF-8 `label`.
-public uidLabel = fun infer loc: /comptime/SourceLoc, label: ptr $R slice U8 -> U64 with [/mem/Read R].
+public uidLabel = fun infer loc: /comptime/SourceLoc, label: str $R -> U64 with [/mem/Read R].
     h = mixU64 (uidFromLoc loc) (fnv1aBytes label)
     if h == 0. U64 1 else h
 
@@ -79,12 +79,12 @@ public uidLabel = fun infer loc: /comptime/SourceLoc, label: ptr $R slice U8 -> 
 public fnv1aValue = fun v: $T -> U64.
     :'H do
         loc = local v
-        sl: ptr 'H slice U8 = /unsafe/eraseAction do
+        sl: str 'H = /unsafe/eraseAction do
             p: ptr 'H buffer U8 = /refl/bitCast @loc
             p[0 ..< /refl/sizeOf T]
         fnv1aBytes sl
 
-private strBytesEql = fun a: ptr $R slice U8, b: ptr R slice U8 -> Bool with [/mem/Read R].
+private strBytesEql = fun a: str $R, b: str R -> Bool with [/mem/Read R].
     when a.len != b.len. return false
     i = local USize 0
     while i < a.len.
@@ -127,7 +127,7 @@ with
         hash = fun self. fnvMixU64 fnv_offset (/instr/castWrap U64 self)
     instance Hash Bool.
         hash = fun self. fnvMixByte fnv_offset (if self. U8 1 else U8 0)
-    instance Hash (ptr $R slice U8).
+    instance Hash str $R.
         Effects = [/mem/Read R]
         hash = fun self. fnv1aBytes self
         eql = fun a, b. strBytesEql a b
@@ -201,7 +201,7 @@ public Sha256Digest = array 32 U8
 ;;; 64-byte lowercase hexadecimal SHA-256 digest string (`array 64 U8`).
 public Sha256Hex = array 64 U8
 
-private sha256_k : array 64 U32 = [
+private sha256_k : array _ U32 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
     0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
@@ -222,7 +222,7 @@ private shaHexChar = fun nib: U8 -> U8.
     if nib < 10. U8 '0' + nib
     else U8 'a' + (nib - 10)
 
-private shaCompressBlock = fun state: ptr $Rs (array 8 U32), block: ptr $Rb slice U8 -> ()
+private shaCompressBlock = fun state: ptr $Rs array 8 U32, block: str $Rb -> ()
     with [/mem/ReadWrite Rs, /mem/Read Rb].
         when block.len < 64. return
         w = local (array 64 U32) ([U32 0] ** 64)
@@ -308,7 +308,7 @@ public Sha256 = newtype struct {
             self.buf_len <- 0
 
     ;;; Absorb all bytes from `data` into the SHA-256 state.
-    update = fun self: ptr $R Self, data: ptr $Rd slice U8 -> ()
+    update = fun self: ptr $R Self, data: str $Rd -> ()
         with [/mem/ReadWrite R, /mem/Read Rd].
             when data.len == 0. return
             self.total_bytes <- self.total_bytes + U64 data.len
@@ -349,13 +349,13 @@ public Sha256 = newtype struct {
         self.updateByte (/instr/castWrap U8 ((v bshr 24) band 0xff))
 
     ;;; Absorb a length-prefixed byte slice field (`u32le(len) || data`) to prevent boundary collisions.
-    updateField = fun self: ptr $R Self, data: ptr $Rd slice U8 -> ()
+    updateField = fun self: ptr $R Self, data: str $Rd -> ()
         with [/mem/ReadWrite R, /mem/Read Rd].
             self.updateU32Le (/instr/castWrap U32 data.len)
             self.update data
 
     ;;; Absorb an optional length-prefixed byte slice field (tagged with `1` for present or `0` for `null`).
-    updateOptField = fun self: ptr $R Self, opt_data: opt ptr $Rd slice U8 -> ()
+    updateOptField = fun self: ptr $R Self, opt_data: opt str $Rd -> ()
         with [/mem/ReadWrite R, /mem/Read Rd].
             match opt_data.
                 val d => do
@@ -413,13 +413,13 @@ public Sha256 = newtype struct {
         hex
 
 ;;; Compute the 64-byte lowercase hexadecimal SHA-256 digest of a byte slice.
-public sha256Hex = fun data: ptr $Rd slice U8 -> Sha256Hex with [/mem/Read Rd].
+public sha256Hex = fun data: str $Rd -> Sha256Hex with [/mem/Read Rd].
     h = local Sha256.init ()
     h.update data
     h.finalHex ()
 
 ;;; Compute the 32-byte raw SHA-256 digest of a byte slice.
-public sha256Bytes = fun data: ptr $Rd slice U8 -> Sha256Digest with [/mem/Read Rd].
+public sha256Bytes = fun data: str $Rd -> Sha256Digest with [/mem/Read Rd].
     h = local Sha256.init ()
     h.update data
     h.final ()

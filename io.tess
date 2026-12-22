@@ -44,7 +44,7 @@ public Out = effect Tag: Symbol.
     writeChunk : fun chunk: Chunk -> ()
 
 ;;; Write a byte slice from any region `R` to ambient `Out Tag`.
-public write = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+public write = fun Tag: Symbol, s: str $R -> ()
     with [/mem/Read R, Out Tag].
         pos = local USize 0
         while pos < s.len.
@@ -64,7 +64,7 @@ public writeByte = fun Tag: Symbol, b: U8 -> ()
         (Out Tag).writeChunk ch
 
 ;;; Write a byte slice followed by `\n` to ambient `Out Tag`.
-public writeLine = fun Tag: Symbol, s: ptr $R slice U8 -> ()
+public writeLine = fun Tag: Symbol, s: str $R -> ()
     with [/mem/Read R, Out Tag].
         write Tag s
         write Tag "\n"
@@ -114,7 +114,7 @@ public writeSpaces = fun Tag: Symbol, count: USize -> ()
         writeRepeat Tag ' ' count
 
 ;;; Read bytes from ambient `In Tag` into a slice in any region `R`.
-public read = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
+public read = fun Tag: Symbol, dst: str $R -> USize
     with [/mem/Write R, In Tag].
         when dst.len == 0. return 0
         want = /instr/castWrap U8 (/math/min dst.len 64)
@@ -125,7 +125,7 @@ public read = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
         n
 
 ;;; Read until `dst` is full or ambient `In Tag` reaches EOF; returns total bytes read.
-public readAll = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
+public readAll = fun Tag: Symbol, dst: str $R -> USize
     with [/mem/Write R, In Tag].
         total = local USize 0
         while total < dst.len.
@@ -135,7 +135,7 @@ public readAll = fun Tag: Symbol, dst: ptr $R slice U8 -> USize
         total
 
 ;;; Read exactly `dst.len` bytes from ambient `In Tag`, unwinding `/ctrl/Reject` on premature EOF.
-public readNoEof = fun Tag: Symbol, dst: ptr $R slice U8 -> ()
+public readNoEof = fun Tag: Symbol, dst: str $R -> ()
     with [/mem/Write R, /ctrl/Reject, In Tag].
         when readAll Tag dst < dst.len. unwind ()
 
@@ -146,7 +146,7 @@ public readByte = fun Tag: Symbol -> opt U8
         if ch.len == 0. null else ch.data[0]
 
 ;;; Drain ambient `In Tag` to EOF into a newly allocated slice in region `R` via `/mem/Alloc R`.
-public readAllAlloc = fun R: Region, Tag: Symbol -> ptr R slice U8
+public readAllAlloc = fun R: Region, Tag: Symbol -> str R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, In Tag].
         out = local (/mem/ArrayList R U8).empty
         defer out.deinit ()
@@ -231,10 +231,10 @@ with
         format = fun self. fmtF64 (self.toFloat ())
     instance Format F128.
         format = fun self. fmtF64 (/refl/convert F64 self)
-    instance Format (ptr $R slice U8).
+    instance Format str $R.
         Effects = [/mem/Read R]
         format = fun self. write 'Fmt self
-    instance Format (opt $T) with [Format T].
+    instance Format opt $T with [Format T].
         Effects = (Format T).Effects
         format = fun self.
             match self.
@@ -319,13 +319,13 @@ public printlnVal = fun Tag: Symbol, v: (T: impl Format) -> ()
 ;;; Direct host standard output stream handle.
 public Stdout = newtype () with
     ;;; Write `bytes` directly to host `stdout` and return `bytes.len`.
-    write = fun self: Self, bytes: ptr $R slice U8 -> USize
+    write = fun self: Self, bytes: str $R -> USize
         with [/mem/Read R, /host/Interop].
             host_stdout_write bytes.ptr bytes.len
             bytes.len
 
     ;;; Write all bytes in `bytes` directly to host `stdout`.
-    writeAll = fun self: Self, bytes: ptr $R slice U8 -> ()
+    writeAll = fun self: Self, bytes: str $R -> ()
         with [/mem/Read R, /host/Interop].
             host_stdout_write bytes.ptr bytes.len
 
@@ -359,11 +359,11 @@ public Stdout = newtype () with
         self.writeAll out
 
     ;;; Write byte slice `s` directly to host `stdout`.
-    print = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    print = fun self: Self, s: str $R -> () with [/mem/Read R, /host/Interop].
         self.writeAll s
 
     ;;; Write byte slice `s` followed by `\n` directly to host `stdout`.
-    println = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    println = fun self: Self, s: str $R -> () with [/mem/Read R, /host/Interop].
         self.writeAll s
         self.writeAll "\n"
 
@@ -391,13 +391,13 @@ public Stdout = newtype () with
 ;;; Direct host standard error stream handle.
 public Stderr = newtype () with
     ;;; Write `bytes` directly to host `stderr` and return `bytes.len`.
-    write = fun self: Self, bytes: ptr $R slice U8 -> USize
+    write = fun self: Self, bytes: str $R -> USize
         with [/mem/Read R, /host/Interop].
             host_stderr_write bytes.ptr bytes.len
             bytes.len
 
     ;;; Write all bytes in `bytes` directly to host `stderr`.
-    writeAll = fun self: Self, bytes: ptr $R slice U8 -> ()
+    writeAll = fun self: Self, bytes: str $R -> ()
         with [/mem/Read R, /host/Interop].
             host_stderr_write bytes.ptr bytes.len
 
@@ -431,11 +431,11 @@ public Stderr = newtype () with
         self.writeAll out
 
     ;;; Write byte slice `s` directly to host `stderr`.
-    print = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    print = fun self: Self, s: str $R -> () with [/mem/Read R, /host/Interop].
         self.writeAll s
 
     ;;; Write byte slice `s` followed by `\n` directly to host `stderr`.
-    println = fun self: Self, s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+    println = fun self: Self, s: str $R -> () with [/mem/Read R, /host/Interop].
         self.writeAll s
         self.writeAll "\n"
 
@@ -463,12 +463,12 @@ public Stderr = newtype () with
 ;;; Direct host standard input stream handle.
 public Stdin = newtype () with
     ;;; Read up to `buf.len` bytes directly from host `stdin` and return the count read.
-    read = fun self: Self, buf: ptr $R slice U8 -> USize
+    read = fun self: Self, buf: str $R -> USize
         with [/mem/ReadWrite R, /host/Interop].
             /host/stdinRead buf
 
     ;;; Read repeatedly from host `stdin` until `buf` is full or EOF, returning total bytes read.
-    readAll = fun self: Self, buf: ptr $R slice U8 -> USize
+    readAll = fun self: Self, buf: str $R -> USize
         with [/mem/ReadWrite R, /host/Interop].
             total = local USize 0
             while total < buf.len.
@@ -502,11 +502,11 @@ public stderr : Stderr = Stderr ()
 public stdin : Stdin = Stdin ()
 
 ;;; Write a byte slice directly to host `stdout`.
-public print = fun s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+public print = fun s: str $R -> () with [/mem/Read R, /host/Interop].
     stdout.writeAll s
 
 ;;; Write a byte slice followed by `\n` directly to host `stdout`.
-public println = fun s: ptr $R slice U8 -> () with [/mem/Read R, /host/Interop].
+public println = fun s: str $R -> () with [/mem/Read R, /host/Interop].
     stdout.println s
 
 ;;; Discharge `Out Tag` to direct host `stdout`.
@@ -528,12 +528,12 @@ public withStdin = fun Tag: Symbol, body: fun -> $O with [In Tag, ...$Rest] -> O
 public FixedBufferStream = fun RBuf: Region -> Type.
     newtype struct {
         ;;; Backing fixed-capacity byte slice in region `RBuf`.
-        .buffer: ptr RBuf slice U8
+        .buffer: str RBuf
         ;;; Current read/write byte cursor offset within `.buffer`.
         .pos: USize = 0
     } with
         ;;; Construct a `FixedBufferStream` positioned at offset 0 of `buf`.
-        init = fun buf: ptr RBuf slice U8 -> Self.
+        init = fun buf: str RBuf -> Self.
             { .buffer = buf }
 
         ;;; Reset the stream cursor back to offset 0.
@@ -541,11 +541,11 @@ public FixedBufferStream = fun RBuf: Region -> Type.
             self.pos <- 0
 
         ;;; Return the prefix slice of bytes written so far (`buffer[0 ..< pos]`).
-        getWritten = fun self: ptr $R2 Self -> ptr RBuf slice U8 with [/mem/Read R2].
+        getWritten = fun self: ptr $R2 Self -> str RBuf with [/mem/Read R2].
             self.buffer[0 ..< self.pos]
 
         ;;; Copy as many bytes from `bytes` as fit in the remaining buffer, returning the count written.
-        write = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> USize
+        write = fun self: ptr $R2 Self, bytes: str $Rs -> USize
             with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs].
                 avail = self.buffer.len - self.pos
                 n = /math/min avail bytes.len
@@ -555,12 +555,12 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                 n
 
         ;;; Write bytes from `bytes` up to remaining buffer capacity, silently truncating on overflow.
-        writeAll = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+        writeAll = fun self: ptr $R2 Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs].
                 _ = self.write bytes
 
         ;;; Write all bytes from `bytes`, failing with `'WriteZero` if the buffer fills before completion.
-        writeAllChecked = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+        writeAllChecked = fun self: ptr $R2 Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs, /ctrl/Err].
                 written = local USize 0
                 while written < bytes.len.
@@ -575,7 +575,7 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                 _ = self.write arr[0 ..< 1]
 
         ;;; Read up to `out_buf.len` unread bytes from the buffer and return the count read.
-        read = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+        read = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro].
                 avail = self.buffer.len - self.pos
                 n = /math/min avail out_buf.len
@@ -585,12 +585,12 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                 n
 
         ;;; Read unread bytes into `out_buf` until full or buffer end, returning total bytes read.
-        readAll = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+        readAll = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro].
                 self.read out_buf
 
         ;;; Read exactly `out_buf.len` bytes from the buffer, unwinding `/ctrl/Reject` on premature end.
-        readNoEof = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> ()
+        readNoEof = fun self: ptr $R2 Self, out_buf: str $Ro -> ()
             with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro, /ctrl/Reject].
                 when self.read out_buf < out_buf.len. unwind ()
 
@@ -628,13 +628,13 @@ public FixedBufferStream = fun RBuf: Region -> Type.
                         ch
 
 ;;; Construct a `FixedBufferStream RBuf` over caller-provided slice `buf`.
-public fixedBufferStream = fun buf: ptr $RBuf slice U8 -> FixedBufferStream RBuf.
+public fixedBufferStream = fun buf: str $RBuf -> FixedBufferStream RBuf.
     (FixedBufferStream RBuf).init buf
 
 ;;; Discharge `In Tag` from an immutable byte slice `src`.
 public withSliceIn = fun
     Tag: Symbol
-    src: ptr $Rs slice U8
+    src: str $Rs
     body: fun -> $O with [In Tag, ...$Rest]
 -> O with [/mem/Read Rs, ...Rest].
     fbs = local fixedBufferStream src
@@ -651,7 +651,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
             { .list = list }
 
         ;;; Append `bytes` to the underlying list and return `bytes.len`.
-        write = fun self: Self, bytes: ptr $Rs slice U8 -> USize
+        write = fun self: Self, bytes: str $Rs -> USize
             with [
                 /mem/Read Rs
                 /mem/ReadWrite RPtr
@@ -663,7 +663,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
                 bytes.len
 
         ;;; Append all bytes in `bytes` to the underlying list.
-        writeAll = fun self: Self, bytes: ptr $Rs slice U8 -> ()
+        writeAll = fun self: Self, bytes: str $Rs -> ()
             with [
                 /mem/Read Rs
                 /mem/ReadWrite RPtr
@@ -720,7 +720,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
                 self.writeRepeat ' ' count
 
         ;;; Append byte slice `s` to the underlying list.
-        print = fun self: Self, s: ptr $Rs slice U8 -> ()
+        print = fun self: Self, s: str $Rs -> ()
             with [
                 /mem/Read Rs
                 /mem/ReadWrite RPtr
@@ -731,7 +731,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
                 self.list.appendSlice s
 
         ;;; Append byte slice `s` followed by `\n` to the underlying list.
-        println = fun self: Self, s: ptr $Rs slice U8 -> ()
+        println = fun self: Self, s: str $Rs -> ()
             with [
                 /mem/Read Rs
                 /mem/ReadWrite RPtr
@@ -788,7 +788,7 @@ public withArrayListOut = fun
     (arrayListWriter list).runOut Tag body
 
 ;;; Format any `Format` value into a newly allocated byte slice in region `R` via ambient `/mem/Alloc R`.
-public toStringAlloc = fun R: Region, v: (T: impl Format) -> ptr R slice U8
+public toStringAlloc = fun R: Region, v: (T: impl Format) -> str R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...(Format T).Effects].
         out = local (/mem/ArrayList R U8).empty
         defer out.deinit ()
@@ -806,12 +806,12 @@ private readAmbient = read
 public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
     newtype struct {
         ;;; Caller-supplied scratch slice holding buffered output bytes.
-        .buf: ptr RBuf slice U8
+        .buf: str RBuf
         ;;; Number of unflushed bytes currently stored in `.buf`.
         .pos: USize = 0
     } with
         ;;; Construct a `BufWriter` backed by scratch slice `buf`.
-        init = fun buf: ptr RBuf slice U8 -> Self.
+        init = fun buf: str RBuf -> Self.
             { .buf = buf }
 
         ;;; Return the number of unflushed bytes currently buffered.
@@ -826,7 +826,7 @@ public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
                     self.pos <- 0
 
         ;;; Write all bytes in `bytes` through the buffer, flushing to ambient `Out Tag` as needed.
-        writeAll = fun self: ptr $R2 Self, bytes: ptr $Rs slice U8 -> ()
+        writeAll = fun self: ptr $R2 Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Read Rs, Out Tag].
                 when bytes.len == 0. return
                 when self.buf.len == 0.
@@ -858,21 +858,21 @@ public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
                             self.writeAll c.data[0 ..< n]
 
 ;;; Construct a `BufWriter` flushing to `Out Tag` with scratch buffer `buf`.
-public bufWriter = fun Tag: Symbol, buf: ptr $RBuf slice U8 -> BufWriter RBuf Tag.
+public bufWriter = fun Tag: Symbol, buf: str $RBuf -> BufWriter RBuf Tag.
     (BufWriter RBuf Tag).init buf
 
 ;;; Buffered input adapter filling from ambient `In Tag` into a caller-provided slice `ptr RBuf slice U8`.
 public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
     newtype struct {
         ;;; Caller-supplied scratch slice holding prefetched input bytes.
-        .buf: ptr RBuf slice U8
+        .buf: str RBuf
         ;;; Index of the first unread byte in `.buf`.
         .start: USize = 0
         ;;; Exclusive end index of valid buffered bytes in `.buf`.
         .end: USize = 0
     } with
         ;;; Construct a `BufReader` backed by scratch slice `buf`.
-        init = fun buf: ptr RBuf slice U8 -> Self.
+        init = fun buf: str RBuf -> Self.
             { .buf = buf }
 
         ;;; Return the number of unread bytes currently buffered.
@@ -889,7 +889,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 n
 
         ;;; Read up to `out_buf.len` bytes from the buffer or underlying `In Tag`, returning the count read.
-        read = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+        read = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
                 when out_buf.len == 0. return 0
                 when self.start < self.end.
@@ -907,7 +907,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 n
 
         ;;; Read repeatedly into `out_buf` until full or EOF, returning total bytes read.
-        readAll = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> USize
+        readAll = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
                 total = local USize 0
                 while total < out_buf.len.
@@ -917,7 +917,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 total
 
         ;;; Read exactly `out_buf.len` bytes, unwinding `/ctrl/Reject` on premature EOF.
-        readNoEof = fun self: ptr $R2 Self, out_buf: ptr $Ro slice U8 -> ()
+        readNoEof = fun self: ptr $R2 Self, out_buf: str $Ro -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, /ctrl/Reject, In Tag].
                 when self.readAll out_buf < out_buf.len. unwind ()
 
@@ -929,7 +929,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
 
         ;;; Read one line (up to `\n`, stripping trailing `\n` and `\r\n`) into `dst`;
         ;;; returns `null` at clean EOF, or unwinds `/ctrl/Reject` if the line exceeds `dst.len`.
-        readLine = fun self: ptr $R2 Self, dst: ptr $RDst slice U8 -> opt ptr RDst slice U8
+        readLine = fun self: ptr $R2 Self, dst: str $RDst -> opt str RDst
             with [
                 /mem/ReadWrite R2
                 /mem/ReadWrite RBuf
@@ -984,7 +984,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                         ch
 
 ;;; Construct a `BufReader` reading from `In Tag` with scratch buffer `buf`.
-public bufReader = fun Tag: Symbol, buf: ptr $RBuf slice U8 -> BufReader RBuf Tag.
+public bufReader = fun Tag: Symbol, buf: str $RBuf -> BufReader RBuf Tag.
     (BufReader RBuf Tag).init buf
 
 ;;; Host handler discharging `Out 'Stdout` into direct host `stdout`.

@@ -7,11 +7,11 @@ public Err = /ctrl/Unwind /ctrl/Error
 public Failure : Row = [Err, /ctrl/Reject]
 
 ;;; Unconditionally unwind with `/ctrl/Error{ .tag = tag, .msg = msg }`.
-public fail = fun erase tag: Symbol, msg: ptr 'Constant slice U8 -> Never with [Err].
+public fail = fun erase tag: Symbol, msg: str 'Constant -> Never with [Err].
     unwind /ctrl/Error{ .tag = tag, .msg = msg }
 
 ;;; Unwind with `/ctrl/Error{ .tag = tag, .msg = msg }` if `cond` is `false`.
-public assert = fun erase tag: Symbol, cond: Bool, msg: ptr 'Constant slice U8 -> () with [Err].
+public assert = fun erase tag: Symbol, cond: Bool, msg: str 'Constant -> () with [Err].
     unless cond. fail tag msg
 
 ;;; Tagged union wrapping either `.okay: T` or `.error: E`.

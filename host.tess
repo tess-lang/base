@@ -76,7 +76,7 @@ private host_env_get =
         fun
             key_ptr: ptr $R buffer U8
             key_len: USize
-            out_ptr: ptr $R2 (opt ptr 'Constant buffer U8)
+            out_ptr: ptr $R2 opt ptr 'Constant buffer U8
             out_len: ptr $R3 USize
         -> I32
         with [/mem/Read R, /mem/Write R2, /mem/Write R3, /host/Interop]
@@ -86,7 +86,7 @@ private host_fs_read_file =
         fun
             path_ptr: ptr $R buffer U8
             path_len: USize
-            out_ptr: ptr $R2 (opt ptr 'Constant buffer U8)
+            out_ptr: ptr $R2 opt ptr 'Constant buffer U8
             out_len: ptr $R3 USize
         -> I32
         with [/mem/Read R, /mem/Write R2, /mem/Write R3, /host/Interop]
@@ -149,7 +149,7 @@ private host_dl_error =
         with [/mem/Write R, /mem/Write R2, /host/Interop]
 
 ;;; Read up to `buf.len` bytes from host stdin; return bytes read (`0` on EOF).
-public stdinRead = fun buf: ptr $R slice U8 -> USize with [/mem/ReadWrite R, /host/Interop].
+public stdinRead = fun buf: str $R -> USize with [/mem/ReadWrite R, /host/Interop].
     host_stdin_read buf.ptr buf.len
 
 ;;; Return the number of CLI passthrough arguments supplied after `--`.
@@ -157,14 +157,14 @@ public argsCount = fun -> USize with [/host/Interop].
     host_args_count ()
 
 ;;; Return the `idx`-th CLI passthrough argument (empty slice if out of bounds).
-public arg = fun idx: USize -> ptr 'Constant slice U8 with [/host/Interop].
+public arg = fun idx: USize -> str 'Constant with [/host/Interop].
     out_len = local USize 0
     match host_args_get idx @out_len.
         val bp => /unsafe/eraseAction bp[0 ..< out_len]
         null => /mem/emptySlice 'Constant U8
 
 ;;; Return the raw `argv[0]` executable invocation name.
-public argv0 = fun -> ptr 'Constant slice U8 with [/host/Interop].
+public argv0 = fun -> str 'Constant with [/host/Interop].
     out_len = local USize 0
     match host_argv0 @out_len.
         val bp => /unsafe/eraseAction bp[0 ..< out_len]
@@ -249,7 +249,7 @@ public sleepMs = fun ms: U64 -> () with [/host/Interop].
 public isTty = fun fd: I32 -> Bool with [/host/Interop].
     host_isatty fd
 
-private rawEnvSlice = fun key: ptr 'Constant slice U8 -> opt ptr 'Constant slice U8 with [/host/Interop].
+private rawEnvSlice = fun key: str 'Constant -> opt str 'Constant with [/host/Interop].
     out_ptr = local (opt ptr 'Constant buffer U8) null
     out_len = local USize 0
     rc = host_env_get key.ptr key.len @out_ptr @out_len
@@ -258,7 +258,7 @@ private rawEnvSlice = fun key: ptr 'Constant slice U8 -> opt ptr 'Constant slice
         val bp => /unsafe/eraseAction bp[0 ..< out_len]
         null => /mem/emptySlice 'Constant U8
 
-private envFlagEq1 = fun key: ptr 'Constant slice U8 -> Bool with [/host/Interop].
+private envFlagEq1 = fun key: str 'Constant -> Bool with [/host/Interop].
     match rawEnvSlice key.
         val v => v.len == 1 and v[0] == '1'
         null => false
@@ -270,8 +270,8 @@ private sbActive = fun -> Bool with [/host/Interop].
     envFlagEq1 "TESS_SANDBOX_MODE"
 
 private sbNormPath = fun
-    raw_in: ptr $Rr slice U8
-    out_buf: ptr $Ro slice U8
+    raw_in: str $Rr
+    out_buf: str $Ro
 -> opt USize with [/mem/Read Rr, /mem/ReadWrite Ro, /host/Interop].
     when raw_in.len == 0 or raw_in.len > 4096 or out_buf.len < 4096. return null
     ;; Fast path: direct canonical resolution for existing paths.
@@ -398,7 +398,7 @@ private sbNormPath = fun
 
     null
 
-private sbPathAllowed = fun path: ptr $Rp slice U8, allow_list: ptr 'Constant slice U8 -> Bool
+private sbPathAllowed = fun path: str $Rp, allow_list: str 'Constant -> Bool
     with [/mem/Read Rp, /host/Interop].
         when path.len == 0 or allow_list.len == 0. return false
         np_buf = local [U8 0] ** 4096
@@ -423,7 +423,7 @@ private sbPathAllowed = fun path: ptr $Rp slice U8, allow_list: ptr 'Constant sl
         false
 
 ;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading `path`.
-public sandboxCanRead = fun path: ptr $Rp slice U8 -> Bool with [/mem/Read Rp, /host/Interop].
+public sandboxCanRead = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
     unless sbActive (). return true
     when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_READ_ALL". return true
     match rawEnvSlice "TESS_ALLOW_READ_PATHS".
@@ -431,7 +431,7 @@ public sandboxCanRead = fun path: ptr $Rp slice U8 -> Bool with [/mem/Read Rp, /
         null => false
 
 ;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits writing `path`.
-public sandboxCanWrite = fun path: ptr $Rp slice U8 -> Bool with [/mem/Read Rp, /host/Interop].
+public sandboxCanWrite = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
     unless sbActive (). return true
     when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_WRITE_ALL". return true
     match rawEnvSlice "TESS_ALLOW_WRITE_PATHS".
@@ -439,7 +439,7 @@ public sandboxCanWrite = fun path: ptr $Rp slice U8 -> Bool with [/mem/Read Rp, 
         null => false
 
 ;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading environment variable `key`.
-public sandboxCanEnv = fun key: ptr $Rk slice U8 -> Bool with [/mem/Read Rk, /host/Interop].
+public sandboxCanEnv = fun key: str $Rk -> Bool with [/mem/Read Rk, /host/Interop].
     unless sbActive (). return true
     when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_ENV_ALL". return true
     when key.len == 0. return false
@@ -460,7 +460,7 @@ public sandboxCanRun = fun -> Bool with [/host/Interop].
 
 ;;; Read an environment variable (requires `--allow-env` when sandboxed).
 ;;; Unwinds `/ctrl/Error` (`'NotFound` or `'PermissionDenied`).
-public envGet = fun key: ptr $R slice U8 -> ptr 'Constant slice U8 with [
+public envGet = fun key: str $R -> str 'Constant with [
     /mem/Read R
     /host/Interop
     /ctrl/Err
@@ -479,7 +479,7 @@ public envGet = fun key: ptr $R slice U8 -> ptr 'Constant slice U8 with [
 
 ;;; Read a file's contents (requires `--allow-read` when sandboxed).
 ;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
-public readFile = fun path: ptr $R slice U8 -> ptr 'Constant slice U8 with [
+public readFile = fun path: str $R -> str 'Constant with [
     /mem/Read R
     /host/Interop
     /ctrl/Err
@@ -498,7 +498,7 @@ public readFile = fun path: ptr $R slice U8 -> ptr 'Constant slice U8 with [
 
 ;;; Write bytes to a file (requires `--allow-write` when sandboxed).
 ;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
-public writeFile = fun path: ptr $R1 slice U8, data: ptr $R2 slice U8 -> () with [
+public writeFile = fun path: str $R1, data: str $R2 -> () with [
     /mem/Read R1
     /mem/Read R2
     /host/Interop
@@ -524,12 +524,12 @@ public DynLibHandle = opt ptr 'C Opaque
 
 ;;; Load a native shared library at `path` via `dlopen` (POSIX) or `LoadLibraryA` (Windows).
 ;;; Returns `null` if sandbox permissions deny reading `path` or if loading fails (inspect `dlError`).
-public dlOpen = fun path: ptr $R slice U8 -> DynLibHandle with [/mem/Read R, /host/Interop].
+public dlOpen = fun path: str $R -> DynLibHandle with [/mem/Read R, /host/Interop].
     when path.len == 0 or not sandboxCanRead path. return null
     host_dl_open path.ptr path.len
 
 ;;; Resolve exported symbol `symbol` from a loaded dynamic library handle, or return `null`.
-public dlSym = fun handle: DynLibHandle, symbol: ptr $R slice U8 -> opt ptr 'C Opaque
+public dlSym = fun handle: DynLibHandle, symbol: str $R -> opt ptr 'C Opaque
     with [/mem/Read R, /host/Interop].
         when handle == null or symbol.len == 0. return null
         host_dl_sym handle symbol.ptr symbol.len
@@ -540,7 +540,7 @@ public dlClose = fun handle: DynLibHandle -> Bool with [/host/Interop].
     host_dl_close handle == 0
 
 ;;; Copy the most recent thread-local dynamic-loader error message into `dst`, returning bytes written.
-public dlError = fun dst: ptr $R slice U8 -> USize with [/mem/Write R, /host/Interop].
+public dlError = fun dst: str $R -> USize with [/mem/Write R, /host/Interop].
     when dst.len == 0. return 0
     out_len = local USize 0
     _ = host_dl_error dst.ptr dst.len @out_len

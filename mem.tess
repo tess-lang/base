@@ -99,17 +99,17 @@ public isAligned = fun addr_val: USize, alignment: USize -> Bool.
     addr_val % alignment == 0
 
 ;;; View a typed pointer `ptr R T` as a raw byte slice `ptr R slice U8`.
-public asBytes = fun p: ptr $R $T -> ptr R slice U8 with [/unsafe/Transmute].
+public asBytes = fun p: ptr $R $T -> str R with [/unsafe/Transmute].
     buf: ptr R buffer U8 = /refl/bitCast p
     buf[0 ..< /refl/sizeOf T]
 
 ;;; View a typed slice `ptr R slice T` as a raw byte slice `ptr R slice U8`.
-public sliceAsBytes = fun s: ptr $R slice $T -> ptr R slice U8 with [/unsafe/Transmute].
+public sliceAsBytes = fun s: ptr $R slice $T -> str R with [/unsafe/Transmute].
     buf: ptr R buffer U8 = /refl/bitCast s.ptr
     buf[0 ..< s.len * /refl/sizeOf T]
 
 ;;; Copy `/refl/sizeOf T` raw bytes from `src` into `dst`.
-public copyFromBytes = fun dst: ptr $Rd $T, src: ptr $Rs slice U8 -> ()
+public copyFromBytes = fun dst: ptr $Rd $T, src: str $Rs -> ()
     with [/mem/Write Rd, /mem/Read Rs, /ctrl/Err, /unsafe/Transmute].
         sz = /refl/sizeOf T
         /ctrl/assert 'InvalidArgument (src.len >= sz). "source byte slice smaller than target type"
@@ -265,7 +265,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
             self.buffer[index] <- item
 
         ;;; Return a slice over the initialized elements `buffer[0 ..< count]`.
-        \slice = fun self: ptr $R Self -> ptr R (slice T) with [/mem/Read R].
+        \slice = fun self: ptr $R Self -> ptr R slice T with [/mem/Read R].
             self.buffer[0 ..< self.count]
 
         instance /ops/Index (ptr $R Self) U32.
@@ -446,18 +446,18 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
 
         ;;; Return a slice over all currently stored elements, unwinding `/ctrl/Reject` if unmapped.
         \slice =
-            fun self: ptr $R2 Self -> ptr R (slice T)
+            fun self: ptr $R2 Self -> ptr R slice T
             with [/mem/Read R2, /ctrl/Reject].
                 self.get (0 ..< self.count)
 
 ;;; Ambient tail-resumptive heap allocation effect targeting region `R`.
 public Alloc = effect R: Region.
     ;;; Allocate `byte_len` bytes aligned to `alignment`, returning `null` on failure.
-    allocRaw : fun byte_len: USize, alignment: USize -> opt ptr R slice U8
+    allocRaw : fun byte_len: USize, alignment: USize -> opt str R
     ;;; Attempt to resize `buf` in place to `new_len` bytes, returning `true` on success.
-    resizeRaw : fun buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool
+    resizeRaw : fun buf: str R, alignment: USize, new_len: USize -> Bool
     ;;; Release a byte slice previously returned by `allocRaw`.
-    freeRaw : fun buf: ptr R slice U8, alignment: USize -> ()
+    freeRaw : fun buf: str R, alignment: USize -> ()
 
 ;;; Allocate a slice of `count` elements of `T` in region `R` via the ambient `/mem/Alloc R` effect.
 public alloc = fun R: Region, erase T: Type, count: USize -> ptr R slice T
@@ -529,12 +529,12 @@ public realloc = fun old: ptr $R slice $T, new_count: USize -> ptr R slice T
 public FixedBufferAllocator = fun RBuf: Region -> Type.
     newtype struct {
         ;;; Caller-provided backing byte slice.
-        .buffer: ptr RBuf slice U8
+        .buffer: str RBuf
         ;;; Current bump allocation offset in bytes.
         .offset: USize = 0
     } with
         ;;; Construct a bump allocator backed by `buf`.
-        init = fun buf: ptr RBuf slice U8 -> Self.
+        init = fun buf: str RBuf -> Self.
             { .buffer = buf }
 
         ;;; Reset the bump offset to zero, reclaiming all allocations in `buffer`.
@@ -550,7 +550,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
             self.offset <- mark
 
         ;;; Bump-allocate `byte_len` bytes aligned to `alignment`, returning `null` if insufficient space.
-        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt ptr RBuf slice U8
+        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str RBuf
             with [/mem/ReadWrite R2].
                 al: USize = if alignment == 0. 1 else alignment
                 when al band (al - 1) != 0. return null
@@ -565,7 +565,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                 self.buffer[start ..< end]
 
         ;;; Resize `buf` in place when it is the most recent allocation or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: ptr RBuf slice U8, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str RBuf, alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -578,7 +578,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the buffer.
-        freeRaw = fun self: ptr $R2 Self, buf: ptr RBuf slice U8, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str RBuf, alignment: USize -> ()
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -594,7 +594,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                     (Alloc RBuf).freeRaw b al => self.freeRaw b al
 
 ;;; Construct a `FixedBufferAllocator RBuf` over caller-provided byte slice `buf`.
-public fixedBufferAllocator = fun buf: ptr $RBuf slice U8 -> FixedBufferAllocator RBuf.
+public fixedBufferAllocator = fun buf: str $RBuf -> FixedBufferAllocator RBuf.
     (FixedBufferAllocator RBuf).init buf
 
 ;;; Virtual-memory backed bump arena mapped into region `R`.
@@ -663,7 +663,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                     /ctrl/Unwind _ => false
 
         ;;; Bump-allocate `byte_len` bytes aligned to `alignment`, committing pages as needed.
-        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt ptr R slice U8
+        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str R
             with [/mem/ReadWrite R2].
                 al: USize = if alignment == 0. 1 else alignment
                 start = alignForward self.count al
@@ -678,7 +678,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 null
 
         ;;; Resize `buf` in place when it is the top allocation or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2].
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
@@ -693,7 +693,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the arena.
-        freeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
             with [/mem/ReadWrite R2].
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
@@ -740,7 +740,7 @@ public ArenaAllocator = fun R: Region -> Type.
                 cur = local self.head
                 while cur is val h.
                     next = h.next
-                    slab_sl: ptr R slice U8 = /unsafe/eraseAction do
+                    slab_sl: str R = /unsafe/eraseAction do
                         slab_bytes: ptr R buffer U8 = /refl/bitCast h
                         slab_bytes[0 ..< h.total_size]
                     (Alloc R).freeRaw slab_sl hdr_align
@@ -754,7 +754,7 @@ public ArenaAllocator = fun R: Region -> Type.
                     cur = local first.next
                     while cur is val h.
                         next = h.next
-                        slab_sl: ptr R slice U8 = /unsafe/eraseAction do
+                        slab_sl: str R = /unsafe/eraseAction do
                             slab_bytes: ptr R buffer U8 = /refl/bitCast h
                             slab_bytes[0 ..< h.total_size]
                         (Alloc R).freeRaw slab_sl hdr_align
@@ -763,7 +763,7 @@ public ArenaAllocator = fun R: Region -> Type.
                     first.used <- hdr_size
 
         ;;; Bump-allocate `byte_len` bytes aligned to `alignment`, allocating a new slab when needed.
-        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt ptr R slice U8
+        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str R
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R].
                 al: USize = if alignment == 0. 1 else alignment
                 when al band (al - 1) != 0. return null
@@ -800,7 +800,7 @@ public ArenaAllocator = fun R: Region -> Type.
                 null
 
         ;;; Resize `buf` in place when it is at the end of the active slab or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
@@ -814,7 +814,7 @@ public ArenaAllocator = fun R: Region -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation in the active slab.
-        freeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
@@ -1603,7 +1603,7 @@ public StringInterner = fun R: Region -> Type.
             self.spans.len ()
 
         ;;; Resolve `id` to its interned byte slice in O(1) time.
-        get = fun self: ptr $R2 Self, id: InternId -> ptr R slice U8
+        get = fun self: ptr $R2 Self, id: InternId -> str R
             with [/mem/Read R2, /mem/Read R].
                 idx = /instr/castWrap USize (U32 id)
                 sp = self.spans[idx]
@@ -1631,7 +1631,7 @@ public StringInterner = fun R: Region -> Type.
                 self.bucket_cap <- new_cap
 
         ;;; Look up `s` without inserting and return its `InternId`, or `null` if not interned.
-        lookup = fun self: ptr $R2 Self, s: ptr $RS slice U8 -> opt InternId
+        lookup = fun self: ptr $R2 Self, s: str $RS -> opt InternId
             with [/mem/Read R2, /mem/Read R, /mem/Read RS].
                 when self.bucket_cap == 0. return null
                 bs = self.buckets orelse unreachable
@@ -1654,7 +1654,7 @@ public StringInterner = fun R: Region -> Type.
                 null
 
         ;;; Return the existing `InternId` for `s`, or copy and intern `s` into the arena.
-        intern = fun self: ptr $R2 Self, s: ptr $RS slice U8 -> InternId
+        intern = fun self: ptr $R2 Self, s: str $RS -> InternId
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Read RS, Alloc R, /ctrl/Err].
                 when self.lookup s is val existing.
                     return existing
@@ -1836,7 +1836,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 true
 
         ;;; Convenience initializer over a caller-provided byte slice `ptr R slice U8`.
-        initSlice = fun self: ptr $R2 Self, buf: ptr R slice U8 -> Bool
+        initSlice = fun self: ptr $R2 Self, buf: str R -> Bool
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 base = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
                 self.initRegion base (base + buf.len)
@@ -1857,7 +1857,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 true
 
         ;;; Allocate `byte_len` bytes aligned to `alignment`, returning `null` when no fitting block exists.
-        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt ptr R slice U8
+        allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str R
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when byte_len == 0. return emptySlice R U8
                 when self.heap_end == 0. return null
@@ -1913,7 +1913,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 null
 
         ;;; Resize `buf` in place by shrinking or absorbing an immediately following free block.
-        resizeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return false
                 when new_len > 0x70000000. return false
@@ -1958,7 +1958,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 false
 
         ;;; Free a previously allocated slice and coalesce it with adjacent free blocks.
-        freeRaw = fun self: ptr $R2 Self, buf: ptr R slice U8, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return
                 user_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -2004,7 +2004,7 @@ public WasmAllocator = newtype struct {
             self.heap.initRegion base end_snap
 
     ;;; Allocate `byte_len` bytes aligned to `alignment`, growing Wasm linear memory on demand.
-    allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt ptr 'Shared slice U8
+    allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str 'Shared
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared].
             unless self.ensureInit (). return null
             when self.heap.allocRaw byte_len alignment is val sl.
@@ -2032,12 +2032,12 @@ public WasmAllocator = newtype struct {
             self.heap.allocRaw byte_len alignment
 
     ;;; Attempt to resize `buf` in place within Wasm linear memory.
-    resizeRaw = fun self: ptr $R2 Self, buf: ptr 'Shared slice U8, alignment: USize, new_len: USize -> Bool
+    resizeRaw = fun self: ptr $R2 Self, buf: str 'Shared, alignment: USize, new_len: USize -> Bool
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared].
             self.heap.resizeRaw buf alignment new_len
 
     ;;; Return a previously allocated slice to the Wasm linear-memory free list.
-    freeRaw = fun self: ptr $R2 Self, buf: ptr 'Shared slice U8, alignment: USize -> ()
+    freeRaw = fun self: ptr $R2 Self, buf: str 'Shared, alignment: USize -> ()
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared].
             self.heap.freeRaw buf alignment
 
@@ -2056,7 +2056,7 @@ public WasmAllocator = newtype struct {
 public SystemAllocator = fun R: Region -> Type.
     newtype () with
         ;;; Allocate `byte_len` bytes with power-of-two `alignment`, returning `null` on failure.
-        allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt ptr R slice U8 with [/host/Interop].
+        allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt str R with [/host/Interop].
             when byte_len == 0.
                 return emptySlice R U8
             when alignment <= 16.
@@ -2080,11 +2080,11 @@ public SystemAllocator = fun R: Region -> Type.
             else null
 
         ;;; Attempt to resize an allocation in place (succeeds when shrinking `new_len <= buf.len`).
-        resizeRaw = fun self: Self, buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool with [/host/Interop].
+        resizeRaw = fun self: Self, buf: str R, alignment: USize, new_len: USize -> Bool with [/host/Interop].
             new_len <= buf.len
 
         ;;; Release a byte slice previously allocated with `alignment`.
-        freeRaw = fun self: Self, buf: ptr R slice U8, alignment: USize -> () with [/host/Interop].
+        freeRaw = fun self: Self, buf: str R, alignment: USize -> () with [/host/Interop].
             when buf.len > 0.
                 if alignment <= 16.
                     host_rt_free (/unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) buf.ptr))

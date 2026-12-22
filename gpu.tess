@@ -65,7 +65,7 @@ public BindingKind = enum [/attr/backing U8] {
 ;;; Reflected metadata for one shader entry point.
 public StageDesc = struct {
     ;;; Exported entry-point symbol name.
-    .name: ptr 'Constant slice U8 = ""
+    .name: str 'Constant = ""
     ;;; Pipeline stage of the entry point.
     .stage: ShaderStage = .compute
     ;;; Compute workgroup dimensions `(X, Y, Z)` (defaults to `[1, 1, 1]` for non-compute stages).
@@ -75,7 +75,7 @@ public StageDesc = struct {
 ;;; Reflected metadata for one descriptor set/binding global.
 public BindingDesc = struct {
     ;;; Shader global identifier name.
-    .name: ptr 'Constant slice U8 = ""
+    .name: str 'Constant = ""
     ;;; Descriptor set index.
     .set: U32 = 0
     ;;; Descriptor binding index within `set`.
@@ -87,7 +87,7 @@ public BindingDesc = struct {
     ;;; `true` when the shader never writes through this storage binding.
     .non_writable: Bool = false
     ;;; Canonical Tess/SPIR-V type name of the bound resource.
-    .type_name: ptr 'Constant slice U8 = ""
+    .type_name: str 'Constant = ""
     ;;; Byte size of the bound block type (0 for opaque handles or runtime arrays).
     .size_bytes: U64 = 0
     ;;; Byte alignment of the bound block type.
@@ -99,9 +99,9 @@ public BindingDesc = struct {
 ;;; Reflected metadata for a shader push-constant block (`'PushConstant`).
 public PushConstantDesc = struct {
     ;;; Shader global identifier name.
-    .name: ptr 'Constant slice U8 = ""
+    .name: str 'Constant = ""
     ;;; Canonical type name of the push-constant struct.
-    .type_name: ptr 'Constant slice U8 = ""
+    .type_name: str 'Constant = ""
     ;;; Byte offset of the push-constant block (always 0).
     .offset: U32 = 0
     ;;; Total size in bytes of the push-constant block.
@@ -115,7 +115,7 @@ public PushConstantDesc = struct {
 ;;; Runtime-erased compiled SPIR-V shader binary and structured reflection payload.
 public ShaderBlob = struct {
     ;;; Shader identifier name (enclosing binding name or `"<shader>"`).
-    .name: ptr 'Constant slice U8 = ""
+    .name: str 'Constant = ""
     ;;; Target architecture compiled for this shader (`.spirv32` or `.spirv64`).
     .target: ShaderTarget = .spirv32
     ;;; 4-byte-aligned compiled SPIR-V 1.6 words ready for Vulkan or WebGPU translation.
@@ -127,7 +127,7 @@ public ShaderBlob = struct {
     ;;; Optional push-constant block metadata, or `null` when no push constants are declared.
     .push_constant: opt PushConstantDesc = null
     ;;; Compact `.tess-spv.json` reflection manifest matching `spirv`.
-    .manifest_json: ptr 'Constant slice U8 = ""
+    .manifest_json: str 'Constant = ""
     ;;; Deterministic 64-bit Wyhash over the shader interface and layout hashes.
     .spv_hash: U64 = 0
 }

@@ -829,7 +829,7 @@ private ThreadResult = fun Ret: Type -> Type.
     union [/attr/tagged] {
         .pending: ()
         .ok: Ret
-        .err: ptr 'Constant slice U8
+        .err: str 'Constant
     }
 
 private ThreadPacket = fun Arg: Type, Ret: Type -> Type.
@@ -1008,13 +1008,13 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
 private ScopedPacket = fun Arg: Type -> Type.
     struct {
         .arg: Arg
-        .err_msg: opt ptr 'Constant slice U8 = null
+        .err_msg: opt str 'Constant = null
     }
 
 private ScopedHandle = struct {
     .handle: U64 = 0
     .raw_pkt: ptr 'C Opaque
-    .err_ptr: ptr 'C (opt ptr 'Constant slice U8)
+    .err_ptr: ptr 'C opt str 'Constant
 }
 
 ;;; Structured thread scope that borrows region `Borrow` safely and joins every spawned thread before exiting.
@@ -1068,14 +1068,14 @@ public Scope = fun R: Region, Borrow: Region -> Type.
                 .err_ptr = @pkt.err_msg
             }
 
-        private joinAll = fun self: ptr $Rs Self -> opt ptr 'Constant slice U8 with [
+        private joinAll = fun self: ptr $Rs Self -> opt str 'Constant with [
             /mem/ReadWrite Rs
             /mem/ReadWrite R
             /mem/Alloc R
             /mem/ReadWrite 'C
             /host/Interop
         ].
-            first_err = local (opt ptr 'Constant slice U8) null
+            first_err = local (opt str 'Constant) null
             sl = self.handles.slice ()
             i = local USize 0
             while i < sl.len.
@@ -1096,7 +1096,7 @@ public scope = fun
 -> O
 with [/mem/ReadWrite R, /mem/Alloc R, /mem/ReadWrite 'C, /host/Interop, /ctrl/Err, ...E].
     sc = local (Scope R Borrow){ .handles = (/mem/ArrayList R ScopedHandle).empty }
-    first_err = local (opt ptr 'Constant slice U8) null
+    first_err = local (opt str 'Constant) null
     defer do
         err_opt = sc.joinAll ()
         when first_err == null. first_err <- err_opt

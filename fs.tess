@@ -110,7 +110,7 @@ public PathBuf = newtype struct {
     empty = Self{}
 
     ;;; Copy UTF-8 path bytes from `s` into a `PathBuf`, failing with `'PathTooLong` if `s.len > 4096`.
-    fromSlice = fun s: ptr $RP slice U8 -> Self with [/mem/Read RP, /ctrl/Err].
+    fromSlice = fun s: str $RP -> Self with [/mem/Read RP, /ctrl/Err].
         /ctrl/assert 'PathTooLong (s.len <= 4096). "path exceeds 4096 bytes"
         p = local Self{}
         when s.len > 0.
@@ -119,7 +119,7 @@ public PathBuf = newtype struct {
         p
 
     ;;; Borrow the active path bytes as a slice in region `R`.
-    \slice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+    \slice = fun self: ptr $R Self -> str R with [/mem/Read R].
         n = /instr/castWrap USize self.len
         self.data[0 ..< n]
 
@@ -201,7 +201,7 @@ private kindFromCode = fun code: U32 -> FileKind.
     else if code == 3. .symlink
     else .unknown
 
-private failStatus = fun st: FsStatus, msg: ptr 'Constant slice U8 -> () with [/ctrl/Err].
+private failStatus = fun st: FsStatus, msg: str 'Constant -> () with [/ctrl/Err].
     match st.
         .ok => ()
         .not_found => /ctrl/fail 'NotFound msg
@@ -218,22 +218,22 @@ public FsRead = effect R: Region.
     ;;; Open `path` for sequential reading and return a raw open result.
     openReadRaw : fun path: PathBuf -> OpenResult
     ;;; Read up to `dst.len` bytes from `handle` into `dst`.
-    readRaw : fun handle: Handle, dst: ptr R slice U8 -> TransferResult
+    readRaw : fun handle: Handle, dst: str R -> TransferResult
     ;;; Close a read handle previously opened with `openReadRaw`.
     closeReadRaw : fun handle: Handle -> ()
     ;;; Write the current working directory path into `dst`.
-    cwdRaw : fun dst: ptr R slice U8 -> TransferResult
+    cwdRaw : fun dst: str R -> TransferResult
     ;;; Resolve the canonical absolute path of `path` into `dst`.
-    realpathRaw : fun path: PathBuf, dst: ptr R slice U8 -> TransferResult
+    realpathRaw : fun path: PathBuf, dst: str R -> TransferResult
     ;;; Write NUL-terminated entry names of directory `path` into `dst`.
-    listDirRaw : fun path: PathBuf, dst: ptr R slice U8 -> TransferResult
+    listDirRaw : fun path: PathBuf, dst: str R -> TransferResult
 
 ;;; Write-only ambient filesystem capability targeting buffer region `R`.
 public FsWrite = effect R: Region.
     ;;; Create or truncate `path` for sequential writing and return a raw open result.
     openWriteRaw : fun path: PathBuf -> OpenResult
     ;;; Write bytes from `data` to `handle` and return the transfer result.
-    writeRaw : fun handle: Handle, data: ptr R slice U8 -> TransferResult
+    writeRaw : fun handle: Handle, data: str R -> TransferResult
     ;;; Close a write handle previously opened with `openWriteRaw`.
     closeWriteRaw : fun handle: Handle -> ()
     ;;; Rename or move `old_path` to `new_path`.
@@ -249,10 +249,10 @@ public FileReader = fun R: Region -> Type.
         ;;; Underlying open read file handle.
         .handle: Handle = Handle 0
         ;;; Caller-supplied scratch slice in region `R` used for cross-region reads.
-        .buf: ptr R slice U8
+        .buf: str R
     } with
         ;;; Construct a `FileReader` from an open `handle` and scratch slice `buf`.
-        init = fun handle: Handle, buf: ptr R slice U8 -> Self.
+        init = fun handle: Handle, buf: str R -> Self.
             { .handle = handle, .buf = buf }
 
         ;;; Close the underlying read file handle.
@@ -260,14 +260,14 @@ public FileReader = fun R: Region -> Type.
             (FsRead R).closeReadRaw self.handle
 
         ;;; Zero-copy read directly into a slice in region `R`.
-        readInto = fun self: Self, dst: ptr R slice U8 -> USize
+        readInto = fun self: Self, dst: str R -> USize
             with [/mem/Write R, FsRead R, /ctrl/Err].
                 res = (FsRead R).readRaw self.handle dst
                 failStatus res.status "failed to read from file"
                 res.count
 
         ;;; Read bytes into a slice in any region `Ro`.
-        read = fun self: Self, out_buf: ptr $Ro slice U8 -> USize
+        read = fun self: Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
                 when out_buf.len == 0 or self.buf.len == 0. return 0
                 want = /math/min out_buf.len self.buf.len
@@ -279,7 +279,7 @@ public FileReader = fun R: Region -> Type.
                 res.count
 
         ;;; Read repeatedly into `out_buf` until full or EOF, returning total bytes read.
-        readAll = fun self: Self, out_buf: ptr $Ro slice U8 -> USize
+        readAll = fun self: Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
                 total = local USize 0
                 while total < out_buf.len.
@@ -312,10 +312,10 @@ public FileWriter = fun R: Region -> Type.
         ;;; Underlying open write file handle.
         .handle: Handle = Handle 0
         ;;; Caller-supplied scratch slice in region `R` used for cross-region writes.
-        .buf: ptr R slice U8
+        .buf: str R
     } with
         ;;; Construct a `FileWriter` from an open `handle` and scratch slice `buf`.
-        init = fun handle: Handle, buf: ptr R slice U8 -> Self.
+        init = fun handle: Handle, buf: str R -> Self.
             { .handle = handle, .buf = buf }
 
         ;;; Close the underlying write file handle.
@@ -323,14 +323,14 @@ public FileWriter = fun R: Region -> Type.
             (FsWrite R).closeWriteRaw self.handle
 
         ;;; Zero-copy write directly from a slice in region `R`.
-        writeFrom = fun self: Self, data: ptr R slice U8 -> USize
+        writeFrom = fun self: Self, data: str R -> USize
             with [/mem/Read R, FsWrite R, /ctrl/Err].
                 res = (FsWrite R).writeRaw self.handle data
                 failStatus res.status "failed to write to file"
                 res.count
 
         ;;; Write bytes from a slice in any region `Rs`.
-        write = fun self: Self, bytes: ptr $Rs slice U8 -> USize
+        write = fun self: Self, bytes: str $Rs -> USize
             with [/mem/ReadWrite R, /mem/Read Rs, FsWrite R, /ctrl/Err].
                 when bytes.len == 0 or self.buf.len == 0. return 0
                 want = /math/min bytes.len self.buf.len
@@ -341,7 +341,7 @@ public FileWriter = fun R: Region -> Type.
                 res.count
 
         ;;; Write all bytes in `bytes` to the file, looping across partial writes.
-        writeAll = fun self: Self, bytes: ptr $Rs slice U8 -> ()
+        writeAll = fun self: Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R, /mem/Read Rs, FsWrite R, /ctrl/Err].
                 written = local USize 0
                 while written < bytes.len.
@@ -360,21 +360,21 @@ public FileWriter = fun R: Region -> Type.
                             self.writeAll c.data[0 ..< n]
 
 ;;; Query file metadata (`size`, `mtime_ns`, `kind`) via ambient `FsRead R`.
-public stat = fun R: Region, path: ptr $RP slice U8 -> FileStat
+public stat = fun R: Region, path: str $RP -> FileStat
     with [/mem/Read RP, FsRead R, /ctrl/Err].
         res = (FsRead R).statRaw (PathBuf.fromSlice path)
         failStatus res.status "failed to stat file"
         res.stat
 
 ;;; Query file metadata without following a trailing symbolic link via ambient `FsRead R`.
-public lstat = fun R: Region, path: ptr $RP slice U8 -> FileStat
+public lstat = fun R: Region, path: str $RP -> FileStat
     with [/mem/Read RP, FsRead R, /ctrl/Err].
         res = (FsRead R).lstatRaw (PathBuf.fromSlice path)
         failStatus res.status "failed to lstat file"
         res.stat
 
 ;;; Return `true` when `path` exists and is readable via ambient `FsRead R`.
-public exists = fun R: Region, path: ptr $RP slice U8 -> Bool
+public exists = fun R: Region, path: str $RP -> Bool
     with [/mem/Read RP, FsRead R].
         do
             stat R path
@@ -383,12 +383,12 @@ public exists = fun R: Region, path: ptr $RP slice U8 -> Bool
             /ctrl/Err => fun _: /ctrl/Error -> Bool. false
 
 ;;; Query file modification timestamp in signed 128-bit nanoseconds via ambient `FsRead R`.
-public mtimeNs = fun R: Region, path: ptr $RP slice U8 -> I128
+public mtimeNs = fun R: Region, path: str $RP -> I128
     with [/mem/Read RP, FsRead R, /ctrl/Err].
         (stat R path).mtime_ns
 
 ;;; Open a streaming read-only `FileReader R` backed by caller scratch slice `buf`.
-public openRead = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 -> FileReader R
+public openRead = fun R: Region, path: str $RP, buf: str R -> FileReader R
     with [/mem/Read RP, FsRead R, /ctrl/Err].
         res = (FsRead R).openReadRaw (PathBuf.fromSlice path)
         failStatus res.status "failed to open file for reading"
@@ -397,8 +397,8 @@ public openRead = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 -> 
 ;;; Run `body` with an open `FileReader R`, closing the file on normal or error exit.
 public withReader = fun
     R: Region
-    path: ptr $RP slice U8
-    buf: ptr R slice U8
+    path: str $RP
+    buf: str R
     body: fun r: FileReader R -> $O with [...$Rest]
 -> O with [/mem/Read RP, FsRead R, /ctrl/Err, ...Rest].
     fr = openRead R path buf
@@ -407,7 +407,7 @@ public withReader = fun
 
 ;;; Read an entire file into a newly allocated `ptr R slice U8` via ambient `/mem/Alloc R` and `FsRead R`.
 ;;; The caller owns the returned slice and frees it via `/mem/free`.
-public readFile = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+public readFile = fun R: Region, path: str $RP -> str R
     with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
         pbuf = PathBuf.fromSlice path
         st_res = (FsRead R).statRaw pbuf
@@ -456,7 +456,7 @@ public readFile = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
         else buf
 
 ;;; Open a streaming write-only `FileWriter R` backed by caller scratch slice `buf`.
-public openWrite = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 -> FileWriter R
+public openWrite = fun R: Region, path: str $RP, buf: str R -> FileWriter R
     with [/mem/Read RP, FsWrite R, /ctrl/Err].
         res = (FsWrite R).openWriteRaw (PathBuf.fromSlice path)
         failStatus res.status "failed to open file for writing"
@@ -465,8 +465,8 @@ public openWrite = fun R: Region, path: ptr $RP slice U8, buf: ptr R slice U8 ->
 ;;; Run `body` with an open `FileWriter R`, closing the file on normal or error exit.
 public withWriter = fun
     R: Region
-    path: ptr $RP slice U8
-    buf: ptr R slice U8
+    path: str $RP
+    buf: str R
     body: fun w: FileWriter R -> $O with [...$Rest]
 -> O with [/mem/Read RP, FsWrite R, /ctrl/Err, ...Rest].
     fw = openWrite R path buf
@@ -474,7 +474,7 @@ public withWriter = fun
     body fw
 
 ;;; Write an entire slice `ptr R slice U8` to `path` via ambient `FsWrite R`.
-public writeFile = fun path: ptr $RP slice U8, data: ptr $R slice U8 -> ()
+public writeFile = fun path: str $RP, data: str $R -> ()
     with [/mem/Read RP, /mem/Read R, FsWrite R, /ctrl/Err].
         open_res = (FsWrite R).openWriteRaw (PathBuf.fromSlice path)
         failStatus open_res.status "failed to open file for writing"
@@ -490,7 +490,7 @@ public writeFile = fun path: ptr $RP slice U8, data: ptr $R slice U8 -> ()
             pos <- pos + w_res.count
 
 ;;; Write bytes from any region `RD` (such as a `'Constant` string literal) using ambient `/mem/Alloc R` and `FsWrite R`.
-public writeBytes = fun R: Region, path: ptr $RP slice U8, data: ptr $RD slice U8 -> ()
+public writeBytes = fun R: Region, path: str $RP, data: str $RD -> ()
     with [/mem/Read RP, /mem/Read RD, /mem/ReadWrite R, /mem/Alloc R, FsWrite R, /ctrl/Err].
         buf = /mem/alloc R U8 data.len
         defer /mem/free buf
@@ -499,25 +499,25 @@ public writeBytes = fun R: Region, path: ptr $RP slice U8, data: ptr $RD slice U
         writeFile path buf
 
 ;;; Atomically rename `old_path` to `new_path` via ambient `FsWrite R`.
-public rename = fun R: Region, old_path: ptr $R1 slice U8, new_path: ptr $R2 slice U8 -> ()
+public rename = fun R: Region, old_path: str $R1, new_path: str $R2 -> ()
     with [/mem/Read R1, /mem/Read R2, FsWrite R, /ctrl/Err].
         st = (FsWrite R).renameRaw (PathBuf.fromSlice old_path) (PathBuf.fromSlice new_path)
         failStatus st "failed to rename file"
 
 ;;; Remove the file, symlink, or empty directory at `path` via ambient `FsWrite R`.
-public remove = fun R: Region, path: ptr $RP slice U8 -> ()
+public remove = fun R: Region, path: str $RP -> ()
     with [/mem/Read RP, FsWrite R, /ctrl/Err].
         st = (FsWrite R).removeRaw (PathBuf.fromSlice path)
         failStatus st "failed to remove file"
 
 ;;; Create directory `path` (including any missing parent directories) via ambient `FsWrite R`.
-public mkdir = fun R: Region, path: ptr $RP slice U8 -> ()
+public mkdir = fun R: Region, path: str $RP -> ()
     with [/mem/Read RP, FsWrite R, /ctrl/Err].
         st = (FsWrite R).mkdirRaw (PathBuf.fromSlice path)
         failStatus st "failed to create directory"
 
 ;;; Set POSIX file permission bits (for example `0o755` = `493`) on `path`.
-public chmod = fun path: ptr $RP slice U8, mode: U32 -> ()
+public chmod = fun path: str $RP, mode: U32 -> ()
     with [/mem/Read RP, /host/Interop, /ctrl/Err].
         when not /host/sandboxCanWrite path.
             /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
@@ -525,12 +525,12 @@ public chmod = fun path: ptr $RP slice U8, mode: U32 -> ()
             /ctrl/fail 'IoError "failed to chmod file"
 
 ;;; Mark `path` as executable (`0o755`).
-public setExecutable = fun path: ptr $RP slice U8 -> ()
+public setExecutable = fun path: str $RP -> ()
     with [/mem/Read RP, /host/Interop, /ctrl/Err].
         chmod path (U32 493)
 
 ;;; Create (or replace) a symbolic link at `link_path` pointing to `target`.
-public symlink = fun target: ptr $RT slice U8, link_path: ptr $RL slice U8 -> ()
+public symlink = fun target: str $RT, link_path: str $RL -> ()
     with [/mem/Read RT, /mem/Read RL, /host/Interop, /ctrl/Err].
         when not /host/sandboxCanWrite link_path.
             /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
@@ -538,7 +538,7 @@ public symlink = fun target: ptr $RT slice U8, link_path: ptr $RL slice U8 -> ()
             /ctrl/fail 'IoError "failed to create symlink"
 
 ;;; Copy a single file from `src` to `dst`, creating missing parent directories as needed.
-public copyFile = fun R: Region, src: ptr $RS slice U8, dst: ptr $RD slice U8 -> ()
+public copyFile = fun R: Region, src: str $RS, dst: str $RD -> ()
     with [
         /mem/Read RS
         /mem/Read RD
@@ -556,11 +556,11 @@ public copyFile = fun R: Region, src: ptr $RS slice U8, dst: ptr $RD slice U8 ->
         writeFile dst data
 
 ;;; Recursively remove a file, symlink, or directory tree without following symlinks, returning `true` if removed.
-public removeTree = fun R: Region, path: ptr $RP slice U8 -> Bool
+public removeTree = fun R: Region, path: str $RP -> Bool
     with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, FsWrite R, /ctrl/Err].
         st_opt : opt FileStat = (lstat R path) catch null
         when st_opt is val st, st.kind == .directory.
-            packed_opt : opt ptr R slice U8 = (readDirPacked R path) catch null
+            packed_opt : opt str R = (readDirPacked R path) catch null
             when packed_opt is val packed.
                 defer when packed.len > 0. /mem/free packed
                 it = local dirIter packed
@@ -574,7 +574,7 @@ public removeTree = fun R: Region, path: ptr $RP slice U8 -> Bool
         true
 
 ;;; Recursively copy directory contents from `src_dir` into `dst_dir`.
-public copyDirRecursive = fun R: Region, src_dir: ptr $RS slice U8, dst_dir: ptr $RD slice U8 -> ()
+public copyDirRecursive = fun R: Region, src_dir: str $RS, dst_dir: str $RD -> ()
     with [
         /mem/Read RS
         /mem/Read RD
@@ -602,7 +602,7 @@ public copyDirRecursive = fun R: Region, src_dir: ptr $RS slice U8, dst_dir: ptr
                     copyFile R src_child dst_child
 
 ;;; Query the current working directory into an allocated slice in region `R` via ambient `FsRead R`.
-public cwd = fun R: Region -> ptr R slice U8
+public cwd = fun R: Region -> str R
     with [/mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
         buf = local /mem/alloc R U8 256
         unwind defer /mem/free buf
@@ -616,7 +616,7 @@ public cwd = fun R: Region -> ptr R slice U8
         else buf
 
 ;;; Resolve the canonical absolute path of `path` into an allocated slice in region `R` via ambient `FsRead R`.
-public realpath = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+public realpath = fun R: Region, path: str $RP -> str R
     with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
         pbuf = PathBuf.fromSlice path
         buf = local /mem/alloc R U8 256
@@ -632,7 +632,7 @@ public realpath = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
 
 ;;; Read directory entry names packed as NUL-terminated UTF-8 strings in region `R` via ambient `FsRead R`.
 ;;; Iterate over the returned slice with `DirIter`.
-public readDirPacked = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
+public readDirPacked = fun R: Region, path: str $RP -> str R
     with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, FsRead R, /ctrl/Err].
         pbuf = PathBuf.fromSlice path
         buf = local /mem/alloc R U8 1024
@@ -654,16 +654,16 @@ public readDirPacked = fun R: Region, path: ptr $RP slice U8 -> ptr R slice U8
 public DirIter = fun R: Region -> Type.
     newtype struct {
         ;;; Backing slice of NUL-terminated UTF-8 entry names.
-        .packed: ptr R slice U8
+        .packed: str R
         ;;; Current byte cursor within `.packed`.
         .pos: USize = 0
     } with
         ;;; Construct a `DirIter` positioned at the start of `packed`.
-        init = fun packed: ptr R slice U8 -> Self.
+        init = fun packed: str R -> Self.
             { .packed = packed }
 
         ;;; Return the next directory entry name slice, or `null` when exhausted.
-        next = fun self: ptr $R2 Self -> opt ptr R slice U8
+        next = fun self: ptr $R2 Self -> opt str R
             with [/mem/ReadWrite R2, /mem/Read R].
                 when self.pos >= self.packed.len. return null
                 start = self.pos
@@ -675,11 +675,11 @@ public DirIter = fun R: Region -> Type.
                 self.packed[start ..< end]
 
 ;;; Construct a `DirIter R` over a NUL-separated byte buffer returned by `readDirPacked`.
-public dirIter = fun packed: ptr $R slice U8 -> DirIter R.
+public dirIter = fun packed: str $R -> DirIter R.
     (DirIter R).init packed
 
 ;;; Returns `true` if `path` is an absolute POSIX or Windows path.
-public pathIsAbsolute = fun path: ptr $R slice U8 -> Bool
+public pathIsAbsolute = fun path: str $R -> Bool
     with [/mem/Read R].
         when path.len > 0 and (path[0] == '/' or path[0] == '\\'). return true
         when path.len >= 3, path[1] == ':' and (path[2] == '/' or path[2] == '\\').
@@ -688,7 +688,7 @@ public pathIsAbsolute = fun path: ptr $R slice U8 -> Bool
         false
 
 ;;; Return the parent directory portion of `path` (empty slice if `path` has no directory separator).
-public pathDirname = fun path: ptr $R slice U8 -> ptr R slice U8
+public pathDirname = fun path: str $R -> str R
     with [/mem/Read R].
         has_drive = path.len >= 3
             and ((path[0] >= 'A' and path[0] <= 'Z') or (path[0] >= 'a' and path[0] <= 'z'))
@@ -708,7 +708,7 @@ public pathDirname = fun path: ptr $R slice U8 -> ptr R slice U8
         path[0 ..< 0]
 
 ;;; Return the final path component (filename) of `path`.
-public pathBasename = fun path: ptr $R slice U8 -> ptr R slice U8
+public pathBasename = fun path: str $R -> str R
     with [/mem/Read R].
         end = local path.len
         while end > 1, path[end - 1] == '/' or path[end - 1] == '\\'.
@@ -721,7 +721,7 @@ public pathBasename = fun path: ptr $R slice U8 -> ptr R slice U8
         path[0 ..< end]
 
 ;;; Return the file extension including leading `.` (or empty slice if none).
-public pathExtension = fun path: ptr $R slice U8 -> ptr R slice U8
+public pathExtension = fun path: str $R -> str R
     with [/mem/Read R].
         base = pathBasename path
         i = local base.len
@@ -732,7 +732,7 @@ public pathExtension = fun path: ptr $R slice U8 -> ptr R slice U8
         base[0 ..< 0]
 
 ;;; Allocate and return the joined path `a/b` in region `R` (returns a copy of `b` if `b` is absolute).
-public pathJoin = fun R: Region, a: ptr $R1 slice U8, b: ptr $R2 slice U8 -> ptr R slice U8
+public pathJoin = fun R: Region, a: str $R1, b: str $R2 -> str R
     with [/mem/Read R1, /mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         when a.len == 0 or pathIsAbsolute b.
             out = /mem/alloc R U8 b.len
@@ -953,7 +953,7 @@ public MemoryFs = fun R: Region -> Type.
                 self.entries.deinit ()
 
         ;;; Return the entry index for live file `path`, or `null` if not found.
-        findEntry = fun self: ptr $R2 Self, path: ptr $RP slice U8 -> opt USize
+        findEntry = fun self: ptr $R2 Self, path: str $RP -> opt USize
             with [/mem/Read R2, /mem/Read R, /mem/Read RP].
                 i = local USize 0
                 n = self.entries.len ()
@@ -965,7 +965,7 @@ public MemoryFs = fun R: Region -> Type.
                 null
 
         ;;; Insert or overwrite virtual file `path` with `data` and modification timestamp `mtime_ns`.
-        putFile = fun self: ptr $R2 Self, path: ptr $RP slice U8, data: ptr $RD slice U8, mtime_ns: I128 -> ()
+        putFile = fun self: ptr $R2 Self, path: str $RP, data: str $RD, mtime_ns: I128 -> ()
             with [
                 /mem/ReadWrite R2
                 /mem/ReadWrite R

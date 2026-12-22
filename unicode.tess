@@ -10,7 +10,7 @@
 ;;; ```
 
 ;;; Official Unicode Character Database version embedded in this module.
-public unicode_version : ptr 'Constant slice U8 = "18.0.0"
+public unicode_version : str 'Constant = "18.0.0"
 
 ;;; Highest valid Unicode scalar value (`U+10FFFF`).
 public max_codepoint : U32 = 0x10FFFF
@@ -49,7 +49,7 @@ public utf8CodepointLen = fun cp: U32 -> U8.
     else 0
 
 ;;; Decode one valid UTF-8 codepoint starting at `pos`; return `null` on invalid UTF-8 or end of slice.
-public decodeUtf8 = fun bytes: ptr $R slice U8, pos: USize -> opt DecodedCp with [/mem/Read R].
+public decodeUtf8 = fun bytes: str $R, pos: USize -> opt DecodedCp with [/mem/Read R].
     when pos >= bytes.len. return null
     b0 = bytes[pos]
     when b0 < 0x80.
@@ -84,7 +84,7 @@ public decodeUtf8 = fun bytes: ptr $R slice U8, pos: USize -> opt DecodedCp with
     null
 
 ;;; Encode scalar `cp` into `dst` as UTF-8, returning the number of bytes written or `null` if invalid or too small.
-public encodeUtf8 = fun cp: U32, dst: ptr $R slice U8 -> opt U8 with [/mem/Write R].
+public encodeUtf8 = fun cp: U32, dst: str $R -> opt U8 with [/mem/Write R].
     when not isScalar cp. return null
     if cp < 0x80.
         when dst.len < 1. return null
@@ -120,7 +120,7 @@ public appendUtf8 = fun
         out.appendSlice buf[0 ..< USize n]
 
 ;;; Return `true` when the entire byte slice `bytes` is well-formed UTF-8.
-public isValidUtf8 = fun bytes: ptr $R slice U8 -> Bool with [/mem/Read R].
+public isValidUtf8 = fun bytes: str $R -> Bool with [/mem/Read R].
     pos = local USize 0
     while pos < bytes.len.
         match decodeUtf8 bytes pos.
@@ -129,7 +129,7 @@ public isValidUtf8 = fun bytes: ptr $R slice U8 -> Bool with [/mem/Read R].
     true
 
 ;;; Count the number of Unicode codepoints in `bytes`, treating each invalid byte as one replacement character.
-public countCodepoints = fun bytes: ptr $R slice U8 -> USize with [/mem/Read R].
+public countCodepoints = fun bytes: str $R -> USize with [/mem/Read R].
     pos = local USize 0
     n = local USize 0
     while pos < bytes.len.
@@ -142,7 +142,7 @@ public countCodepoints = fun bytes: ptr $R slice U8 -> USize with [/mem/Read R].
 ;;; Streaming UTF-8 codepoint iterator over a borrowed byte slice.
 public Utf8Iter = fun R: Region -> Type. newtype struct {
     ;;; Borrowed UTF-8 byte slice.
-    .bytes: ptr R slice U8
+    .bytes: str R
     ;;; Current byte offset into `bytes`.
     .pos: USize = 0
 } with
@@ -167,7 +167,7 @@ public Utf8Iter = fun R: Region -> Type. newtype struct {
         d
 
 ;;; Create a `Utf8Iter` over `bytes`.
-public utf8Iter = fun bytes: ptr $R slice U8 -> Utf8Iter R.
+public utf8Iter = fun bytes: str $R -> Utf8Iter R.
     (Utf8Iter R){ .bytes = bytes, .pos = 0 }
 
 ;;; Return `true` when `u` is a UTF-16 surrogate code unit (`0xD800..0xDFFF`).
@@ -192,7 +192,7 @@ public utf16LenForCodepoint = fun cp: U32 -> USize.
     if cp >= 0x10000. 2 else 1
 
 ;;; Return the number of UTF-16 code units equivalent to UTF-8 slice `bytes`.
-public utf16Len = fun bytes: ptr $R slice U8 -> USize with [/mem/Read R].
+public utf16Len = fun bytes: str $R -> USize with [/mem/Read R].
     pos = local USize 0
     units = local USize 0
     while pos < bytes.len.
@@ -332,11 +332,11 @@ public GraphemeBreak = enum {
     .ext_pict
 }
 
-private readU16LE = fun tbl: ptr 'Constant slice U8, idx: USize -> U16.
+private readU16LE = fun tbl: str 'Constant, idx: USize -> U16.
     off = idx * 2
     U16 tbl[off] bor (U16 tbl[off + 1] bshl 8)
 
-private readU32LE = fun tbl: ptr 'Constant slice U8, idx: USize -> U32.
+private readU32LE = fun tbl: str 'Constant, idx: USize -> U32.
     off = idx * 4
     U32 tbl[off]
         bor (U32 tbl[off + 1] bshl 8)
@@ -488,7 +488,7 @@ public isHexDigit = fun cp: U32 -> Bool.
 public isHexCont = fun cp: U32 -> Bool.
     isHexDigit cp or cp == '_'
 
-private lookupMapU32 = fun tbl: ptr 'Constant slice U8, cp: U32 -> opt U32.
+private lookupMapU32 = fun tbl: str 'Constant, cp: U32 -> opt U32.
     n = tbl.len / 8
     lo = local USize 0
     hi = local USize n
@@ -527,7 +527,7 @@ public caseFold = fun cp: U32 -> U32.
     lookupMapU32 case_fold_tbl cp orelse cp
 
 ;;; Compare two UTF-8 strings for equality under Unicode simple/common case folding.
-public eqlIgnoreCase = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+public eqlIgnoreCase = fun a: str $Ra, b: str $Rb -> Bool
     with [/mem/Read Ra, /mem/Read Rb].
         ia = local utf8Iter a
         ib = local utf8Iter b
@@ -548,7 +548,7 @@ public charWidth = fun cp: U32 -> U8.
     /instr/castWrap U8 ((lookupProps cp bshr 9) band 3)
 
 ;;; Return the total terminal cell display width of UTF-8 string `s`.
-public strWidth = fun s: ptr $R slice U8 -> USize with [/mem/Read R].
+public strWidth = fun s: str $R -> USize with [/mem/Read R].
     it = local utf8Iter s
     total = local USize 0
     while it.next () is val cp.
@@ -578,12 +578,12 @@ public graphemeBreak = fun cp: U32 -> GraphemeBreak.
 ;;; Iterator yielding UAX #29 extended grapheme cluster slices from a UTF-8 string.
 public GraphemeIter = fun R: Region -> Type. newtype struct {
     ;;; Borrowed UTF-8 byte slice.
-    .bytes: ptr R slice U8
+    .bytes: str R
     ;;; Current byte offset into `bytes`.
     .pos: USize = 0
 } with
     ;;; Return the next extended grapheme cluster slice, or `null` at end of input.
-    public next = fun self: ptr $Rs Self -> opt (ptr R slice U8)
+    public next = fun self: ptr $Rs Self -> opt str R
         with [/mem/ReadWrite Rs, /mem/Read R].
             when self.pos >= self.bytes.len. return null
             start = self.pos
@@ -647,11 +647,11 @@ public GraphemeIter = fun R: Region -> Type. newtype struct {
             self.bytes[start ..< self.pos]
 
 ;;; Create a UAX #29 extended grapheme cluster iterator over `s`.
-public graphemeIter = fun s: ptr $R slice U8 -> GraphemeIter R.
+public graphemeIter = fun s: str $R -> GraphemeIter R.
     (GraphemeIter R){ .bytes = s, .pos = 0 }
 
 ;;; Count the number of UAX #29 extended grapheme clusters in UTF-8 string `s`.
-public graphemeCount = fun s: ptr $R slice U8 -> USize with [/mem/Read R].
+public graphemeCount = fun s: str $R -> USize with [/mem/Read R].
     it = local graphemeIter s
     n = local USize 0
     while it.next () != null.
@@ -771,7 +771,7 @@ private lookupComposePair = fun a: U32, b: U32 -> opt U32.
 
 private decomposeAndOrder = fun
     R: Region
-    s: ptr $Rs slice U8
+    s: str $Rs
 -> /mem/ArrayList R U32 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     cps = local (/mem/ArrayList R U32).empty
     unwind defer cps.deinit ()
@@ -784,7 +784,7 @@ private decomposeAndOrder = fun
 ;;; Normalize UTF-8 string `s` to Unicode Canonical Decomposition form (NFD).
 public normalizeNfd = fun
     R: Region
-    s: ptr $Rs slice U8
+    s: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     cps = local decomposeAndOrder R s
     defer cps.deinit ()
@@ -800,7 +800,7 @@ public normalizeNfd = fun
 ;;; Normalize UTF-8 string `s` to Unicode Canonical Composition form (NFC).
 public normalizeNfc = fun
     R: Region
-    s: ptr $Rs slice U8
+    s: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     cps = local decomposeAndOrder R s
     defer cps.deinit ()
@@ -842,16 +842,16 @@ public normalizeNfc = fun
 ;; BEGIN GENERATED UNICODE 18.0.0 TABLES
 ;; Regenerate from official https://www.unicode.org/Public/18.0.0/ucd/ with `tess build unicode-gen`.
 
-private props_top_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/props_top.bin"
-private props_mid_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/props_mid.bin"
-private props_leaf_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/props_leaf.bin"
-private case_upper_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/case_upper.bin"
-private case_lower_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/case_lower.bin"
-private case_title_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/case_title.bin"
-private case_fold_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/case_fold.bin"
-private norm_ccc_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/norm_ccc.bin"
-private norm_decomp_idx_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/norm_decomp_idx.bin"
-private norm_decomp_data_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/norm_decomp_data.bin"
-private norm_comp_tbl : ptr 'Constant slice U8 = /comptime/embedFile "unicode_data/norm_comp.bin"
+private props_top_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_top.bin"
+private props_mid_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_mid.bin"
+private props_leaf_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_leaf.bin"
+private case_upper_tbl : str 'Constant = /comptime/embedFile "unicode_data/case_upper.bin"
+private case_lower_tbl : str 'Constant = /comptime/embedFile "unicode_data/case_lower.bin"
+private case_title_tbl : str 'Constant = /comptime/embedFile "unicode_data/case_title.bin"
+private case_fold_tbl : str 'Constant = /comptime/embedFile "unicode_data/case_fold.bin"
+private norm_ccc_tbl : str 'Constant = /comptime/embedFile "unicode_data/norm_ccc.bin"
+private norm_decomp_idx_tbl : str 'Constant = /comptime/embedFile "unicode_data/norm_decomp_idx.bin"
+private norm_decomp_data_tbl : str 'Constant = /comptime/embedFile "unicode_data/norm_decomp_data.bin"
+private norm_comp_tbl : str 'Constant = /comptime/embedFile "unicode_data/norm_comp.bin"
 
 ;; END GENERATED UNICODE 18.0.0 TABLES

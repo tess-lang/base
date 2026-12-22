@@ -41,7 +41,7 @@ private rt_poll_wait =
 
 private rt_pipe_create =
     external "tess_rt"/"pipe_create"
-        fun out_fds: ptr $R (array 2 I32) -> I32
+        fun out_fds: ptr $R array 2 I32 -> I32
         with [/mem/Write R, /host/Interop]
 
 private rt_fd_read =
@@ -354,7 +354,7 @@ public Pipe = newtype private struct {
     writeFd = fun self: ptr $R Self -> I32 with [/mem/Read R]. self.write_fd
 
     ;;; Attempt a non-blocking read into `dst`; returns `null` if no bytes are currently available.
-    tryRead = fun self: ptr $Rp Self, dst: ptr $Rb slice U8 -> opt USize with [
+    tryRead = fun self: ptr $Rp Self, dst: str $Rb -> opt USize with [
         /mem/Read Rp
         /mem/Write Rb
         /host/Interop
@@ -367,7 +367,7 @@ public Pipe = newtype private struct {
         else unwind /ctrl/Error{ .tag = 'IoError, .msg = "pipe read failed" }
 
     ;;; Attempt a non-blocking write from `src`; returns `null` if the pipe buffer is currently full.
-    tryWrite = fun self: ptr $Rp Self, src: ptr $Rb slice U8 -> opt USize with [
+    tryWrite = fun self: ptr $Rp Self, src: str $Rb -> opt USize with [
         /mem/Read Rp
         /mem/Read Rb
         /host/Interop
@@ -380,7 +380,7 @@ public Pipe = newtype private struct {
         else unwind /ctrl/Error{ .tag = 'IoError, .msg = "pipe write failed" }
 
     ;;; Cooperatively wait until readable and read bytes into `dst`.
-    readAsync = fun self: ptr $Rp Self, dst: ptr $Rb slice U8 -> USize with [
+    readAsync = fun self: ptr $Rp Self, dst: str $Rb -> USize with [
         Async
         /mem/Read Rp
         /mem/Write Rb
@@ -392,7 +392,7 @@ public Pipe = newtype private struct {
             waitReadable self.read_fd
 
     ;;; Cooperatively wait until writable and write bytes from `src`.
-    writeAsync = fun self: ptr $Rp Self, src: ptr $Rb slice U8 -> USize with [
+    writeAsync = fun self: ptr $Rp Self, src: str $Rb -> USize with [
         Async
         /mem/Read Rp
         /mem/Read Rb
@@ -407,7 +407,7 @@ private NurseryShared = struct {
     .cancel: /thread/Atomic U32 = (/thread/Atomic U32).init 0
     .wake_read_fd: I32 = -1
     .wake_write_fd: I32 = -1
-    .first_err: /thread/Mutex (opt ptr 'Constant slice U8) = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+    .first_err: /thread/Mutex opt str 'Constant = (/thread/Mutex opt str 'Constant).init null
 }
 
 private signalWake = fun sh: ptr 'C NurseryShared -> () with [/mem/ReadWrite 'C, /host/Interop].
@@ -417,7 +417,7 @@ private signalWake = fun sh: ptr 'C NurseryShared -> () with [/mem/ReadWrite 'C,
         n = local USize 0
         _ = rt_fd_write sh.wake_write_fd (@b[0 ..< 1]).ptr 1 @n
 
-private recordNurseryErr = fun sh: ptr 'C NurseryShared, msg: ptr 'Constant slice U8 -> () with [
+private recordNurseryErr = fun sh: ptr 'C NurseryShared, msg: str 'Constant -> () with [
     /mem/ReadWrite 'C
     /host/Interop
 ].
@@ -519,7 +519,7 @@ with [
         .cancel = (/thread/Atomic U32).init 0
         .wake_read_fd = fds[0]
         .wake_write_fd = fds[1]
-        .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+        .first_err = (/thread/Mutex opt str 'Constant).init null
     }
     n = local (Nursery R){
         .shared = sh
@@ -595,7 +595,7 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             .cancel = (/thread/Atomic U32).init 0
             .wake_read_fd = fds[0]
             .wake_write_fd = fds[1]
-            .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+            .first_err = (/thread/Mutex opt str 'Constant).init null
         }
         .winner = (/thread/Atomic U32).init 0
         .res_a = null
@@ -689,7 +689,7 @@ with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
             .cancel = (/thread/Atomic U32).init 0
             .wake_read_fd = fds[0]
             .wake_write_fd = fds[1]
-            .first_err = (/thread/Mutex (opt ptr 'Constant slice U8)).init null
+            .first_err = (/thread/Mutex opt str 'Constant).init null
         }
         .res_a = null
         .res_b = null

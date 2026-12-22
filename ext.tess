@@ -3,12 +3,12 @@
 ;;;
 ;;; Freestanding standard library module supporting both native hosts and `wasm32` guests.
 
-private wasm_magic : array 8 U8 = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+private wasm_magic : array _ U8 = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
 
 private max_hook_nesting_depth : U32 = 64
 
 private readUleb32Slice = fun
-    bytes: ptr $Rb slice U8
+    bytes: str $Rb
     pos: ptr $Rp USize
     limit: USize
 -> opt U32 with [/mem/Read Rb, /mem/ReadWrite Rp].
@@ -30,9 +30,9 @@ private readUleb32Slice = fun
 ;;; Locate a named WebAssembly custom section (section ID 0) inside a `.wasm` binary buffer,
 ;;; returning a zero-copy slice of its raw payload bytes (excluding the section name), or `null`.
 public readCustomSection = fun
-    wasm_bytes: ptr $Rw slice U8
-    section_name: ptr $Rn slice U8
--> opt ptr Rw slice U8 with [/mem/Read Rw, /mem/Read Rn].
+    wasm_bytes: str $Rw
+    section_name: str $Rn
+-> opt str Rw with [/mem/Read Rw, /mem/Read Rn].
     when wasm_bytes.len < 8. return null
     hi = local USize 0
     while hi < 8.
@@ -57,33 +57,33 @@ public readCustomSection = fun
     null
 
 ;;; Locate and return the embedded `tess.abi` custom section JSON bytes inside a `.wasm` binary, or `null`.
-public readAbiSection = fun wasm_bytes: ptr $Rw slice U8 -> opt ptr Rw slice U8 with [/mem/Read Rw].
+public readAbiSection = fun wasm_bytes: str $Rw -> opt str Rw with [/mem/Read Rw].
     readCustomSection wasm_bytes "tess.abi"
 
 ;;; Locate and return the raw `tess.shaders` custom section bytes inside a `.wasm` binary, or `null`.
-public readShadersSection = fun wasm_bytes: ptr $Rw slice U8 -> opt ptr Rw slice U8 with [/mem/Read Rw].
+public readShadersSection = fun wasm_bytes: str $Rw -> opt str Rw with [/mem/Read Rw].
     readCustomSection wasm_bytes "tess.shaders"
 
 ;;; Locate and return the embedded `tess.mod` custom section JSON bytes inside a `.wasm` binary, or `null`.
-public readModSection = fun wasm_bytes: ptr $Rw slice U8 -> opt ptr Rw slice U8 with [/mem/Read Rw].
+public readModSection = fun wasm_bytes: str $Rw -> opt str Rw with [/mem/Read Rw].
     readCustomSection wasm_bytes "tess.mod"
 
 ;;; Zero-copy view of one inline shader entry decoded from a `tess.shaders` (`TSSH` v1) custom section.
 public EmbeddedShaderEntry = fun Rw: Region -> Type.
     struct {
         ;;; Shader identifier name (UTF-8 slice referencing the Wasm binary).
-        .name: ptr Rw slice U8
+        .name: str Rw
         ;;; Target architecture code (`0` = `spirv32`, `1` = `spirv64`).
         .target: U32 = 0
         ;;; Deterministic 64-bit reflection hash matching `.tess-spv.json`'s `spv_hash`.
         .spv_hash: U64 = 0
         ;;; Compact `.tess-spv.json` reflection manifest slice referencing the Wasm binary.
-        .manifest_json: ptr Rw slice U8
+        .manifest_json: str Rw
         ;;; Raw little-endian SPIR-V 1.6 bytes (length is a multiple of 4).
-        .spv_bytes: ptr Rw slice U8
+        .spv_bytes: str Rw
     }
 
-private readU32Le = fun bytes: ptr $Rw slice U8, pos: ptr $Rp USize -> opt U32 with [
+private readU32Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U32 with [
     /mem/Read Rw
     /mem/ReadWrite Rp
 ].
@@ -93,7 +93,7 @@ private readU32Le = fun bytes: ptr $Rw slice U8, pos: ptr $Rp USize -> opt U32 w
     pos.* <- p + 4
     v
 
-private readU64Le = fun bytes: ptr $Rw slice U8, pos: ptr $Rp USize -> opt U64 with [
+private readU64Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U64 with [
     /mem/Read Rw
     /mem/ReadWrite Rp
 ].
@@ -106,7 +106,7 @@ private readU64Le = fun bytes: ptr $Rw slice U8, pos: ptr $Rp USize -> opt U64 w
 ;;; Decode all inline shader entries from a `tess.shaders` (`TSSH` v1) custom section payload.
 public parseShadersSection = fun
     R: Region
-    sec_bytes: ptr $Rw slice U8
+    sec_bytes: str $Rw
 -> /mem/ArrayList R (EmbeddedShaderEntry Rw) with [
     /mem/Read Rw
     /mem/ReadWrite R
@@ -158,7 +158,7 @@ public parseShadersSection = fun
 ;;; Extract and decode all inline shaders embedded in a `.wasm` binary's `tess.shaders` custom section.
 public parseShadersFromWasm = fun
     R: Region
-    wasm_bytes: ptr $Rw slice U8
+    wasm_bytes: str $Rw
 -> /mem/ArrayList R (EmbeddedShaderEntry Rw) with [
     /mem/Read Rw
     /mem/ReadWrite R
@@ -171,11 +171,11 @@ public parseShadersFromWasm = fun
 
 private dupBytes = fun
     R: Region
-    src: ptr $Rs slice U8
+    src: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     (/mem/ArrayList R U8).fromSlice src
 
-private parseHexU64Prefixed = fun s: ptr $Rs slice U8 -> U64 with [/mem/Read Rs, /ctrl/Err].
+private parseHexU64Prefixed = fun s: str $Rs -> U64 with [/mem/Read Rs, /ctrl/Err].
     do
         /str/parseHexU64Prefixed s
     where
@@ -184,16 +184,16 @@ private parseHexU64Prefixed = fun s: ptr $Rs slice U8 -> U64 with [/mem/Read Rs,
 private requireStr = fun
     doc: ptr $Rd (/json/Document $R)
     obj: /json/NodeId
-    key: ptr 'Constant slice U8
-    msg: ptr 'Constant slice U8
--> ptr R slice U8 with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
+    key: str 'Constant
+    msg: str 'Constant
+-> str R with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
     doc.requireStr obj key msg
 
 private requireU32 = fun
     doc: ptr $Rd (/json/Document $R)
     obj: /json/NodeId
-    key: ptr 'Constant slice U8
-    msg: ptr 'Constant slice U8
+    key: str 'Constant
+    msg: str 'Constant
 -> U32 with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
     doc.requireU32 obj key msg
 
@@ -210,14 +210,14 @@ public MemAccess = enum [/attr/backing U8] {
 }
 
 ;;; Parse an access mode string (`"none"`, `"read"`, `"write"`, or `"read_write"`).
-public parseMemAccess = fun s: ptr $Rs slice U8 -> MemAccess with [/mem/Read Rs].
+public parseMemAccess = fun s: str $Rs -> MemAccess with [/mem/Read Rs].
     if /str/eql s "read_write". .read_write
     else if /str/eql s "read". .read
     else if /str/eql s "write". .write
     else .none
 
 ;;; Return the canonical JSON string name for a `MemAccess` mode.
-public memAccessName = fun a: MemAccess -> ptr 'Constant slice U8.
+public memAccessName = fun a: MemAccess -> str 'Constant.
     match a.
         .none => "none"
         .read => "read"
@@ -255,7 +255,7 @@ public ValType = enum [/attr/backing U8] {
 }
 
 ;;; Parse a WebAssembly value type name (`"i32"`, `"i64"`, `"f32"`, `"f64"`, `"v128"`, `"exnref"`).
-public parseValType = fun s: ptr $Rs slice U8 -> ValType with [/mem/Read Rs].
+public parseValType = fun s: str $Rs -> ValType with [/mem/Read Rs].
     if /str/eql s "i32". .i32
     else if /str/eql s "i64". .i64
     else if /str/eql s "f32". .f32
@@ -265,7 +265,7 @@ public parseValType = fun s: ptr $Rs slice U8 -> ValType with [/mem/Read Rs].
     else .other
 
 ;;; Return the canonical ABI string name for a `ValType`.
-public valTypeName = fun vt: ValType -> ptr 'Constant slice U8.
+public valTypeName = fun vt: ValType -> str 'Constant.
     match vt.
         .i32 => "i32"
         .i64 => "i64"
@@ -641,7 +641,7 @@ public AbiManifest = fun R: Region -> Type.
             self.exported_funcs.deinit ()
 
         ;;; Parse a `.tess-abi.json` (Schema v1 or v2) JSON byte slice into an `AbiManifest R`.
-        parse = fun json_bytes: ptr $Rb slice U8 -> Self
+        parse = fun json_bytes: str $Rb -> Self
             with [/mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 doc = local /json/parse R json_bytes
                 defer doc.deinit ()
@@ -923,27 +923,27 @@ public AbiManifest = fun R: Region -> Type.
                 out
 
         ;;; Extract and parse the embedded `tess.abi` custom section from a `.wasm` binary, or return `null` if absent.
-        parseFromWasm = fun wasm_bytes: ptr $Rw slice U8 -> opt Self
+        parseFromWasm = fun wasm_bytes: str $Rw -> opt Self
             with [/mem/Read Rw, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sec = readAbiSection wasm_bytes orelse return null
                 parse sec
 
         ;;; Parse from an explicit sidecar JSON slice when non-empty, falling back to the embedded `tess.abi` section.
         parseFromWasmOrJson = fun
-            wasm_bytes: ptr $Rw slice U8
-            sidecar_json: opt ptr $Rj slice U8
+            wasm_bytes: str $Rw
+            sidecar_json: opt str $Rj
         -> Self with [/mem/Read Rw, /mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             when sidecar_json is val sj, sj.len > 0.
                 return parse sj
             parseFromWasm wasm_bytes orelse /ctrl/fail 'AbiManifestMissing "Wasm module has no embedded 'tess.abi' custom section and no sidecar ABI JSON was provided"
 
         ;;; Return `true` when the guest exports a function named `name`.
-        hasExport = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> Bool
+        hasExport = fun self: ptr $Rs Self, name: str $Rn -> Bool
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 self.findExport name != null
 
         ;;; Look up an exported function descriptor by `name`.
-        findExport = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr R (ExportFuncInfo R)
+        findExport = fun self: ptr $Rs Self, name: str $Rn -> opt ptr R (ExportFuncInfo R)
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 n = self.exported_funcs.len ()
                 i = local USize 0
@@ -956,8 +956,8 @@ public AbiManifest = fun R: Region -> Type.
         ;;; Look up an imported function descriptor by `(mod_name, sym_name)`.
         findImportFunc = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
         -> opt ptr R (ImportFuncInfo R) with [
             /mem/Read Rs
             /mem/Read Rm
@@ -974,7 +974,7 @@ public AbiManifest = fun R: Region -> Type.
             null
 
         ;;; Look up a reachable composite type descriptor by `name`.
-        findType = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt ptr R (TypeInfo R)
+        findType = fun self: ptr $Rs Self, name: str $Rn -> opt ptr R (TypeInfo R)
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 n = self.types.len ()
                 i = local USize 0
@@ -987,8 +987,8 @@ public AbiManifest = fun R: Region -> Type.
         ;;; Look up an imported linear memory descriptor by `(mod_name, sym_name)`.
         findImportedMemory = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
         -> opt ptr R (ImportedMemoryInfo R) with [
             /mem/Read Rs
             /mem/Read Rm
@@ -1005,7 +1005,7 @@ public AbiManifest = fun R: Region -> Type.
             null
 
         ;;; Look up a Schema v2 boundary capability descriptor by `abi_name`.
-        findCapability = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> opt ptr R (CapabilityInfo R)
+        findCapability = fun self: ptr $Rs Self, abi_name: str $Ra -> opt ptr R (CapabilityInfo R)
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 n = self.capabilities.len ()
                 i = local USize 0
@@ -1016,18 +1016,18 @@ public AbiManifest = fun R: Region -> Type.
                 null
 
         ;;; Return `true` when the guest declares capability `abi_name`.
-        hasCapability = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> Bool
+        hasCapability = fun self: ptr $Rs Self, abi_name: str $Ra -> Bool
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 self.findCapability abi_name != null
 
         ;;; Return the standardized initial load hook export name (`"on_load"`, else compat `"on_init"`, else `null`).
-        loadHookName = fun self: ptr $Rs Self -> opt ptr 'Constant slice U8 with [/mem/Read Rs].
+        loadHookName = fun self: ptr $Rs Self -> opt str 'Constant with [/mem/Read Rs].
             if self.lifecycle.on_load. "on_load"
             else if self.lifecycle.on_init. "on_init"
             else null
 
         ;;; Return the standardized reload hook export name (`"on_reload"`, else `"on_load"`, else `"on_init"`, else `null`).
-        reloadHookName = fun self: ptr $Rs Self -> opt ptr 'Constant slice U8 with [/mem/Read Rs].
+        reloadHookName = fun self: ptr $Rs Self -> opt str 'Constant with [/mem/Read Rs].
             if self.lifecycle.on_reload. "on_reload"
             else if self.lifecycle.on_load. "on_load"
             else if self.lifecycle.on_init. "on_init"
@@ -1046,7 +1046,7 @@ public CapPolicy = enum [/attr/backing U8] {
 }
 
 ;;; Return the canonical string name of a `CapPolicy`.
-public capPolicyName = fun p: CapPolicy -> ptr 'Constant slice U8.
+public capPolicyName = fun p: CapPolicy -> str 'Constant.
     match p.
         .allow => "allow"
         .deny => "deny"
@@ -1072,7 +1072,7 @@ public ValidationIssueKind = enum [/attr/backing U8] {
 }
 
 ;;; Return a short canonical identifier string for a `ValidationIssueKind`.
-public validationIssueKindName = fun k: ValidationIssueKind -> ptr 'Constant slice U8.
+public validationIssueKindName = fun k: ValidationIssueKind -> str 'Constant.
     match k.
         .missing_capability => "missing_capability"
         .denied_capability => "denied_capability"
@@ -1147,8 +1147,8 @@ public ValidationReport = fun R: Region -> Type.
         addIssue = fun
             self: ptr $Rs Self
             kind: ValidationIssueKind
-            subject: ptr $Rsub slice U8
-            detail: ptr $Rdet slice U8
+            subject: str $Rsub
+            detail: str $Rdet
         -> () with [
             /mem/Read Rsub
             /mem/Read Rdet
@@ -1350,7 +1350,7 @@ public PolicySpec = fun R: Region -> Type.
             self.expected_types.deinit ()
 
         ;;; Find an existing capability rule for `abi_name`, or `null`.
-        findCapRule = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> opt ptr R (CapRule R)
+        findCapRule = fun self: ptr $Rs Self, abi_name: str $Ra -> opt ptr R (CapRule R)
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 i = local USize 0
                 while i < self.cap_rules.len ().
@@ -1362,9 +1362,9 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Set or replace the `CapPolicy` rule for capability `abi_name`.
         setCapPolicy = fun
             self: ptr $Rs Self
-            abi_name: ptr $Ra slice U8
+            abi_name: str $Ra
             policy: CapPolicy
-            reason: ptr $Rr slice U8
+            reason: str $Rr
         -> () with [
             /mem/Read Ra
             /mem/Read Rr
@@ -1393,12 +1393,12 @@ public PolicySpec = fun R: Region -> Type.
             }
 
         ;;; Mark capability `abi_name` as `.allow`.
-        allowCap = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> ()
+        allowCap = fun self: ptr $Rs Self, abi_name: str $Ra -> ()
             with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.setCapPolicy abi_name .allow ""
 
         ;;; Mark capability `abi_name` as `.deny` with diagnostic `reason`.
-        denyCap = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8, reason: ptr $Rr slice U8 -> ()
+        denyCap = fun self: ptr $Rs Self, abi_name: str $Ra, reason: str $Rr -> ()
             with [
                 /mem/Read Ra
                 /mem/Read Rr
@@ -1410,20 +1410,20 @@ public PolicySpec = fun R: Region -> Type.
                 self.setCapPolicy abi_name .deny reason
 
         ;;; Mark capability `abi_name` as `.mock`.
-        mockCap = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> ()
+        mockCap = fun self: ptr $Rs Self, abi_name: str $Ra -> ()
             with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.setCapPolicy abi_name .mock ""
 
         ;;; Mark capability `abi_name` as `.attenuate`.
-        attenuateCap = fun self: ptr $Rs Self, abi_name: ptr $Ra slice U8 -> ()
+        attenuateCap = fun self: ptr $Rs Self, abi_name: str $Ra -> ()
             with [/mem/Read Ra, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.setCapPolicy abi_name .attenuate ""
 
         ;;; Find a memory rule for `(mod_name, sym_name)`, or `null`.
         findMemRule = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
         -> opt ptr R (MemRule R) with [/mem/Read Rs, /mem/Read Rm, /mem/Read Ry, /mem/Read R].
             i = local USize 0
             while i < self.mem_rules.len ().
@@ -1436,8 +1436,8 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Allow imported memory `(mod_name, sym_name)` up to `max_access` and optional `max_pages`.
         allowMemory = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
             max_access: MemAccess
             max_pages: opt U32
         -> () with [
@@ -1477,8 +1477,8 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Attenuate an imported memory `(mod_name, sym_name)` to a narrower `max_access` mode (such as `.read`).
         attenuateMemory = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
             max_access: MemAccess
         -> () with [
             /mem/Read Rm
@@ -1510,9 +1510,9 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Deny an imported memory `(mod_name, sym_name)` with diagnostic `reason`.
         denyMemory = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
-            reason: ptr $Rr slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
+            reason: str $Rr
         -> () with [
             /mem/Read Rm
             /mem/Read Ry
@@ -1549,8 +1549,8 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Record a host-provided function import `(mod_name, sym_name)` and its Wasm signature.
         registerFuncSig = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
             wasm_params: ptr $Rp slice ValType
             wasm_results: ptr $Rr slice ValType
         -> () with [
@@ -1593,8 +1593,8 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Find a registered host function signature by `(mod_name, sym_name)`, or `null`.
         findFuncSig = fun
             self: ptr $Rs Self
-            mod_name: ptr $Rm slice U8
-            sym_name: ptr $Ry slice U8
+            mod_name: str $Rm
+            sym_name: str $Ry
         -> opt ptr R (FuncSigSpec R) with [/mem/Read Rs, /mem/Read Rm, /mem/Read Ry, /mem/Read R].
             i = local USize 0
             while i < self.provided_funcs.len ().
@@ -1607,7 +1607,7 @@ public PolicySpec = fun R: Region -> Type.
         ;;; Require that if the manifest mentions composite type `name`, its `layout_hash` (and optional size/align) matches.
         expectTypeHash = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             layout_hash: U64
             size_bytes: U64
             align_bytes: U64
@@ -1649,8 +1649,8 @@ private valTypeSlicesEql = fun a: ptr $Ra slice ValType, b: ptr $Rb slice ValTyp
 
 private formatModSym = fun
     R: Region
-    mod_name: ptr $Rm slice U8
-    sym_name: ptr $Rs slice U8
+    mod_name: str $Rm
+    sym_name: str $Rs
 -> /mem/ArrayList R U8 with [/mem/Read Rm, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     out = local (/mem/ArrayList R U8).empty
     unwind defer out.deinit ()
@@ -1901,10 +1901,10 @@ public HookOrder = newtype struct {
 public HookNext = effect [/attr/abi "tess.hook"].
     ;;; Invoke the next `around` interceptor (or base handler) for `chain_token`, passing `in_bytes`
     ;;; and writing the result payload into `out_buf`, returning the number of output bytes written.
-    next : fun chain_token: U32, in_bytes: ptr $R slice U8, out_buf: ptr R slice U8 -> U32
+    next : fun chain_token: U32, in_bytes: str $R, out_buf: str R -> U32
         with [/mem/ReadWrite R]
 
-private rawByteSlice = fun p: ptr $R $T, len: USize -> ptr R slice U8 with [/unsafe/Transmute].
+private rawByteSlice = fun p: ptr $R $T, len: USize -> str R with [/unsafe/Transmute].
     buf : ptr R buffer U8 = /refl/bitCast (ptr R buffer U8) p
     buf[0 ..< len]
 
@@ -1926,12 +1926,12 @@ public GuestHookDispatch = effect R: Region.
     ;;; Invoke guest hook `export_name` on `guest_id` for `phase`, writing result bytes into `out_buf`.
     callGuest : fun
         guest_id: U32
-        export_name: ptr R slice U8
+        export_name: str R
         phase: HookPhase
         chain_token: U32
-        in_bytes: ptr R slice U8
-        extra_bytes: ptr R slice U8
-        out_buf: ptr R slice U8
+        in_bytes: str R
+        extra_bytes: str R
+        out_buf: str R
     -> U32 with [/mem/ReadWrite R, /ctrl/Err]
 
 ;;; Type-erased native hook callback function pointer stored in `HookRegistry R`.
@@ -1939,9 +1939,9 @@ public HookRawFn = fun R: Region -> Type.
     ptr 'Constant (fun (
         ctx: opt ptr R Opaque
         chain_token: U32
-        in_bytes: ptr R slice U8
-        extra_bytes: ptr R slice U8
-        out_buf: ptr R slice U8
+        in_bytes: str R
+        extra_bytes: str R
+        out_buf: str R
     ) -> U32 with [
         /mem/ReadWrite R
         /mem/Alloc R
@@ -1953,8 +1953,8 @@ public HookRawFn = fun R: Region -> Type.
 public BaseRawFn = fun R: Region -> Type.
     ptr 'Constant (fun (
         ctx: opt ptr R Opaque
-        in_bytes: ptr R slice U8
-        out_buf: ptr R slice U8
+        in_bytes: str R
+        out_buf: str R
     ) -> U32 with [
         /mem/ReadWrite R
         /mem/Alloc R
@@ -2134,7 +2134,7 @@ public HookRegistry = fun R: Region -> Type.
         ;;; Define (or look up an existing) named hook point with raw byte payload sizes `in_size` and `out_size`.
         definePoint = fun
             self: ptr $Rs Self
-            name: ptr $Rn slice U8
+            name: str $Rn
             in_size: U32
             out_size: U32
         -> HookPointId with [
@@ -2161,7 +2161,7 @@ public HookRegistry = fun R: Region -> Type.
             pid
 
         ;;; Look up a defined hook point ID by name, or `null`.
-        findPoint = fun self: ptr $Rs Self, name: ptr $Rn slice U8 -> opt HookPointId
+        findPoint = fun self: ptr $Rs Self, name: str $Rn -> opt HookPointId
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 i = local USize 0
                 while i < self.points.len ().
@@ -2208,7 +2208,7 @@ public HookRegistry = fun R: Region -> Type.
             dep_rank: I32
             priority: I32
             guest_id: U32
-            export_name: ptr $Rn slice U8
+            export_name: str $Rn
         -> HookHandle with [
             /mem/Read Rn
             /mem/ReadWrite Rs
@@ -2340,8 +2340,8 @@ public HookRegistry = fun R: Region -> Type.
         stepAround = fun
             self: ptr $Rs Self
             chain_token: U32
-            in_bytes: ptr R slice U8
-            out_buf: ptr R slice U8
+            in_bytes: str R
+            out_buf: str R
         -> U32 with [
             /mem/ReadWrite Rs
             /mem/ReadWrite R
@@ -2422,8 +2422,8 @@ public HookRegistry = fun R: Region -> Type.
             point_id: HookPointId
             base_fn: BaseRawFn R
             base_ctx: opt ptr R Opaque
-            in_bytes: ptr $Ri slice U8
-            out_buf: ptr $Ro slice U8
+            in_bytes: str $Ri
+            out_buf: str $Ro
         -> U32 with [
             /mem/Read Ri
             /mem/ReadWrite Ro
@@ -2531,8 +2531,8 @@ public HookRegistry = fun R: Region -> Type.
             point_id: HookPointId
             base_fn: BaseRawFn R
             base_ctx: opt ptr R Opaque
-            in_bytes: ptr $Ri slice U8
-            out_buf: ptr $Ro slice U8
+            in_bytes: str $Ri
+            out_buf: str $Ro
         -> U32 with [
             /mem/Read Ri
             /mem/ReadWrite Ro
@@ -2546,7 +2546,7 @@ public HookRegistry = fun R: Region -> Type.
             where
                 (GuestHookDispatch R).callGuest _ _ _ _ _ _ _ => /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
 
-private readPortable = fun T: Type, bytes: ptr $Rb slice U8 -> T with [/mem/Read Rb, /ctrl/Err].
+private readPortable = fun T: Type, bytes: str $Rb -> T with [/mem/Read Rb, /ctrl/Err].
     sz : USize = /refl/sizeOf T
     when sz == 0.
         v = local T undefined
@@ -2557,7 +2557,7 @@ private readPortable = fun T: Type, bytes: ptr $Rb slice U8 -> T with [/mem/Read
     /mem/copy dst bytes[0 ..< sz]
     val_box
 
-private writePortable = fun T: Type, value: T, out_buf: ptr $Ro slice U8 -> U32 with [
+private writePortable = fun T: Type, value: T, out_buf: str $Ro -> U32 with [
     /mem/ReadWrite Ro
     /ctrl/Err
 ].
@@ -2638,7 +2638,7 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         .id: HookPointId = HookPointId 0
     } with
         ;;; Define (or look up) this typed hook point in `reg` under `name`.
-        define = fun reg: ptr $Rr (HookRegistry $R), name: ptr $Rn slice U8 -> Self
+        define = fun reg: ptr $Rr (HookRegistry $R), name: str $Rn -> Self
             with [/mem/Read Rn, /mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 in_sz = /instr/castWrap U32 (/refl/sizeOf In)
                 out_sz = /instr/castWrap U32 (/refl/sizeOf Out)
@@ -2785,7 +2785,7 @@ public HookPoint = fun In: Type, Out: Type -> Type.
             dep_rank: I32
             priority: I32
             guest_id: U32
-            export_name: ptr $Rn slice U8
+            export_name: str $Rn
         -> HookHandle with [
             /mem/Read Rn
             /mem/ReadWrite Rr

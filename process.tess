@@ -158,9 +158,9 @@ public CapturedOutput = fun R: Region -> Type.
         ;;; Child process exit status code.
         .exit_code: I32 = 0
         ;;; Captured standard output bytes allocated in region `R`.
-        .stdout: ptr R slice U8 = /mem/emptySlice R U8
+        .stdout: str R = /mem/emptySlice R U8
         ;;; Captured standard error bytes allocated in region `R`.
-        .stderr: ptr R slice U8 = /mem/emptySlice R U8
+        .stderr: str R = /mem/emptySlice R U8
         ;;; Peak resident set size of the child process in kibibytes.
         .max_rss_kb: U64 = 0
     } with
@@ -222,9 +222,9 @@ private statusFromCode = fun code: I32 -> ProcessStatus.
 ;;; Ambient subprocess execution capability targeting argv and capture buffer region `R`.
 public Process = effect R: Region.
     ;;; Launch a NUL-packed argv command inheriting stdio and return its launch status and exit code.
-    runRaw : fun argv_packed: ptr R slice U8 -> RunResult
+    runRaw : fun argv_packed: str R -> RunResult
     ;;; Launch a NUL-packed argv command capturing stdout and stderr into the provided buffers.
-    runCaptureRaw : fun argv_packed: ptr R slice U8, stdout_buf: ptr R slice U8, stderr_buf: ptr R slice U8 -> CaptureResult
+    runCaptureRaw : fun argv_packed: str R, stdout_buf: str R, stderr_buf: str R -> CaptureResult
 
 ;;; Fluent argv builder for running subprocesses via ambient `Process R`.
 public Command = fun R: Region -> Type.
@@ -239,7 +239,7 @@ public Command = fun R: Region -> Type.
         .stdin_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
     } with
         ;;; Construct a new command targeting executable `program`.
-        init = fun program: ptr $RP slice U8 -> Self
+        init = fun program: str $RP -> Self
             with [/mem/Read RP, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidArgument (/str/indexOfByte program 0 == null). "program path contains NUL byte"
                 buf = local (/mem/ArrayList R U8).empty
@@ -255,21 +255,21 @@ public Command = fun R: Region -> Type.
             self.stdin_buf.deinit ()
 
         ;;; Append a single command-line argument (must not contain NUL bytes).
-        arg = fun self: ptr $R2 Self, value: ptr $RA slice U8 -> ()
+        arg = fun self: ptr $R2 Self, value: str $RA -> ()
             with [/mem/ReadWrite R2, /mem/Read RA, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidArgument (/str/indexOfByte value 0 == null). "argument contains NUL byte"
                 self.argv_packed.appendSlice value
                 self.argv_packed.append 0
 
         ;;; Set the child process working directory to `dir`.
-        setCwd = fun self: ptr $R2 Self, dir: ptr $RC slice U8 -> ()
+        setCwd = fun self: ptr $R2 Self, dir: str $RC -> ()
             with [/mem/ReadWrite R2, /mem/Read RC, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidArgument (/str/indexOfByte dir 0 == null). "cwd contains NUL byte"
                 self.cwd_buf.clear ()
                 self.cwd_buf.appendSlice dir
 
         ;;; Set environment variable `key` to `val_s` in the child process.
-        setEnv = fun self: ptr $R2 Self, key: ptr $RK slice U8, val_s: ptr $RV slice U8 -> ()
+        setEnv = fun self: ptr $R2 Self, key: str $RK, val_s: str $RV -> ()
             with [
                 /mem/ReadWrite R2
                 /mem/Read RK
@@ -287,7 +287,7 @@ public Command = fun R: Region -> Type.
                 self.env_packed.append 0
 
         ;;; Remove environment variable `key` from the child process environment.
-        unsetEnv = fun self: ptr $R2 Self, key: ptr $RK slice U8 -> ()
+        unsetEnv = fun self: ptr $R2 Self, key: str $RK -> ()
             with [/mem/ReadWrite R2, /mem/Read RK, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidArgument (key.len > 0 and key[0] != '!' and /str/indexOfByte key 0 == null and /str/indexOfByte key '=' == null).
                     "invalid environment variable key"
@@ -296,7 +296,7 @@ public Command = fun R: Region -> Type.
                 self.env_packed.append 0
 
         ;;; Provide raw bytes to be written to the child process's standard input.
-        setStdin = fun self: ptr $R2 Self, bytes: ptr $RI slice U8 -> ()
+        setStdin = fun self: ptr $R2 Self, bytes: str $RI -> ()
             with [/mem/ReadWrite R2, /mem/Read RI, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.stdin_buf.clear ()
                 self.stdin_buf.appendSlice bytes
@@ -406,7 +406,7 @@ public Command = fun R: Region -> Type.
                 self.runCaptureExtSized 1048576
 
         ;;; Spawn as a background process, redirecting combined stdout and stderr to `log_path`.
-        spawnToFile = fun self: ptr $R2 Self, log_path: ptr $RL slice U8 -> Child
+        spawnToFile = fun self: ptr $R2 Self, log_path: str $RL -> Child
             with [/mem/Read R2, /mem/Read R, /mem/Read RL, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
@@ -429,7 +429,7 @@ public Command = fun R: Region -> Type.
                 { .pid = pid }
 
         ;;; Spawn as a background process, redirecting stdout and stderr to separate files.
-        spawnToFiles = fun self: ptr $R2 Self, out_path: ptr $RO slice U8, err_path: ptr $RE slice U8 -> Child
+        spawnToFiles = fun self: ptr $R2 Self, out_path: str $RO, err_path: str $RE -> Child
             with [/mem/Read R2, /mem/Read R, /mem/Read RO, /mem/Read RE, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
@@ -599,7 +599,7 @@ public MockProcess = fun R: Region -> Type.
             self.next_status <- status
 
         ;;; Configure the stdout and stderr payloads returned by subsequent capture calls.
-        setNextOutput = fun self: ptr $R2 Self, out_s: ptr $RO slice U8, err_s: ptr $RE slice U8 -> ()
+        setNextOutput = fun self: ptr $R2 Self, out_s: str $RO, err_s: str $RE -> ()
             with [
                 /mem/ReadWrite R2
                 /mem/Read RO
@@ -614,7 +614,7 @@ public MockProcess = fun R: Region -> Type.
                 self.next_stderr.appendSlice err_s
 
         ;;; Return the NUL-packed argv slice recorded from the most recent invocation.
-        lastPackedArgv = fun self: ptr $R2 Self -> ptr R slice U8 with [/mem/Read R2].
+        lastPackedArgv = fun self: ptr $R2 Self -> str R with [/mem/Read R2].
             self.last_argv.slice ()
 
         ;;; Execute `body` with `Process R` handled by this mock runner.

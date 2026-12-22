@@ -6,7 +6,7 @@
 ;;; verification across `x86_64`, `aarch64`, and `wasm32`.
 
 ;;; Eight-byte `.tesspack` file header magic (`"TESSPACK"`).
-public pack_magic : ptr 'Constant slice U8 = "TESSPACK"
+public pack_magic : str 'Constant = "TESSPACK"
 
 ;;; Current `.tesspack` binary format version.
 public pack_version : U32 = 1
@@ -25,7 +25,7 @@ private relOffsetAddr = fun base_addr: USize, rel_off: I32 -> USize.
         base_addr - USize neg_u32
 
 ;;; Strip any optional leading `"res://"` scheme and leading slashes from a virtual asset path.
-public normalizePath = fun path: ptr $R slice U8 -> ptr R slice U8 with [/mem/Read R].
+public normalizePath = fun path: str $R -> str R with [/mem/Read R].
     start = local USize 0
     when /str/startsWith path "res://".
         start <- 6
@@ -33,7 +33,7 @@ public normalizePath = fun path: ptr $R slice U8 -> ptr R slice U8 with [/mem/Re
         start <- start + 1
     path[start ..< path.len]
 
-private hashNormalizedPath = fun path: ptr $R slice U8 -> U64 with [/mem/Read R].
+private hashNormalizedPath = fun path: str $R -> U64 with [/mem/Read R].
     norm = normalizePath path
     when norm.len == 0. return 0
     h = local /hash/fnv_offset
@@ -44,7 +44,7 @@ private hashNormalizedPath = fun path: ptr $R slice U8 -> U64 with [/mem/Read R]
         i <- i + 1
     if h == 0. U64 1 else h
 
-private pathsMatchNormalized = fun a: ptr $Ra slice U8, b: ptr $Rb slice U8 -> Bool
+private pathsMatchNormalized = fun a: str $Ra, b: str $Rb -> Bool
     with [/mem/Read Ra, /mem/Read Rb].
         na = normalizePath a
         nb = normalizePath b
@@ -63,7 +63,7 @@ public AssetId = newtype U64 with
     invalid = Self 0
 
     ;;; Derive an `AssetId` from a virtual path (with or without `"res://"` prefix).
-    fromPath = fun path: ptr $R slice U8 -> Self with [/mem/Read R].
+    fromPath = fun path: str $R -> Self with [/mem/Read R].
         Self (hashNormalizedPath path)
 
     ;;; Return the raw 64-bit unsigned identifier value.
@@ -105,7 +105,7 @@ public Handle = fun T: Type -> Type.
             Self{ .id = id }
 
         ;;; Construct a typed `Handle T` from a virtual asset path (with or without `"res://"`).
-        fromPath = fun path: ptr $R slice U8 -> Self with [/mem/Read R].
+        fromPath = fun path: str $R -> Self with [/mem/Read R].
             Self{ .id = AssetId.fromPath path }
 
         ;;; Return the underlying 64-bit `AssetId`.
@@ -147,7 +147,7 @@ public RelStr = newtype struct {
         self.len == 0
 
     ;;; Resolve this self-relative string as a zero-copy UTF-8 byte slice in region `R`.
-    asSlice = fun self: ptr $R Self -> ptr R slice U8 with [/mem/Read R].
+    asSlice = fun self: ptr $R Self -> str R with [/mem/Read R].
         n = USize self.len
         when n == 0. return /mem/emptySlice R U8
         /unsafe/eraseAction do
@@ -157,7 +157,7 @@ public RelStr = newtype struct {
             buf[0 ..< n]
 
     ;;; Resolve this self-relative string while verifying its payload lies strictly within `buf`.
-    asSliceChecked = fun self: ptr $R Self, buf: ptr R slice U8 -> ptr R slice U8
+    asSliceChecked = fun self: ptr $R Self, buf: str R -> str R
         with [/mem/Read R, /ctrl/Err].
             n = USize self.len
             when n == 0. return /mem/emptySlice R U8
@@ -214,7 +214,7 @@ public RelSlice = fun T: Type -> Type.
             @sl[idx]
 
         ;;; Resolve this self-relative slice while verifying alignment and bounds within `buf`.
-        asSliceChecked = fun self: ptr $R Self, buf: ptr R slice U8 -> ptr R slice T
+        asSliceChecked = fun self: ptr $R Self, buf: str R -> ptr R slice T
             with [/mem/Read R, /ctrl/Err].
                 n = USize self.len
                 when n == 0. return /mem/emptySlice R T
@@ -268,7 +268,7 @@ public PackEntryInfo = struct {
     .kind: PackEntryKind = .raw_bytes
 }
 
-private decodeEntryAt = fun bytes: ptr $R slice U8, dir_offset: U32, idx: USize -> PackEntryInfo
+private decodeEntryAt = fun bytes: str $R, dir_offset: U32, idx: USize -> PackEntryInfo
     with [/mem/Read R].
         off = USize dir_offset + idx * pack_entry_size
         kind_raw = bytes[off + 38]
@@ -289,7 +289,7 @@ private decodeEntryAt = fun bytes: ptr $R slice U8, dir_offset: U32, idx: USize 
 public PackView = fun R: Region -> Type.
     newtype struct {
         ;;; Underlying validated `.tesspack` byte slice.
-        .bytes: ptr R slice U8
+        .bytes: str R
         ;;; Number of entries in the pack directory.
         .entry_count: U32 = 0
         ;;; Byte offset of the entry directory table.
@@ -298,7 +298,7 @@ public PackView = fun R: Region -> Type.
         .max_align: U32 = 8
     } with
         ;;; Validate and open a `.tesspack` binary bundle in place with zero allocations.
-        open = fun bytes: ptr R slice U8 -> Self with [/mem/Read R, /ctrl/Err].
+        open = fun bytes: str R -> Self with [/mem/Read R, /ctrl/Err].
             when bytes.len < pack_header_size.
                 /ctrl/fail 'CorruptPack "tesspack buffer smaller than 32-byte header"
             unless /str/eql bytes[0 ..< 8] pack_magic.
@@ -371,7 +371,7 @@ public PackView = fun R: Region -> Type.
             self.max_align
 
         ;;; Return the underlying `.tesspack` byte slice.
-        rawBytes = fun self: Self -> ptr R slice U8.
+        rawBytes = fun self: Self -> str R.
             self.bytes
 
         ;;; Decode metadata for directory entry `idx`.
@@ -381,7 +381,7 @@ public PackView = fun R: Region -> Type.
             decodeEntryAt self.bytes self.dir_offset idx
 
         ;;; Return the UTF-8 virtual path of directory entry `idx`.
-        entryPath = fun self: Self, idx: USize -> ptr R slice U8 with [/mem/Read R, /ctrl/Err].
+        entryPath = fun self: Self, idx: USize -> str R with [/mem/Read R, /ctrl/Err].
             ent = self.entryAt idx
             lo = USize ent.path_offset
             hi = lo + USize ent.path_len
@@ -400,7 +400,7 @@ public PackView = fun R: Region -> Type.
             lo
 
         ;;; Look up an entry by normalized virtual path (accepting optional `"res://"` prefix).
-        findEntry = fun self: Self, path: ptr $Rp slice U8 -> opt PackEntryInfo
+        findEntry = fun self: Self, path: str $Rp -> opt PackEntryInfo
             with [/mem/Read R, /mem/Read Rp].
                 target_hash = hashNormalizedPath path
                 idx = local self.lowerBoundHash target_hash
@@ -425,11 +425,11 @@ public PackView = fun R: Region -> Type.
             if ent.path_hash.raw () == target_hash. ent else null
 
         ;;; Return `true` when this pack contains an entry matching `path`.
-        has = fun self: Self, path: ptr $Rp slice U8 -> Bool with [/mem/Read R, /mem/Read Rp].
+        has = fun self: Self, path: str $Rp -> Bool with [/mem/Read R, /mem/Read Rp].
             self.findEntry path != null
 
         ;;; Return the raw payload byte slice for `path` (works for both raw and typed entries).
-        getBytes = fun self: Self, path: ptr $Rp slice U8 -> ptr R slice U8
+        getBytes = fun self: Self, path: str $Rp -> str R
             with [/mem/Read R, /mem/Read Rp, /ctrl/Err].
                 ent = self.findEntry path orelse /ctrl/fail 'AssetNotFound "asset path not found in tesspack"
                 lo = USize ent.data_offset
@@ -454,7 +454,7 @@ public PackView = fun R: Region -> Type.
                 /unsafe/eraseAction (/refl/bitCast (ptr R T) elem_addr)
 
         ;;; Return a zero-copy typed pointer `ptr R T` to the asset at `path` after verifying `layout_hash` and alignment.
-        getTyped = fun self: Self, T: Type, path: ptr $Rp slice U8 -> ptr R T
+        getTyped = fun self: Self, T: Type, path: str $Rp -> ptr R T
             with [/mem/Read R, /mem/Read Rp, /ctrl/Err].
                 ent = self.findEntry path orelse /ctrl/fail 'AssetNotFound "asset path not found in tesspack"
                 self.castEntryTyped T ent

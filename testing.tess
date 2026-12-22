@@ -22,7 +22,7 @@ public expectSliceEqual = fun expected: ptr $R1 slice $T, actual: ptr $R2 slice 
         expect (/mem/eql expected actual)
 
 ;;; Assert that two UTF-8 byte slices have identical contents.
-public expectEqualStrings = fun expected: ptr $R1 slice U8, actual: ptr $R2 slice U8 -> ()
+public expectEqualStrings = fun expected: str $R1, actual: str $R2 -> ()
     with [/mem/Read R1, /mem/Read R2, /ctrl/Err].
         expect (/str/eql expected actual)
 

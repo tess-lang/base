@@ -41,70 +41,70 @@ public clearFlag = fun flags: $T, mask: T -> T.
     /instr/bitAnd T flags (/instr/bitNot T mask)
 
 ;;; Read a little-endian unsigned 16-bit integer from `bytes` starting at byte index `off`.
-public readLeU16 = fun bytes: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+public readLeU16 = fun bytes: str $R, off: USize -> U16 with [/mem/Read R].
     U16 bytes[off] bor (U16 bytes[off + 1] bshl 8)
 
 ;;; Read a little-endian unsigned 32-bit integer from `bytes` starting at byte index `off`.
-public readLeU32 = fun bytes: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+public readLeU32 = fun bytes: str $R, off: USize -> U32 with [/mem/Read R].
     U32 bytes[off]
         bor (U32 bytes[off + 1] bshl 8)
         bor (U32 bytes[off + 2] bshl 16)
         bor (U32 bytes[off + 3] bshl 24)
 
 ;;; Read a little-endian unsigned 64-bit integer from `bytes` starting at byte index `off`.
-public readLeU64 = fun bytes: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+public readLeU64 = fun bytes: str $R, off: USize -> U64 with [/mem/Read R].
     lo = U64 (readLeU32 bytes off)
     hi = U64 (readLeU32 bytes (off + 4))
     lo bor (hi bshl 32)
 
 ;;; Write a little-endian unsigned 16-bit integer `v` into `bytes` starting at byte index `off`.
-public writeLeU16 = fun bytes: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+public writeLeU16 = fun bytes: str $R, off: USize, v: U16 -> () with [/mem/Write R].
     bytes[off] <- /instr/castWrap U8 v
     bytes[off + 1] <- /instr/castWrap U8 (v bshr 8)
 
 ;;; Write a little-endian unsigned 32-bit integer `v` into `bytes` starting at byte index `off`.
-public writeLeU32 = fun bytes: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+public writeLeU32 = fun bytes: str $R, off: USize, v: U32 -> () with [/mem/Write R].
     bytes[off] <- /instr/castWrap U8 v
     bytes[off + 1] <- /instr/castWrap U8 (v bshr 8)
     bytes[off + 2] <- /instr/castWrap U8 (v bshr 16)
     bytes[off + 3] <- /instr/castWrap U8 (v bshr 24)
 
 ;;; Write a little-endian unsigned 64-bit integer `v` into `bytes` starting at byte index `off`.
-public writeLeU64 = fun bytes: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+public writeLeU64 = fun bytes: str $R, off: USize, v: U64 -> () with [/mem/Write R].
     writeLeU32 bytes off (/instr/castWrap U32 v)
     writeLeU32 bytes (off + 4) (/instr/castWrap U32 (v bshr 32))
 
 ;;; Read a big-endian unsigned 16-bit integer from `bytes` starting at byte index `off`.
-public readBeU16 = fun bytes: ptr $R slice U8, off: USize -> U16 with [/mem/Read R].
+public readBeU16 = fun bytes: str $R, off: USize -> U16 with [/mem/Read R].
     (U16 bytes[off] bshl 8) bor U16 bytes[off + 1]
 
 ;;; Read a big-endian unsigned 32-bit integer from `bytes` starting at byte index `off`.
-public readBeU32 = fun bytes: ptr $R slice U8, off: USize -> U32 with [/mem/Read R].
+public readBeU32 = fun bytes: str $R, off: USize -> U32 with [/mem/Read R].
     (U32 bytes[off] bshl 24)
         bor (U32 bytes[off + 1] bshl 16)
         bor (U32 bytes[off + 2] bshl 8)
         bor U32 bytes[off + 3]
 
 ;;; Read a big-endian unsigned 64-bit integer from `bytes` starting at byte index `off`.
-public readBeU64 = fun bytes: ptr $R slice U8, off: USize -> U64 with [/mem/Read R].
+public readBeU64 = fun bytes: str $R, off: USize -> U64 with [/mem/Read R].
     hi = U64 (readBeU32 bytes off)
     lo = U64 (readBeU32 bytes (off + 4))
     (hi bshl 32) bor lo
 
 ;;; Write a big-endian unsigned 16-bit integer `v` into `bytes` starting at byte index `off`.
-public writeBeU16 = fun bytes: ptr $R slice U8, off: USize, v: U16 -> () with [/mem/Write R].
+public writeBeU16 = fun bytes: str $R, off: USize, v: U16 -> () with [/mem/Write R].
     bytes[off] <- /instr/castWrap U8 (v bshr 8)
     bytes[off + 1] <- /instr/castWrap U8 v
 
 ;;; Write a big-endian unsigned 32-bit integer `v` into `bytes` starting at byte index `off`.
-public writeBeU32 = fun bytes: ptr $R slice U8, off: USize, v: U32 -> () with [/mem/Write R].
+public writeBeU32 = fun bytes: str $R, off: USize, v: U32 -> () with [/mem/Write R].
     bytes[off] <- /instr/castWrap U8 (v bshr 24)
     bytes[off + 1] <- /instr/castWrap U8 (v bshr 16)
     bytes[off + 2] <- /instr/castWrap U8 (v bshr 8)
     bytes[off + 3] <- /instr/castWrap U8 v
 
 ;;; Write a big-endian unsigned 64-bit integer `v` into `bytes` starting at byte index `off`.
-public writeBeU64 = fun bytes: ptr $R slice U8, off: USize, v: U64 -> () with [/mem/Write R].
+public writeBeU64 = fun bytes: str $R, off: USize, v: U64 -> () with [/mem/Write R].
     writeBeU32 bytes off (/instr/castWrap U32 (v bshr 32))
     writeBeU32 bytes (off + 4) (/instr/castWrap U32 v)
 
@@ -194,12 +194,12 @@ private readBeU64Raw = readBeU64
 public ByteReader = fun R: Region -> Type.
     newtype struct {
         ;;; Underlying source byte slice.
-        .src: ptr R slice U8 = /mem/emptySlice R U8
+        .src: str R = /mem/emptySlice R U8
         ;;; Current byte offset into `src`.
         .pos: USize = 0
     } with
         ;;; Create a reader positioned at byte `0` of `src`.
-        init = fun src: ptr R slice U8 -> Self.
+        init = fun src: str R -> Self.
             Self{ .src = src, .pos = 0 }
 
         ;;; Number of unread bytes remaining in the buffer.
@@ -211,7 +211,7 @@ public ByteReader = fun R: Region -> Type.
             self.pos >= self.src.len
 
         ;;; Advance and return the next `n` bytes, unwinding `/ctrl/Reject` if truncated.
-        readBytes = fun self: ptr $Rs Self, n: USize -> ptr R slice U8
+        readBytes = fun self: ptr $Rs Self, n: USize -> str R
             with [/mem/ReadWrite Rs, /ctrl/Reject].
                 when n > self.remaining (). unwind ()
                 start = self.pos

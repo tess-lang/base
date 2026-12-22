@@ -78,11 +78,11 @@ public asCOpaque = fun p: ptr $R $T -> opt ptr 'C Opaque with [/unsafe/Transmute
     /refl/bitCast p
 
 ;;; Reinterpret a constant byte slice (`ptr 'Constant slice U8`) as a NUL-terminated C string.
-public cStr = fun s: ptr 'Constant slice U8 -> CStr with [/unsafe/Transmute].
+public cStr = fun s: str 'Constant -> CStr with [/unsafe/Transmute].
     /refl/bitCast s.ptr
 
 ;;; View a non-null NUL-terminated C string as a Tess byte slice (`ptr 'C slice U8`).
-public cStrToSlice = fun s: CStr -> ptr 'C slice U8 with [/host/Interop].
+public cStrToSlice = fun s: CStr -> str 'C with [/host/Interop].
     match s.
         null => /mem/emptySlice 'C U8
         val p => do
@@ -101,7 +101,7 @@ public cStrEql = fun a: CStr, b: CStr -> Bool with [/host/Interop].
 public CAllocator = fun R: Region -> Type.
     newtype () with
         ;;; Allocate `byte_len` bytes with power-of-two `alignment`, returning `null` on failure.
-        allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt ptr R slice U8 with [/host/Interop].
+        allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt str R with [/host/Interop].
             when byte_len == 0.
                 return /mem/emptySlice R U8
             when alignment <= 16.
@@ -126,11 +126,11 @@ public CAllocator = fun R: Region -> Type.
             null
 
         ;;; Attempt to resize an allocation in place (succeeds when shrinking `new_len <= buf.len`).
-        resizeRaw = fun self: Self, buf: ptr R slice U8, alignment: USize, new_len: USize -> Bool with [/host/Interop].
+        resizeRaw = fun self: Self, buf: str R, alignment: USize, new_len: USize -> Bool with [/host/Interop].
             new_len <= buf.len
 
         ;;; Release a byte slice previously allocated with `alignment`.
-        freeRaw = fun self: Self, buf: ptr R slice U8, alignment: USize -> () with [/host/Interop].
+        freeRaw = fun self: Self, buf: str R, alignment: USize -> () with [/host/Interop].
             when buf.len > 0.
                 if alignment <= 16.
                     free (/unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) buf.ptr))
