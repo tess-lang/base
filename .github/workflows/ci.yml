@@ -48,7 +48,7 @@ jobs:
           tess fmt --check *.tess
           for f in *.tess; do
             case "$f" in
-              build.tess|c.tess|fs.tess|host.tess|process.tess|thread.tess|time.tess|gpu.tess)
+              async.tess|build.tess|c.tess|fs.tess|host.tess|process.tess|thread.tess|time.tess|gpu.tess)
                 tess check --target=native --stdlib-root . "$f"
                 ;;
               *)
