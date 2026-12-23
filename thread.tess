@@ -940,13 +940,13 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     ].
         p: ptr 'C (ThreadPacket Arg Ret) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ThreadPacket Arg Ret)) raw_arg)
         res: ThreadResult Ret = do
-            (/mem/systemAllocator 'C).run fun.
-                /time/host_clock.run fun.
-                    /time/host_wall_clock.run fun.
-                        r: ThreadResult Ret = .ok (entry p.arg)
-                        r
+            r: ThreadResult Ret = .ok (entry p.arg)
+            r
         where
             /ctrl/Unwind e => .err e.msg
+            /mem/systemAllocator 'C
+            /time/host_clock
+            /time/host_wall_clock
         p.result <- res
         finishPacket p raw_arg
     h = local U64 0
@@ -980,16 +980,14 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     ].
         p: ptr 'C (ThreadPacket Arg Ret) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ThreadPacket Arg Ret)) raw_arg)
         res: ThreadResult Ret = do
-            (/mem/systemAllocator 'C).run fun.
-                /time/host_clock.run fun.
-                    /time/host_wall_clock.run fun.
-                        do
-                            r: ThreadResult Ret = .ok (entry p.arg)
-                            r
-                        where
-                            (Affinity Tag).check () => ()
+            r: ThreadResult Ret = .ok (entry p.arg)
+            r
         where
             /ctrl/Unwind e => .err e.msg
+            /mem/systemAllocator 'C
+            /time/host_clock
+            /time/host_wall_clock
+            (Affinity Tag).check () => ()
         p.result <- res
         finishPacket p raw_arg
     h = local U64 0
@@ -1050,13 +1048,12 @@ public Scope = fun R: Region, Borrow: Region -> Type.
                 p: ptr 'C (ScopedPacket Arg) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ScopedPacket Arg)) raw_arg)
                 ;; Soundness: `scope` joins every spawned thread in `defer` before `Borrow` ends.
                 /unsafe/eraseAction do
-                    do
-                        (/mem/systemAllocator 'C).run fun.
-                            /time/host_clock.run fun.
-                                /time/host_wall_clock.run fun.
-                                    entry p.arg
-                    where
-                        /ctrl/Unwind e => p.err_msg <- e.msg
+                    entry p.arg
+                where
+                    /ctrl/Unwind e => p.err_msg <- e.msg
+                    /mem/systemAllocator 'C
+                    /time/host_clock
+                    /time/host_wall_clock
             h = local U64 0
             rc = rt_thread_spawn tramp raw @h
             when rc != 0.

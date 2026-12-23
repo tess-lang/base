@@ -2,10 +2,12 @@
 ;;; and ambient `Clock` / `WallClock` effects (`/time/*`).
 ;;;
 ;;; ```tess
-;;; /time/host_clock.run fun.
+;;; do
 ;;;     t0 = /time/now ()
 ;;;     dt = /time/elapsed t0
 ;;;     _ = dt.asMs ()
+;;; where
+;;;     /time/host_clock
 ;;; ```
 
 ;;; Signed nanosecond duration (`I128`), immune to year-2262 overflow and subtraction underflow.

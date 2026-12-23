@@ -2,11 +2,12 @@
 ;;; effects, OS readiness polling, non-blocking pipes, nurseries, and worker thread pools.
 ;;;
 ;;; ```tess
-;;; /time/host_clock.run fun.
-;;;     ans = /async/blockOn fun.
-;;;         /async/sleep (/time/Duration.fromMs 10)
-;;;         I32 42
-;;;     _ = ans
+;;; ans = do
+;;;     /async/sleep (/time/Duration.fromMs 10)
+;;;     I32 42
+;;; where
+;;;     /time/host_clock
+;;;     /async/blockOn
 ;;; ```
 
 private rt_poll_fd2 =

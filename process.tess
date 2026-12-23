@@ -4,12 +4,14 @@
 ;;; (no shell interpolation, executes via `execvp`, portable across native and Wasm32).
 ;;;
 ;;; ```tess
-;;; (/process/hostProcess 'C).run fun.
+;;; do
 ;;;     cmd = local (/process/Command 'C).init "echo"
 ;;;     defer cmd.deinit ()
 ;;;     cmd.arg "hello"
 ;;;     out = local cmd.runCapture ()
 ;;;     defer out.deinit ()
+;;; where
+;;;     /process/hostProcess 'C
 ;;; ```
 
 ;;; 24-byte target-invariant capture metadata layout.

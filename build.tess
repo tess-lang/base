@@ -654,11 +654,13 @@ private RawTaskFn = fun R: Region -> Type.
 
 private wrapTask = fun R: Region, erase fn_cb: TaskFn R -> RawTaskFn R.
     fun ctx: ptr R (BuildCtx R) -> () with [/mem/ReadWrite R, /host/Interop, /ctrl/Err].
-        (/mem/systemAllocator R).run fun.
-            (/fs/hostFsRead R).run fun.
-                (/fs/hostFsWrite R).run fun.
-                    (/process/hostProcess R).run fun.
-                        fn_cb ctx
+        do
+            fn_cb ctx
+        where
+            /mem/systemAllocator R
+            /fs/hostFsRead R
+            /fs/hostFsWrite R
+            /process/hostProcess R
 
 private StepNode = fun R: Region -> Type.
     newtype struct {
