@@ -10,9 +10,6 @@ concurrency:
   group: base-ci-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  TESS_TOOLCHAIN: edge
-
 jobs:
   verify-base:
     name: Verify Base Library (${{ matrix.target }})
@@ -32,14 +29,34 @@ jobs:
         with:
           path: base
 
-      - name: Install Tess toolchain via tessup
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          (curl -fsSL https://tess-lang.dev/install.sh || curl -fsSL https://raw.githubusercontent.com/tess-lang/tessup/main/scripts/install.sh) | sh -s -- --no-modify-path --version "$TESS_TOOLCHAIN"
-          echo "$HOME/.tess/bin" >> "$GITHUB_PATH"
-          "$HOME/.tess/bin/tess" version
+      - name: Checkout tess
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/tess
+          path: tess
+
+      - name: Checkout mica
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/mica
+          path: mica
+
+      - name: Checkout granite
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/granite
+          path: granite
+
+      - name: Checkout stage0 seed
+        uses: actions/checkout@v4
+        with:
+          repository: tess-lang/stage0
+          path: stage0
+
+      - name: Bootstrap tess-min from Stage 0
+        uses: ./tess/.github/actions/bootstrap-min
+        with:
+          target: ${{ matrix.target }}
 
       - name: Format check & typecheck all base modules (native & wasm32)
         shell: bash
