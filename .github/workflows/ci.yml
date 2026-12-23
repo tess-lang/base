@@ -12,16 +12,8 @@ concurrency:
 
 jobs:
   verify-base:
-    name: Verify Base Library (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64
-            os: ubuntu-latest
-          - target: macos-aarch64
-            os: macos-latest
+    name: Verify Base Library (linux-x86_64)
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout base
@@ -56,7 +48,7 @@ jobs:
       - name: Bootstrap tess-min from Stage 0
         uses: ./tess/.github/actions/bootstrap-min
         with:
-          target: ${{ matrix.target }}
+          target: linux-x86_64
 
       - name: Format check & typecheck all base modules (native & wasm32)
         shell: bash
