@@ -490,6 +490,342 @@ public formatHex = fun buf: str $R, val_in: U64 -> str R
         /mem/move buf[0 ..< written] tmp[t_pos ..< 16]
         buf[0 ..< written]
 
+;;; Format an unsigned 64-bit integer into `buf` in uppercase base 16 and return the written sub-slice.
+public formatHexUpper = fun buf: str $R, val_in: U64 -> str R
+    with [/mem/ReadWrite R, /ctrl/Reject].
+        formatRadixU64 buf val_in 16 true
+
+;;; Format an unsigned 64-bit integer into `buf` in base `radix` (`2`, `8`, `10`, or `16`) and return the written sub-slice.
+public formatRadixU64 = fun buf: str $R, val_in: U64, radix: U8, upper: Bool -> str R
+    with [/mem/ReadWrite R, /ctrl/Reject].
+        when buf.len == 0 or radix < 2 or radix > 16. unwind ()
+        when val_in == 0.
+            buf[0] <- '0'
+            return buf[0 ..< 1]
+
+        digits = if upper. "0123456789ABCDEF" else "0123456789abcdef"
+        base = U64 radix
+        mag = local val_in
+        tmp = local [U8 0] ** 64
+        t_pos = local USize 64
+        while mag > 0.
+            t_pos <- t_pos - 1
+            d = /instr/castWrap USize (mag % base)
+            tmp[t_pos] <- digits[d]
+            mag <- mag / base
+
+        written = 64 - t_pos
+        when written > buf.len. unwind ()
+        /mem/move buf[0 ..< written] tmp[t_pos ..< 64]
+        buf[0 ..< written]
+
+;;; Format an unsigned 256-bit integer into `buf` in base `radix` (`2`, `8`, `10`, or `16`) and return the written sub-slice.
+public formatRadixU256 = fun buf: str $R, val_in: U256, radix: U8, upper: Bool -> str R
+    with [/mem/ReadWrite R, /ctrl/Reject].
+        when buf.len == 0 or radix < 2 or radix > 16. unwind ()
+        when val_in == U256 0.
+            buf[0] <- '0'
+            return buf[0 ..< 1]
+
+        digits = if upper. "0123456789ABCDEF" else "0123456789abcdef"
+        base = U256 radix
+        mag = local val_in
+        tmp = local [U8 0] ** 256
+        t_pos = local USize 256
+        while mag > U256 0.
+            t_pos <- t_pos - 1
+            d = /instr/castWrap USize (mag % base)
+            tmp[t_pos] <- digits[d]
+            mag <- mag / base
+
+        written = 256 - t_pos
+        when written > buf.len. unwind ()
+        /mem/move buf[0 ..< written] tmp[t_pos ..< 256]
+        buf[0 ..< written]
+
+;;; Format an IEEE-754 `F64` into `buf` in fixed-point decimal notation with `prec` fractional digits (clamped to `0..=18`).
+public formatF64Fixed = fun buf: str $R, val_in: F64, prec: USize -> str R
+    with [/mem/ReadWrite R, /ctrl/Reject].
+        bits : U64 = /refl/bitCast U64 val_in
+        neg = bits bshr 63 != 0
+        exp_bits = (bits bshr 52) band 0x7ff
+        mant_bits = bits band 0x000f_ffff_ffff_ffff
+
+        when exp_bits == 0x7ff.
+            when mant_bits != 0.
+                when buf.len < 3. unwind ()
+                buf[0] <- 'n'
+                buf[1] <- 'a'
+                buf[2] <- 'n'
+                return buf[0 ..< 3]
+            when neg.
+                when buf.len < 4. unwind ()
+                buf[0] <- '-'
+                buf[1] <- 'i'
+                buf[2] <- 'n'
+                buf[3] <- 'f'
+                return buf[0 ..< 4]
+            when buf.len < 3. unwind ()
+            buf[0] <- 'i'
+            buf[1] <- 'n'
+            buf[2] <- 'f'
+            return buf[0 ..< 3]
+
+        p = if prec > 18. USize 18 else prec
+        pos = local USize 0
+        when neg.
+            when pos >= buf.len. unwind ()
+            buf[pos] <- '-'
+            pos <- pos + 1
+
+        mag = local if neg. -val_in else val_in
+        when mag == F64 0.0.
+            when pos >= buf.len. unwind ()
+            buf[pos] <- '0'
+            pos <- pos + 1
+            when p > 0.
+                when pos + 1 + p > buf.len. unwind ()
+                buf[pos] <- '.'
+                pos <- pos + 1
+                zi = local USize 0
+                while zi < p.
+                    buf[pos] <- '0'
+                    pos <- pos + 1
+                    zi <- zi + 1
+            return buf[0 ..< pos]
+
+        ;; Large magnitudes exceeding U64 range: emit normalized significant digits followed by zeros.
+        when mag >= 1.0e18.
+            exp10 = local I32 0
+            while mag >= 1.0e16.
+                mag <- mag / 1.0e16
+                exp10 <- exp10 + 16
+            while mag >= 1.0e8.
+                mag <- mag / 1.0e8
+                exp10 <- exp10 + 8
+            while mag >= 1.0e4.
+                mag <- mag / 1.0e4
+                exp10 <- exp10 + 4
+            while mag >= 100.0.
+                mag <- mag / 100.0
+                exp10 <- exp10 + 2
+            while mag >= 10.0.
+                mag <- mag / 10.0
+                exp10 <- exp10 + 1
+            int_digits = /instr/castWrap USize (exp10 + 1)
+            need = int_digits + (if p > 0. p + 1 else 0)
+            when pos + need > buf.len. unwind ()
+            di = local USize 0
+            while di < int_digits.
+                if di < 17.
+                    fl = /math/floor mag
+                    d = /instr/floatToIntSat U8 (/math/clamp fl 0.0 9.0)
+                    buf[pos] <- '0' + d
+                    mag <- (mag - /instr/intToFloat F64 (U32 d)) * 10.0
+                else
+                    buf[pos] <- '0'
+                pos <- pos + 1
+                di <- di + 1
+            when p > 0.
+                buf[pos] <- '.'
+                pos <- pos + 1
+                fi = local USize 0
+                while fi < p.
+                    buf[pos] <- '0'
+                    pos <- pos + 1
+                    fi <- fi + 1
+            return buf[0 ..< pos]
+
+        int_part = local /instr/floatToInt U64 (/math/floor mag)
+        rem = local mag - /instr/intToFloat F64 int_part
+        fdigs = local [U8 0] ** 20
+        fi = local USize 0
+        while fi <= p.
+            rem <- rem * 10.0
+            fl = /math/floor rem
+            d = /instr/floatToIntSat U8 (/math/clamp fl 0.0 9.0)
+            fdigs[fi] <- d
+            rem <- rem - /instr/intToFloat F64 (U32 d)
+            fi <- fi + 1
+
+        when fdigs[p] >= 5.
+            carry = local true
+            ci = local p
+            while ci > 0 and carry.
+                ci <- ci - 1
+                if fdigs[ci] == 9.
+                    fdigs[ci] <- 0
+                else
+                    fdigs[ci] <- fdigs[ci] + 1
+                    carry <- false
+            when carry.
+                int_part <- int_part + 1
+
+        ibuf = local [U8 0] ** 24
+        isl = formatUInt ibuf[0 ..< 24] int_part
+        when pos + isl.len > buf.len. unwind ()
+        /mem/move buf[pos ..< pos + isl.len] isl
+        pos <- pos + isl.len
+        when p > 0.
+            when pos + 1 + p > buf.len. unwind ()
+            buf[pos] <- '.'
+            pos <- pos + 1
+            oi = local USize 0
+            while oi < p.
+                buf[pos] <- '0' + fdigs[oi]
+                pos <- pos + 1
+                oi <- oi + 1
+        buf[0 ..< pos]
+
+;;; Format an IEEE-754 `F64` into `buf` in scientific notation (`e` or `E`) with `prec` fractional digits (clamped to `0..=17`).
+public formatF64Exp = fun buf: str $R, val_in: F64, prec: USize, upper: Bool -> str R
+    with [/mem/ReadWrite R, /ctrl/Reject].
+        bits : U64 = /refl/bitCast U64 val_in
+        neg = bits bshr 63 != 0
+        exp_bits = (bits bshr 52) band 0x7ff
+        mant_bits = bits band 0x000f_ffff_ffff_ffff
+
+        when exp_bits == 0x7ff.
+            when mant_bits != 0.
+                when buf.len < 3. unwind ()
+                buf[0] <- 'n'
+                buf[1] <- 'a'
+                buf[2] <- 'n'
+                return buf[0 ..< 3]
+            when neg.
+                when buf.len < 4. unwind ()
+                buf[0] <- '-'
+                buf[1] <- 'i'
+                buf[2] <- 'n'
+                buf[3] <- 'f'
+                return buf[0 ..< 4]
+            when buf.len < 3. unwind ()
+            buf[0] <- 'i'
+            buf[1] <- 'n'
+            buf[2] <- 'f'
+            return buf[0 ..< 3]
+
+        p = if prec > 17. USize 17 else prec
+        ech : U8 = if upper. 'E' else 'e'
+        pos = local USize 0
+        when neg.
+            when pos >= buf.len. unwind ()
+            buf[pos] <- '-'
+            pos <- pos + 1
+
+        mag = local if neg. -val_in else val_in
+        when mag == F64 0.0.
+            need = 1 + (if p > 0. p + 1 else 0) + 4
+            when pos + need > buf.len. unwind ()
+            buf[pos] <- '0'
+            pos <- pos + 1
+            when p > 0.
+                buf[pos] <- '.'
+                pos <- pos + 1
+                zi = local USize 0
+                while zi < p.
+                    buf[pos] <- '0'
+                    pos <- pos + 1
+                    zi <- zi + 1
+            buf[pos] <- ech
+            buf[pos + 1] <- '+'
+            buf[pos + 2] <- '0'
+            buf[pos + 3] <- '0'
+            return buf[0 ..< pos + 4]
+
+        exp10 = local I32 0
+        while mag >= 1.0e16.
+            mag <- mag / 1.0e16
+            exp10 <- exp10 + 16
+        while mag >= 1.0e8.
+            mag <- mag / 1.0e8
+            exp10 <- exp10 + 8
+        while mag >= 1.0e4.
+            mag <- mag / 1.0e4
+            exp10 <- exp10 + 4
+        while mag >= 100.0.
+            mag <- mag / 100.0
+            exp10 <- exp10 + 2
+        while mag >= 10.0.
+            mag <- mag / 10.0
+            exp10 <- exp10 + 1
+        while mag < 1.0e-16.
+            mag <- mag * 1.0e16
+            exp10 <- exp10 - 16
+        while mag < 1.0e-8.
+            mag <- mag * 1.0e8
+            exp10 <- exp10 - 8
+        while mag < 1.0e-4.
+            mag <- mag * 1.0e4
+            exp10 <- exp10 - 4
+        while mag < 0.01.
+            mag <- mag * 100.0
+            exp10 <- exp10 - 2
+        while mag < 1.0.
+            mag <- mag * 10.0
+            exp10 <- exp10 - 1
+
+        digs = local [U8 0] ** 20
+        di = local USize 0
+        while di <= p + 1.
+            fl = /math/floor mag
+            d = /instr/floatToIntSat U8 (/math/clamp fl 0.0 9.0)
+            digs[di] <- d
+            mag <- (mag - /instr/intToFloat F64 (U32 d)) * 10.0
+            di <- di + 1
+
+        when digs[p + 1] >= 5.
+            carry = local true
+            ci = local p + 1
+            while ci > 0 and carry.
+                ci <- ci - 1
+                if digs[ci] == 9.
+                    digs[ci] <- 0
+                else
+                    digs[ci] <- digs[ci] + 1
+                    carry <- false
+            when carry.
+                digs[0] <- 1
+                zi = local USize 1
+                while zi <= p.
+                    digs[zi] <- 0
+                    zi <- zi + 1
+                exp10 <- exp10 + 1
+
+        when pos + 1 > buf.len. unwind ()
+        buf[pos] <- '0' + digs[0]
+        pos <- pos + 1
+        when p > 0.
+            when pos + 1 + p > buf.len. unwind ()
+            buf[pos] <- '.'
+            pos <- pos + 1
+            oi = local USize 1
+            while oi <= p.
+                buf[pos] <- '0' + digs[oi]
+                pos <- pos + 1
+                oi <- oi + 1
+        when pos + 2 > buf.len. unwind ()
+        buf[pos] <- ech
+        pos <- pos + 1
+        e_abs = local U64 0
+        if exp10 < 0.
+            buf[pos] <- '-'
+            e_abs <- /instr/castWrap U64 (-exp10)
+        else
+            buf[pos] <- '+'
+            e_abs <- /instr/castWrap U64 exp10
+        pos <- pos + 1
+        when e_abs < 10.
+            when pos >= buf.len. unwind ()
+            buf[pos] <- '0'
+            pos <- pos + 1
+        ebuf = local [U8 0] ** 16
+        esl = formatUInt ebuf[0 ..< 16] e_abs
+        when pos + esl.len > buf.len. unwind ()
+        /mem/move buf[pos ..< pos + esl.len] esl
+        pos <- pos + esl.len
+        buf[0 ..< pos]
+
 ;;; parses an unsigned hexadecimal integer (without `0x` prefix) into `U64`
 public parseHexU64 = fun s: str $R -> U64
     with [/mem/Read R, /ctrl/Reject].
