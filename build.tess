@@ -145,10 +145,6 @@ private envOrDefault = fun key: str 'Constant, fallback: str 'Constant -> str 'C
     v = (/host/envGet key) catch ""
     if v.len > 0. v else fallback
 
-private appendOwned = fun out: ptr $Ro (OwnedStr $R), s: str $Rs -> ()
-    with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        out.appendSlice s
-
 private makeOwned = fun R: Region, s: str $Rs -> OwnedStr R
     with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         out = local (OwnedStr R).empty
@@ -312,39 +308,27 @@ public BuildCtx = fun R: Region -> Type.
             self.verbose
 
         ;;; Return the host operating system.
-        hostOs = fun self: ptr $R2 Self -> /host/HostOs with [/mem/Read R2, /host/Interop].
+        hostOs = fun self: ptr $R2 Self -> /host/HostOs with [/host/Interop].
             /host/os ()
 
         ;;; Return the host CPU architecture.
-        hostArch = fun self: ptr $R2 Self -> /host/HostArch with [/mem/Read R2, /host/Interop].
+        hostArch = fun self: ptr $R2 Self -> /host/HostArch with [/host/Interop].
             /host/arch ()
 
         ;;; Return the platform C++ standard library link name (`"c++"` on macOS, `"stdc++"` elsewhere).
-        cppStdLib = fun self: ptr $R2 Self -> str 'Constant with [
-            /mem/Read R2
-            /host/Interop
-        ].
+        cppStdLib = fun self: ptr $R2 Self -> str 'Constant with [/host/Interop].
             if /host/os () == .macos. "c++" else "stdc++"
 
         ;;; Resolve the C compiler executable from `$CC` (defaults to `"cc"`).
-        resolveCc = fun self: ptr $R2 Self -> str 'Constant with [
-            /mem/Read R2
-            /host/Interop
-        ].
+        resolveCc = fun self: ptr $R2 Self -> str 'Constant with [/host/Interop].
             envOrDefault "CC" "cc"
 
         ;;; Resolve the C++ compiler executable from `$CXX` (defaults to `"c++"`).
-        resolveCxx = fun self: ptr $R2 Self -> str 'Constant with [
-            /mem/Read R2
-            /host/Interop
-        ].
+        resolveCxx = fun self: ptr $R2 Self -> str 'Constant with [/host/Interop].
             envOrDefault "CXX" "c++"
 
         ;;; Resolve the static archiver executable from `$AR` (defaults to `"ar"`).
-        resolveAr = fun self: ptr $R2 Self -> str 'Constant with [
-            /mem/Read R2
-            /host/Interop
-        ].
+        resolveAr = fun self: ptr $R2 Self -> str 'Constant with [/host/Interop].
             envOrDefault "AR" "ar"
 
         ;;; Query a `-Dkey=value` build option, returning the last matching value if repeated.
@@ -403,14 +387,14 @@ public BuildCtx = fun R: Region -> Type.
 
         ;;; Print a formatted build progress line (`==> <msg>`) to stdout.
         log = fun self: ptr $R2 Self, msg: str $Rm -> ()
-            with [/mem/Read R2, /mem/Read Rm, /host/Interop].
+            with [/mem/Read Rm, /host/Interop].
                 /io/stdout.writeAll "==> "
                 /io/stdout.writeAll msg
                 /io/stdout.writeAll "\n"
 
         ;;; Return `true` if `out_path` does not exist or any path in `inputs` is newer than `out_path`.
         isStaleOne = fun self: ptr $R2 Self, out_path: str $Ro, inputs: ptr $Ri slice str $Rs -> Bool
-            with [/mem/Read R2, /mem/Read Ro, /mem/Read Ri, /mem/Read Rs, /fs/FsRead R].
+            with [/mem/Read Ro, /mem/Read Ri, /mem/Read Rs, /fs/FsRead R].
                 out_st_opt : opt /fs/FileStat = (/fs/stat R out_path) catch null
                 out_st = out_st_opt orelse return true
                 i = local USize 0
@@ -424,7 +408,6 @@ public BuildCtx = fun R: Region -> Type.
         ;;; Write `data` to `path` only if missing or changed, returning `true` when written.
         writeFileIfChanged = fun self: ptr $R2 Self, path: str $Rp, data: str $Rd -> Bool
             with [
-                /mem/Read R2
                 /mem/Read Rp
                 /mem/Read Rd
                 /mem/ReadWrite R
@@ -446,7 +429,6 @@ public BuildCtx = fun R: Region -> Type.
         ;;; Return `true` if `prog` is available on `PATH` (`where.exe` on Windows, `which` on Unix).
         hasTool = fun self: ptr $R2 Self, prog: str $Rp -> Bool
             with [
-                /mem/Read R2
                 /mem/Read Rp
                 /mem/ReadWrite R
                 /mem/Alloc R
@@ -482,7 +464,7 @@ public BuildCtx = fun R: Region -> Type.
 
         ;;; Run a command inheriting stdio and unwind `'BuildStepFailed` on non-zero exit.
         runChecked = fun self: ptr $R2 Self, cmd: ptr $Rc (/process/Command R), label: str 'Constant -> ()
-            with [/mem/Read R2, /mem/Read Rc, /mem/Read R, /host/Interop, /ctrl/Err].
+            with [/mem/Read Rc, /mem/Read R, /host/Interop, /ctrl/Err].
                 rc = cmd.runExt ()
                 when rc != 0.
                     /io/stderr.writeAll "error[build]: "

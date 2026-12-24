@@ -85,7 +85,7 @@ public decodeUtf8 = fun bytes: str $R, pos: USize -> opt DecodedCp with [/mem/Re
 
 ;;; Encode scalar `cp` into `dst` as UTF-8, returning the number of bytes written or `null` if invalid or too small.
 public encodeUtf8 = fun cp: U32, dst: str $R -> opt U8 with [/mem/Write R].
-    when not isScalar cp. return null
+    unless isScalar cp. return null
     if cp < 0x80.
         when dst.len < 1. return null
         dst[0] <- /instr/castWrap U8 cp
@@ -211,7 +211,7 @@ public utf16Len = fun bytes: str $R -> USize with [/mem/Read R].
 
 ;;; Encode scalar `cp` into UTF-16 code units in `dst`, returning the unit count written or `null` if invalid or too small.
 public encodeUtf16 = fun cp: U32, dst: ptr $R slice U16 -> opt U8 with [/mem/Write R].
-    when not isScalar cp. return null
+    unless isScalar cp. return null
     if cp < 0x10000.
         when dst.len < 1. return null
         dst[0] <- /instr/castWrap U16 cp
@@ -227,7 +227,7 @@ public encodeUtf16 = fun cp: U32, dst: ptr $R slice U16 -> opt U8 with [/mem/Wri
 public decodeUtf16 = fun units: ptr $R slice U16, pos: USize -> opt DecodedCp with [/mem/Read R].
     when pos >= units.len. return null
     u0 = units[pos]
-    when not isSurrogate u0.
+    unless isSurrogate u0.
         return DecodedCp{ .cp = U32 u0, .len = 1 }
     when isHighSurrogate u0 and pos + 1 < units.len.
         when decodeSurrogatePair u0 units[pos + 1] is val cp.

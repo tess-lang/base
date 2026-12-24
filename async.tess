@@ -480,8 +480,7 @@ public Nursery = fun R: Region -> Type.
             /mem/ReadWrite Rs
             /mem/ReadWrite R
             /mem/Alloc R
-            /mem/ReadWrite 'C
-            /mem/Alloc 'C
+            /mem/Read 'C
             /host/Interop
         ].
             sl = self.handles.slice ()
@@ -502,7 +501,6 @@ with [
     /mem/ReadWrite R
     /mem/Alloc R
     /mem/ReadWrite 'C
-    /mem/Alloc 'C
     /host/Interop
     /ctrl/Err
     ...E
@@ -581,7 +579,7 @@ public race = fun
     arg_b: ArgB
     erase task_b: fun ArgB -> B with AsyncEffects
 -> RaceResult A B
-with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     fds = local [I32 -1, -1]
     when rt_pipe_create @fds != 0.
         unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create race wakeup pipe" }
@@ -675,7 +673,7 @@ public join2 = fun
     arg_b: ArgB
     erase task_b: fun ArgB -> B with AsyncEffects
 -> (A, B)
-with [/mem/ReadWrite 'C, /mem/Alloc 'C, /host/Interop, /ctrl/Err].
+with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
     fds = local [I32 -1, -1]
     when rt_pipe_create @fds != 0.
         unwind /ctrl/Error{ .tag = 'IoError, .msg = "failed to create join2 wakeup pipe" }

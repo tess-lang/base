@@ -42,7 +42,6 @@ public FenceMeta = fun R: Region -> Type.
         ;;; Release all heap buffers owned by this `FenceMeta`.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             (@self.lang).deinit ()
@@ -59,7 +58,6 @@ public RenderedDoc = fun R: Region -> Type.
         ;;; Release all heap buffers owned by this `RenderedDoc`.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             (@self.html).deinit ()
@@ -412,9 +410,8 @@ private splitLines = fun R: Region, text: str $Rt -> /mem/ArrayList R LineSpan
                 pos <- pos + 1
         lines
 
-private lineSlice = fun text: str $Rt, span: LineSpan -> str Rt
-    with [/mem/Read Rt].
-        text[span.start ..< span.end]
+private lineSlice = fun text: str $Rt, span: LineSpan -> str Rt.
+    text[span.start ..< span.end]
 
 private isBlankLine = fun line: str $Rl -> Bool with [/mem/Read Rl].
     i = local USize 0
@@ -1354,9 +1351,7 @@ private findDelimClose = fun s: str $Rs, start: USize, ch: U8, need: USize -> op
                 rlen = i - run_start
                 when rlen >= need and canCloseDelim s run_start rlen ch.
                     ;; When looking for a single `*`/`_`, skip a double `**`/`__` that opens inner strong text.
-                    if need == 1 and rlen == 2 and canOpenDelim s run_start rlen ch.
-                        ()
-                    else
+                    unless need == 1 and rlen == 2 and canOpenDelim s run_start rlen ch.
                         return run_start + (rlen - need)
             else
                 i <- i + 1
@@ -2213,7 +2208,7 @@ private renderBlocks = fun
             when tight_item and not first_block. out.append '\n'
             emitHeading st setext_lvl para_trimmed out
         else if tight_item.
-            when not first_block. out.append '\n'
+            unless first_block. out.append '\n'
             renderInline st para_trimmed out false
         else
             out.appendSlice "<p>"

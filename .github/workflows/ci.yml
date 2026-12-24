@@ -55,6 +55,7 @@ jobs:
         working-directory: base
         run: |
           tess fmt --check *.tess
+          tess lint -Werror --stdlib-root . *.tess
           for f in *.tess; do
             case "$f" in
               async.tess|build.tess|c.tess|fs.tess|host.tess|process.tess|thread.tess|time.tess|gpu.tess)

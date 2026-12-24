@@ -413,7 +413,7 @@ public Mutex = fun T: Type -> Type.
                 futexWake @self.state 1
 
         ;;; Return a pointer to the inner value; caller must hold the lock.
-        valuePtrRaw = fun self: ptr $R Self -> ptr R T with [/mem/Read R].
+        valuePtrRaw = fun self: ptr $R Self -> ptr R T.
             @self.value
 
         ;;; Acquire the mutex, run `body` with a pointer to the inner value, and always unlock on exit or unwind.
@@ -445,7 +445,7 @@ public Condvar = newtype private struct {
 
     ;;; Atomically release `mutex`, sleep until notified, and re-acquire `mutex` before returning.
     wait = fun self: ptr $Rc Self, mutex: ptr $Rm (Mutex $T) -> () with [
-        /mem/ReadWrite Rc
+        /mem/Read Rc
         /mem/ReadWrite Rm
         /host/Interop
     ].
@@ -460,7 +460,7 @@ public Condvar = newtype private struct {
         mutex: ptr $Rm (Mutex $T)
         timeout: /time/Duration
     -> Bool
-    with [/mem/ReadWrite Rc, /mem/ReadWrite Rm, /host/Interop].
+    with [/mem/Read Rc, /mem/ReadWrite Rm, /host/Interop].
         seq = self.seq.load .relaxed
         mutex.unlockRaw ()
         defer mutex.lockRaw ()
@@ -556,7 +556,7 @@ public Once = newtype private struct {
             if cur == 0.
                 when self.state.tryCompareExchange 0 1 .acquire .relaxed.
                     completed = local false
-                    unwind defer when not completed.
+                    unwind defer unless completed.
                         self.state.store 0 .release
                         futexWake @self.state 0x7FFF_FFFF
                     body ()
@@ -660,7 +660,7 @@ public Channel = fun R: Region, T: Type -> Type.
         .not_full: Condvar = Condvar.init ()
     } with
         ;;; Allocate a bounded channel with `capacity` slots (clamped to at least 1).
-        init = fun capacity: USize -> Self with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        init = fun capacity: USize -> Self with [/mem/Alloc R, /ctrl/Err].
             cap = if capacity == 0. USize 1 else capacity
             buf = /mem/alloc R T cap
             Self{
@@ -672,7 +672,6 @@ public Channel = fun R: Region, T: Type -> Type.
         ;;; Free the channel's ring buffer storage; caller must ensure no concurrent waiters remain.
         deinit = fun self: ptr $R2 Self -> () with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
             /mem/Alloc R
             /host/Interop
         ].
@@ -722,7 +721,7 @@ public Channel = fun R: Region, T: Type -> Type.
         ;;; Receive the next item, blocking while empty; returns `null` when closed and drained.
         recv = fun self: ptr $R2 Self -> opt T with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
+            /mem/Read R
             /host/Interop
         ].
             self.mu.lockRaw ()
@@ -742,11 +741,11 @@ public Channel = fun R: Region, T: Type -> Type.
         ;;; Try to receive an item without blocking.
         tryRecv = fun self: ptr $R2 Self -> RecvStatus T with [
             /mem/ReadWrite R2
-            /mem/ReadWrite R
+            /mem/Read R
             /host/Interop
         ].
             self.mu.withLock fun inner -> RecvStatus T with [
-                /mem/ReadWrite R
+                /mem/Read R
                 /mem/ReadWrite R2
                 /host/Interop
             ].
@@ -851,8 +850,7 @@ public JoinHandle = fun Ret: Type -> Type.
         ;;; Wait for the thread to finish, return its result, or propagate any `/ctrl/Error` it unwound.
         join = fun self: ptr $R Self -> Ret with [
             /mem/ReadWrite R
-            /mem/ReadWrite 'C
-            /mem/Alloc 'C
+            /mem/Read 'C
             /host/Interop
             /ctrl/Err
         ].
@@ -1040,6 +1038,7 @@ public Scope = fun R: Region, Borrow: Region -> Type.
             raw = raw_opt orelse unwind /ctrl/Error{ .tag = 'OutOfMemory, .msg = "failed to allocate scoped thread packet" }
             pkt: ptr 'C (ScopedPacket Arg) = /unsafe/eraseAction (/refl/bitCast (ptr 'C (ScopedPacket Arg)) raw)
             pkt.* <- (ScopedPacket Arg){ .arg = arg, .err_msg = null }
+            ;; tess-lint: allow(unused_effect)
             tramp: RawThreadEntry = fun raw_arg: ptr 'C Opaque -> () with [
                 /mem/ReadWrite 'C
                 /mem/ReadWrite 'Shared
@@ -1067,9 +1066,9 @@ public Scope = fun R: Region, Borrow: Region -> Type.
 
         private joinAll = fun self: ptr $Rs Self -> opt str 'Constant with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
+            /mem/Read R
             /mem/Alloc R
-            /mem/ReadWrite 'C
+            /mem/Read 'C
             /host/Interop
         ].
             first_err = local (opt str 'Constant) null

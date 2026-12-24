@@ -126,7 +126,7 @@ public CAllocator = fun R: Region -> Type.
             null
 
         ;;; Attempt to resize an allocation in place (succeeds when shrinking `new_len <= buf.len`).
-        resizeRaw = fun self: Self, buf: str R, alignment: USize, new_len: USize -> Bool with [/host/Interop].
+        resizeRaw = fun self: Self, buf: str R, _alignment: USize, new_len: USize -> Bool.
             new_len <= buf.len
 
         ;;; Release a byte slice previously allocated with `alignment`.

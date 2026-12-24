@@ -18,13 +18,10 @@
 private q62_one : I128 = I128 1 bshl 62
 private q62_half : I128 = I128 1 bshl 61
 private q62_pi : I128 = I128 14488038916154245685
-private q62_tau : I128 = I128 28976077832308491370
 private q62_pi_2 : I128 = I128 7244019458077122842
 private q62_pi_4 : I128 = I128 3622009729038561421
-private q62_inv_pi_2 : I128 = I128 2935890503282001226
 private q62_ln2 : I128 = I128 3196577161300663915
 private q62_inv_ln2 : I128 = I128 6653256548922161246
-private q62_sqrt1_2 : I128 = I128 3260954456333195553
 
 ;; Exact Q2.62 (`1 / k!` and `1 / (2k + 1)`) constants verified to <= 1 LSB on Q32.32.
 private q62_sin_c : array _ I128 = [
@@ -316,11 +313,6 @@ private fixedWideType = fun erase S: Type -> Type.
     match /refl/typeInfo S.
         .int ii => /comptime/bitInt ii.signed (ii.bits * 2)
         _ => I64
-
-private fixedUWideType = fun erase S: Type -> Type.
-    match /refl/typeInfo S.
-        .int ii => /comptime/bitInt false (ii.bits * 2)
-        _ => U64
 
 private scaleConstFromQ64 = fun erase S: Type, erase Frac: Nat, int_part: U64, frac_q64: U64 -> S
     with [validFixedSpec S Frac].

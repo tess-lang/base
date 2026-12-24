@@ -337,7 +337,6 @@ public ImportedMemoryInfo = fun R: Region -> Type.
         ;;; Release all owned byte buffers in this descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -366,7 +365,6 @@ public DefinedMemoryInfo = fun R: Region -> Type.
         ;;; Release all owned byte buffers in this descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -390,7 +388,6 @@ public TypeInfo = fun R: Region -> Type.
         ;;; Release all owned byte buffers in this descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -412,7 +409,6 @@ public ParamMemoryMap = fun R: Region -> Type.
         ;;; Release the owned memory name buffer.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -504,7 +500,6 @@ public ImportFuncInfo = fun R: Region -> Type.
         ;;; Release all owned buffers in this imported function descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -536,7 +531,6 @@ public ExportFuncInfo = fun R: Region -> Type.
         ;;; Release all owned buffers in this exported function descriptor.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -1096,7 +1090,6 @@ public ValidationIssue = fun R: Region -> Type.
         ;;; Release owned string buffers for this issue.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.subject.deinit ()
@@ -1210,7 +1203,6 @@ public CapRule = fun R: Region -> Type.
         ;;; Release owned string buffers for this rule.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.abi_name.deinit ()
@@ -1238,7 +1230,6 @@ public MemRule = fun R: Region -> Type.
         ;;; Release owned string buffers for this memory rule.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.module.deinit ()
@@ -1262,7 +1253,6 @@ public FuncSigSpec = fun R: Region -> Type.
         ;;; Release owned buffers for this function signature expectation.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.module.deinit ()
@@ -1288,7 +1278,6 @@ public TypeExpectation = fun R: Region -> Type.
         ;;; Release owned type name buffer.
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -1720,9 +1709,7 @@ public validateManifest = fun
                     else unless is_hook_cap and policy.allow_tess_hook.
                         rep.addIssue .missing_capability (subj.slice ()) "capability is allowed/attenuated but required operation is not provided"
                     oi <- oi + 1
-        else if is_hook_cap and policy.allow_tess_hook.
-            ()
-        else
+        else unless is_hook_cap and policy.allow_tess_hook.
             rep.addIssue .missing_capability abi_nm "guest requires capability not granted by host policy"
         ci <- ci + 1
 
@@ -1983,7 +1970,6 @@ private HookPointMeta = fun R: Region -> Type.
     } with
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.name.deinit ()
@@ -2031,7 +2017,6 @@ private HookSnap = fun R: Region -> Type.
     } with
         deinit = fun self: ptr $Rs Self -> () with [
             /mem/ReadWrite Rs
-            /mem/ReadWrite R
             /mem/Alloc R
         ].
             self.export_name.deinit ()
@@ -2437,7 +2422,7 @@ public HookRegistry = fun R: Region -> Type.
             defer deinitSnapList @befores
             arounds = local self.collectPhaseSnaps point_id .around
             around_moved = local false
-            defer when not around_moved. deinitSnapList @arounds
+            defer unless around_moved. deinitSnapList @arounds
             afters = local self.collectPhaseSnaps point_id .after
             defer deinitSnapList @afters
 
@@ -2549,7 +2534,7 @@ public HookRegistry = fun R: Region -> Type.
 private readPortable = fun T: Type, bytes: str $Rb -> T with [/mem/Read Rb, /ctrl/Err].
     sz : USize = /refl/sizeOf T
     when sz == 0.
-        v = local T undefined
+        v = T undefined
         return v
     /ctrl/assert 'HookPayloadSize (bytes.len >= sz). "hook input/output byte buffer shorter than expected type size"
     val_box = local T undefined
@@ -2627,6 +2612,7 @@ private BaseCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
     }
 
 private dropBox = fun R: Region, T: Type -> HookDropFn R.
+    ;; tess-lint: allow(unused_effect)
     fun p: ptr R Opaque -> () with [/mem/ReadWrite R, /mem/Alloc R].
         typed : ptr R T = /unsafe/eraseAction. /refl/bitCast (ptr R T) p
         /mem/destroy typed

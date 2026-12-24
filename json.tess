@@ -542,10 +542,7 @@ public Document = fun R: Region -> Type.
             /instr/castWrap USize n.len
 
         ;;; Return the unescaped UTF-8 key slice for an `ObjectEntry`.
-        entryKey = fun self: ptr $R2 Self, entry: ObjectEntry -> str R with [
-            /mem/Read R2
-            /mem/Read R
-        ].
+        entryKey = fun self: ptr $R2 Self, entry: ObjectEntry -> str R with [/mem/Read R2].
             all = self.strings.slice ()
             s = /instr/castWrap USize entry.key_start
             l = /instr/castWrap USize entry.key_len

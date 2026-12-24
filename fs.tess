@@ -261,14 +261,14 @@ public FileReader = fun R: Region -> Type.
 
         ;;; Zero-copy read directly into a slice in region `R`.
         readInto = fun self: Self, dst: str R -> USize
-            with [/mem/Write R, FsRead R, /ctrl/Err].
+            with [FsRead R, /ctrl/Err].
                 res = (FsRead R).readRaw self.handle dst
                 failStatus res.status "failed to read from file"
                 res.count
 
         ;;; Read bytes into a slice in any region `Ro`.
         read = fun self: Self, out_buf: str $Ro -> USize
-            with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
+            with [/mem/Read R, /mem/Write Ro, FsRead R, /ctrl/Err].
                 when out_buf.len == 0 or self.buf.len == 0. return 0
                 want = /math/min out_buf.len self.buf.len
                 tmp_r = self.buf[0 ..< want]
@@ -280,7 +280,7 @@ public FileReader = fun R: Region -> Type.
 
         ;;; Read repeatedly into `out_buf` until full or EOF, returning total bytes read.
         readAll = fun self: Self, out_buf: str $Ro -> USize
-            with [/mem/ReadWrite R, /mem/Write Ro, FsRead R, /ctrl/Err].
+            with [/mem/Read R, /mem/Write Ro, FsRead R, /ctrl/Err].
                 total = local USize 0
                 while total < out_buf.len.
                     n = self.read out_buf[total ..< out_buf.len]
@@ -290,7 +290,7 @@ public FileReader = fun R: Region -> Type.
 
         ;;; Read a single byte from the file, returning `null` at EOF.
         readByte = fun self: Self -> opt U8
-            with [/mem/ReadWrite R, FsRead R, /ctrl/Err].
+            with [/mem/Read R, FsRead R, /ctrl/Err].
                 tmp = local [U8 0]
                 if self.read tmp[0 ..< 1] == 0. null else tmp[0]
 
@@ -324,7 +324,7 @@ public FileWriter = fun R: Region -> Type.
 
         ;;; Zero-copy write directly from a slice in region `R`.
         writeFrom = fun self: Self, data: str R -> USize
-            with [/mem/Read R, FsWrite R, /ctrl/Err].
+            with [FsWrite R, /ctrl/Err].
                 res = (FsWrite R).writeRaw self.handle data
                 failStatus res.status "failed to write to file"
                 res.count
@@ -475,7 +475,7 @@ public withWriter = fun
 
 ;;; Write an entire slice `ptr R slice U8` to `path` via ambient `FsWrite R`.
 public writeFile = fun path: str $RP, data: str $R -> ()
-    with [/mem/Read RP, /mem/Read R, FsWrite R, /ctrl/Err].
+    with [/mem/Read RP, FsWrite R, /ctrl/Err].
         open_res = (FsWrite R).openWriteRaw (PathBuf.fromSlice path)
         failStatus open_res.status "failed to open file for writing"
         h = open_res.handle
@@ -519,7 +519,7 @@ public mkdir = fun R: Region, path: str $RP -> ()
 ;;; Set POSIX file permission bits (for example `0o755` = `493`) on `path`.
 public chmod = fun path: str $RP, mode: U32 -> ()
     with [/mem/Read RP, /host/Interop, /ctrl/Err].
-        when not /host/sandboxCanWrite path.
+        unless /host/sandboxCanWrite path.
             /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
         when host_fs_chmod path.ptr path.len mode != 0.
             /ctrl/fail 'IoError "failed to chmod file"
@@ -532,7 +532,7 @@ public setExecutable = fun path: str $RP -> ()
 ;;; Create (or replace) a symbolic link at `link_path` pointing to `target`.
 public symlink = fun target: str $RT, link_path: str $RL -> ()
     with [/mem/Read RT, /mem/Read RL, /host/Interop, /ctrl/Err].
-        when not /host/sandboxCanWrite link_path.
+        unless /host/sandboxCanWrite link_path.
             /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
         when host_fs_symlink target.ptr target.len link_path.ptr link_path.len != 0.
             /ctrl/fail 'IoError "failed to create symlink"

@@ -372,6 +372,7 @@ private validSwizzle = fun erase T: Type, erase S: Type, erase sel: S -> Bool.
 
 private SwizzleType = fun erase T: Type, erase S: Type, erase sel: S -> Type.
     match /refl/typeInfo T.
+        ;; tess-lint: allow(prefer_guard_clause)
         .comptime _ => if T == Table. (if S == Table or S == Row. Table else Pack) else if T == Pack. (if S == Table. Table else Pack) else ()
         .ptr pi => SwizzleType pi.pointee S sel
         .newtype ni => SwizzleType ni.underlying S sel
@@ -437,7 +438,7 @@ public swizzle = fun $T: Type, x: T, erase $S: Type, erase sel: S -> SwizzleType
                 else if T == Pack.
                     swizzlePackVal x S sel
                 else undefined
-            .ptr pi => swizzle x.* sel
+            .ptr _pi => swizzle x.* sel
             .newtype ni => swizzle (/refl/convert ni.underlying x) sel
             .vec vi => if S == Table.
                     /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero vi.len elem])

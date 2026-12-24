@@ -1637,12 +1637,12 @@ private formatAnyCharViaFormat = fun
 
 private fmtPtrAddrInner = fun v: ptr $R [...$A] $P -> USize.
     match /refl/typeInfo P.
-        .slice si => /unsafe/eraseAction (/refl/bitCast USize v.ptr)
+        .slice _si => /unsafe/eraseAction (/refl/bitCast USize v.ptr)
         _ => /unsafe/eraseAction (/refl/bitCast USize v)
 
 private fmtPtrAddr = fun v: $T -> USize.
     match /refl/typeInfo T.
-        .ptr pi => fmtPtrAddrInner v
+        .ptr _pi => fmtPtrAddrInner v
         .newtype ni => fmtPtrAddr (/refl/convert ni.underlying v)
         _ => USize 0
 
@@ -1664,7 +1664,7 @@ private formatGeneralPadded = fun
     ;; Optional byte truncation (used for `{:.Ns}` / `{:.N}` on strings) and 2-pass width padding.
     max_bytes : USize = if spec.has_precision. spec.precision else USize 0
     has_cap = spec.has_precision
-    when not spec.has_width.
+    unless spec.has_width.
         unless has_cap.
             printVal Tag v
             return

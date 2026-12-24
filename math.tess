@@ -786,8 +786,8 @@ private payneHanekReduce = fun x: F64 -> TrigRed.
     w0 = /instr/castWrap U64 p0
 
     q = local /instr/castWrap U32 (w2 bshr 62)
-    f_hi_u = local ((w2 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w1 bshr 62)
-    f_lo_u = local ((w1 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w0 bshr 62)
+    f_hi_u = ((w2 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w1 bshr 62)
+    f_lo_u = ((w1 band 0x3FFF_FFFF_FFFF_FFFF) bshl 2) bor (w0 bshr 62)
     f128 = local (U128 f_hi_u bshl 64) bor U128 f_lo_u
     neg_frac = local false
     when f_hi_u band f64_sign_mask != 0.
@@ -1888,6 +1888,7 @@ public fma = fun a: $T, b: T, c: T -> T.
 
 ;;; Returns `true` if floating-point value `x` is NaN.
 public isNan = fun x: $T -> Bool.
+    ;; tess-lint: allow(self_comparison)
     x != x
 
 ;;; Returns `true` if floating-point value `x` is $+\infty$ or $-\infty$.

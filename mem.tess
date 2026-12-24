@@ -129,6 +129,8 @@ public zeroes = fun erase T: Type -> T.
 
 ;;; Return a valid empty slice `ptr R slice T` with a properly aligned non-null base pointer.
 public emptySlice = fun R: Region, erase T: Type -> ptr R slice T.
+    ;; Force concrete runtime `USize` representation before `/refl/bitCast`.
+    ;; tess-lint: allow(unnecessary_local)
     a = local USize (/refl/alignOf T)
     /unsafe/eraseAction do
         p: ptr R buffer T = /refl/bitCast a
@@ -565,7 +567,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                 self.buffer[start ..< end]
 
         ;;; Resize `buf` in place when it is the most recent allocation or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: str RBuf, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str RBuf, _alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -578,7 +580,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the buffer.
-        freeRaw = fun self: ptr $R2 Self, buf: str RBuf, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str RBuf, _alignment: USize -> ()
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -678,7 +680,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 null
 
         ;;; Resize `buf` in place when it is the top allocation or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2].
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
@@ -693,7 +695,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the arena.
-        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize -> ()
             with [/mem/ReadWrite R2].
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
@@ -749,7 +751,7 @@ public ArenaAllocator = fun R: Region -> Type.
 
         ;;; Free all extra slabs and rewind the first slab for reuse.
         reset = fun self: ptr $R2 Self -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R].
+            with [/mem/Read R2, /mem/ReadWrite R, Alloc R].
                 when self.head is val first.
                     cur = local first.next
                     while cur is val h.
@@ -800,8 +802,8 @@ public ArenaAllocator = fun R: Region -> Type.
                 null
 
         ;;; Resize `buf` in place when it is at the end of the active slab or when shrinking.
-        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize, new_len: USize -> Bool
+            with [/mem/Read R2, /mem/ReadWrite R].
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -814,8 +816,8 @@ public ArenaAllocator = fun R: Region -> Type.
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation in the active slab.
-        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+        freeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize -> ()
+            with [/mem/Read R2, /mem/ReadWrite R].
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -850,7 +852,7 @@ private arrayListEnsureCapRaw = fun
         new_cap <- if new_cap > max_u / 2. needed else new_cap * 2
     when elem_size == 0.
         out_p: opt ptr R buffer U8 = if cur_data is val _. cur_data else do
-            a = local elem_align
+            a = elem_align
             /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) a)
         return (RawGrowResult R){ .data = out_p, .cap = new_cap }
     new_bytes = (/instr/mulChecked USize new_cap elem_size) catch /ctrl/fail 'OutOfMemory "allocation size overflow"
@@ -1113,7 +1115,7 @@ public SlotMap = fun R: Region, T: Type -> Type.
 
         ;;; Populate a reserved slot `idx` with `value`, mark it live, and return its `SlotHandle`.
         commitSlot = fun self: ptr $R2 Self, idx: U32, value: T -> SlotHandle
-            with [/mem/ReadWrite R2, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/ReadWrite R].
                 slot_ptr = @self.slots[idx]
                 gen = slot_ptr.generation
                 slot_ptr.* <- {
@@ -1465,7 +1467,7 @@ public BitSet = fun R: Region -> Type.
             self.words.deinit ()
 
         ;;; Clear all bits to zero while retaining allocated capacity.
-        clear = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Write R].
+        clear = fun self: ptr $R2 Self -> () with [/mem/Read R2, /mem/Write R].
             fill (self.words.slice ()) (U64 0)
 
         ;;; Return the number of bits currently addressable without growing.
@@ -1499,7 +1501,7 @@ public BitSet = fun R: Region -> Type.
                 self.words[wi] <- self.words[wi] bor mask
 
         ;;; Clear bit `bit` to `0` if within current capacity.
-        unset = fun self: ptr $R2 Self, bit: USize -> () with [/mem/ReadWrite R2, /mem/ReadWrite R].
+        unset = fun self: ptr $R2 Self, bit: USize -> () with [/mem/Read R2, /mem/ReadWrite R].
             wi = bit / 64
             when wi >= self.words.len (). return
             shift = /instr/castWrap U64 (bit % 64)
@@ -1539,7 +1541,7 @@ public BitSet = fun R: Region -> Type.
 
         ;;; Update this bitset in place to the bitwise intersection with `other`.
         intersectWith = fun self: ptr $R2 Self, other: ptr $R3 Self -> ()
-            with [/mem/ReadWrite R2, /mem/Read R3, /mem/ReadWrite R].
+            with [/mem/Read R2, /mem/Read R3, /mem/ReadWrite R].
                 self_len = self.words.len ()
                 other_len = other.words.len ()
                 i = local USize 0
@@ -1913,7 +1915,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 null
 
         ;;; Resize `buf` in place by shrinking or absorbing an immediately following free block.
-        resizeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize, new_len: USize -> Bool
+        resizeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize, new_len: USize -> Bool
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return false
                 when new_len > 0x70000000. return false
@@ -1958,7 +1960,7 @@ public FreeListAllocator = fun R: Region -> Type.
                 false
 
         ;;; Free a previously allocated slice and coalesce it with adjacent free blocks.
-        freeRaw = fun self: ptr $R2 Self, buf: str R, alignment: USize -> ()
+        freeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return
                 user_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
@@ -2080,7 +2082,7 @@ public SystemAllocator = fun R: Region -> Type.
             else null
 
         ;;; Attempt to resize an allocation in place (succeeds when shrinking `new_len <= buf.len`).
-        resizeRaw = fun self: Self, buf: str R, alignment: USize, new_len: USize -> Bool with [/host/Interop].
+        resizeRaw = fun self: Self, buf: str R, _alignment: USize, new_len: USize -> Bool.
             new_len <= buf.len
 
         ;;; Release a byte slice previously allocated with `alignment`.

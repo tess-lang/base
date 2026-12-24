@@ -437,7 +437,7 @@ public PackView = fun R: Region -> Type.
                 self.bytes[lo ..< hi]
 
         private castEntryTyped = fun self: Self, T: Type, ent: PackEntryInfo -> ptr R T
-            with [/mem/Read R, /ctrl/Err].
+            with [/ctrl/Err].
                 when ent.kind != .typed_data.
                     /ctrl/fail 'AssetNotTyped "tesspack entry is raw bytes, not a typed asset"
                 expected_hash = /refl/layoutHash T
