@@ -69,7 +69,7 @@ public Map = newtype () with
         x_bit : U32 = if flags.exec. 4 else 0
         bits : U32 = (r_bit bor w_bit) bor x_bit
         raw: ptr 'Shared buffer U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'Shared buffer U8) mem.ptr)
-        when host_vmem_protect raw (mem.len * /refl/sizeOf T) bits != 0.
+        when host_vmem_protect raw (mem.len * elemStride T) bits != 0.
             /ctrl/fail 'OutOfMemory "failed to protect virtual memory"
 
 ;;; Return the number of elements in slice `s`.
@@ -98,6 +98,10 @@ public alignBackwardT = fun addr_val: $T, alignment: T -> T.
 public isAligned = fun addr_val: USize, alignment: USize -> Bool.
     addr_val % alignment == 0
 
+;;; Return the aligned element stride in bytes for `T` (`alignForward (/refl/sizeOf T) (USize (/refl/alignOf T))`).
+public elemStride = fun erase T: Type -> USize.
+    alignForward (/refl/sizeOf T) (USize (/refl/alignOf T))
+
 ;;; View a typed pointer `ptr R T` as a raw byte slice `ptr R slice U8`.
 public asBytes = fun p: ptr $R $T -> str R with [/unsafe/Transmute].
     buf: ptr R buffer U8 = /refl/bitCast p
@@ -106,7 +110,7 @@ public asBytes = fun p: ptr $R $T -> str R with [/unsafe/Transmute].
 ;;; View a typed slice `ptr R slice T` as a raw byte slice `ptr R slice U8`.
 public sliceAsBytes = fun s: ptr $R slice $T -> str R with [/unsafe/Transmute].
     buf: ptr R buffer U8 = /refl/bitCast s.ptr
-    buf[0 ..< s.len * /refl/sizeOf T]
+    buf[0 ..< s.len * elemStride T]
 
 ;;; Copy `/refl/sizeOf T` raw bytes from `src` into `dst`.
 public copyFromBytes = fun dst: ptr $Rd $T, src: str $Rs -> ()
@@ -278,7 +282,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
 ;;; Virtual-memory backed dynamic array mapped into region `R` with maximum capacity `N`.
 public VArray = fun R: Region, T: Type, N: Nat -> Type.
     initial_capacity = if N >= 1024. 1024 else N
-    total_mapped_size = /mem/Alignment/page.alignFwd (/refl/sizeOf T * N)
+    total_mapped_size = /mem/Alignment/page.alignFwd (elemStride T * N)
     display_name = "varray " ++ /refl/strify T ++ " x " ++ /refl/strify N
 
     newtype struct {
@@ -343,10 +347,10 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
 
                 old_byte_cap =
                     /mem/Alignment/page.alignFwd
-                        (self.committed * /refl/sizeOf T)
+                        (USize self.committed * elemStride T)
 
                 new_byte_cap =
-                    /mem/Alignment/page.alignFwd (new_cap * /refl/sizeOf T)
+                    /mem/Alignment/page.alignFwd (USize new_cap * elemStride T)
 
                 /unsafe/eraseAction
                     Map.protect
@@ -465,7 +469,7 @@ public Alloc = effect R: Region.
 public alloc = fun R: Region, erase T: Type, count: USize -> ptr R slice T
     with [Alloc R, /ctrl/Err].
         when count == 0. return emptySlice R T
-        byte_len = (/instr/mulChecked USize count (/refl/sizeOf T))
+        byte_len = (/instr/mulChecked USize count (elemStride T))
             catch /ctrl/fail 'OutOfMemory "allocation byte size overflow"
         raw = (Alloc R).allocRaw byte_len (USize (/refl/alignOf T))
             orelse /ctrl/fail 'OutOfMemory "allocation failed"
@@ -512,7 +516,7 @@ public realloc = fun old: ptr $R slice $T, new_count: USize -> ptr R slice T
             free old
             return emptySlice R T
         when old.len == 0. return alloc R T new_count
-        new_bytes = (/instr/mulChecked USize new_count (/refl/sizeOf T))
+        new_bytes = (/instr/mulChecked USize new_count (elemStride T))
             catch /ctrl/fail 'OutOfMemory "reallocation byte size overflow"
         al = USize (/refl/alignOf T)
         old_bytes = /unsafe/eraseAction (sliceAsBytes old)
@@ -932,7 +936,7 @@ public ArrayList = fun R: Region, T: Type -> Type.
             with [/mem/ReadWrite R2, Alloc R].
                 when self.data is val buf.
                     when self.capacity > 0.
-                        arrayListFreeRaw R (/unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) buf)) self.capacity (/refl/sizeOf T) (USize (/refl/alignOf T))
+                        arrayListFreeRaw R (/unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) buf)) self.capacity (elemStride T) (USize (/refl/alignOf T))
                     self.data <- null
                 self.count <- 0
                 self.capacity <- 0
@@ -948,7 +952,7 @@ public ArrayList = fun R: Region, T: Type -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when needed <= self.capacity. return
                 cur_raw: opt ptr R buffer U8 = if self.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) b) else null
-                res = arrayListEnsureCapRaw R cur_raw self.capacity needed (/refl/sizeOf T) (USize (/refl/alignOf T))
+                res = arrayListEnsureCapRaw R cur_raw self.capacity needed (elemStride T) (USize (/refl/alignOf T))
                 self.data <- if res.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer T) b) else null
                 self.capacity <- res.cap
 

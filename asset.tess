@@ -229,8 +229,8 @@ public RelSlice = fun T: Type -> Type.
                 elem_align = USize (/refl/alignOf T)
                 when elem_align > 1 and target_addr % elem_align != 0.
                     /ctrl/fail 'MisalignedAssetSlice "relative slice payload is not aligned for element type"
-                elem_size = /refl/sizeOf T
-                byte_len = (/instr/mulChecked USize n elem_size) catch
+                elem_stride = /mem/elemStride T
+                byte_len = (/instr/mulChecked USize n elem_stride) catch
                     /ctrl/fail 'CorruptAssetOffset "relative slice byte length overflow"
                 when target_addr < buf_start or target_addr > buf_end or byte_len > buf_end - target_addr.
                     /ctrl/fail 'CorruptAssetOffset "relative slice payload escapes owning buffer"
