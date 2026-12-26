@@ -1,0 +1,780 @@
+;;; Freestanding pure-Tess CRC-32, Adler-32, DEFLATE (RFC 1951), and zlib (RFC 1950) compression (`/compress/*`).
+;;;
+;;; Provides zero-dependency checksums, decompression (`inflateRaw`, `inflateZlib`), and
+;;; LZ77 + Huffman compression (`deflateRaw`, `deflateZlib`) usable identically on native and `wasm32`.
+
+;;; Default maximum decompressed output size in bytes (`256 MiB`) guarding against unbounded expansion.
+public default_max_inflate_bytes : USize = 268435456
+
+private crc32_table : array 256 U32 = [
+    0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA, 0x076DC419, 0x706AF48F, 0xE963A535, 0x9E6495A3
+    0x0EDB8832, 0x79DCB8A4, 0xE0D5E91E, 0x97D2D988, 0x09B64C2B, 0x7EB17CBD, 0xE7B82D07, 0x90BF1D91
+    0x1DB71064, 0x6AB020F2, 0xF3B97148, 0x84BE41DE, 0x1ADAD47D, 0x6DDDE4EB, 0xF4D4B551, 0x83D385C7
+    0x136C9856, 0x646BA8C0, 0xFD62F97A, 0x8A65C9EC, 0x14015C4F, 0x63066CD9, 0xFA0F3D63, 0x8D080DF5
+    0x3B6E20C8, 0x4C69105E, 0xD56041E4, 0xA2677172, 0x3C03E4D1, 0x4B04D447, 0xD20D85FD, 0xA50AB56B
+    0x35B5A8FA, 0x42B2986C, 0xDBBBC9D6, 0xACBCF940, 0x32D86CE3, 0x45DF5C75, 0xDCD60DCF, 0xABD13D59
+    0x26D930AC, 0x51DE003A, 0xC8D75180, 0xBFD06116, 0x21B4F4B5, 0x56B3C423, 0xCFBA9599, 0xB8BDA50F
+    0x2802B89E, 0x5F058808, 0xC60CD9B2, 0xB10BE924, 0x2F6F7C87, 0x58684C11, 0xC1611DAB, 0xB6662D3D
+    0x76DC4190, 0x01DB7106, 0x98D220BC, 0xEFD5102A, 0x71B18589, 0x06B6B51F, 0x9FBFE4A5, 0xE8B8D433
+    0x7807C9A2, 0x0F00F934, 0x9609A88E, 0xE10E9818, 0x7F6A0DBB, 0x086D3D2D, 0x91646C97, 0xE6635C01
+    0x6B6B51F4, 0x1C6C6162, 0x856530D8, 0xF262004E, 0x6C0695ED, 0x1B01A57B, 0x8208F4C1, 0xF50FC457
+    0x65B0D9C6, 0x12B7E950, 0x8BBEB8EA, 0xFCB9887C, 0x62DD1DDF, 0x15DA2D49, 0x8CD37CF3, 0xFBD44C65
+    0x4DB26158, 0x3AB551CE, 0xA3BC0074, 0xD4BB30E2, 0x4ADFA541, 0x3DD895D7, 0xA4D1C46D, 0xD3D6F4FB
+    0x4369E96A, 0x346ED9FC, 0xAD678846, 0xDA60B8D0, 0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7CC9
+    0x5005713C, 0x270241AA, 0xBE0B1010, 0xC90C2086, 0x5768B525, 0x206F85B3, 0xB966D409, 0xCE61E49F
+    0x5EDEF90E, 0x29D9C998, 0xB0D09822, 0xC7D7A8B4, 0x59B33D17, 0x2EB40D81, 0xB7BD5C3B, 0xC0BA6CAD
+    0xEDB88320, 0x9ABFB3B6, 0x03B6E20C, 0x74B1D29A, 0xEAD54739, 0x9DD277AF, 0x04DB2615, 0x73DC1683
+    0xE3630B12, 0x94643B84, 0x0D6D6A3E, 0x7A6A5AA8, 0xE40ECF0B, 0x9309FF9D, 0x0A00AE27, 0x7D079EB1
+    0xF00F9344, 0x8708A3D2, 0x1E01F268, 0x6906C2FE, 0xF762575D, 0x806567CB, 0x196C3671, 0x6E6B06E7
+    0xFED41B76, 0x89D32BE0, 0x10DA7A5A, 0x67DD4ACC, 0xF9B9DF6F, 0x8EBEEFF9, 0x17B7BE43, 0x60B08ED5
+    0xD6D6A3E8, 0xA1D1937E, 0x38D8C2C4, 0x4FDFF252, 0xD1BB67F1, 0xA6BC5767, 0x3FB506DD, 0x48B2364B
+    0xD80D2BDA, 0xAF0A1B4C, 0x36034AF6, 0x41047A60, 0xDF60EFC3, 0xA867DF55, 0x316E8EEF, 0x4669BE79
+    0xCB61B38C, 0xBC66831A, 0x256FD2A0, 0x5268E236, 0xCC0C7795, 0xBB0B4703, 0x220216B9, 0x5505262F
+    0xC5BA3BBE, 0xB2BD0B28, 0x2BB45A92, 0x5CB36A04, 0xC2D7FFA7, 0xB5D0CF31, 0x2CD99E8B, 0x5BDEAE1D
+    0x9B64C2B0, 0xEC63F226, 0x756AA39C, 0x026D930A, 0x9C0906A9, 0xEB0E363F, 0x72076785, 0x05005713
+    0x95BF4A82, 0xE2B87A14, 0x7BB12BAE, 0x0CB61B38, 0x92D28E9B, 0xE5D5BE0D, 0x7CDCEFB7, 0x0BDBDF21
+    0x86D3D2D4, 0xF1D4E242, 0x68DDB3F8, 0x1FDA836E, 0x81BE16CD, 0xF6B9265B, 0x6FB077E1, 0x18B74777
+    0x88085AE6, 0xFF0F6A70, 0x66063BCA, 0x11010B5C, 0x8F659EFF, 0xF862AE69, 0x616BFFD3, 0x166CCF45
+    0xA00AE278, 0xD70DD2EE, 0x4E048354, 0x3903B3C2, 0xA7672661, 0xD06016F7, 0x4969474D, 0x3E6E77DB
+    0xAED16A4A, 0xD9D65ADC, 0x40DF0B66, 0x37D83BF0, 0xA9BCAE53, 0xDEBB9EC5, 0x47B2CF7F, 0x30B5FFE9
+    0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6, 0xBAD03605, 0xCDD70693, 0x54DE5729, 0x23D967BF
+    0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94, 0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D
+]
+
+;;; Update a running IEEE 802.3 CRC-32 checksum with `data` (pass `0` as initial `crc`).
+public crc32Update = fun crc: U32, data: str $R -> U32 with [/mem/Read R].
+    c = local crc bxor 0xFFFFFFFF
+    i = local USize 0
+    while i < data.len.
+        idx = USize ((c bxor U32 data[i]) band 0xFF)
+        c <- crc32_table[idx] bxor (c bshr 8)
+        i <- i + 1
+    c bxor 0xFFFFFFFF
+
+;;; Compute the IEEE 802.3 CRC-32 checksum of `data`.
+public crc32 = fun data: str $R -> U32 with [/mem/Read R].
+    crc32Update 0 data
+
+;;; Update a running RFC 1950 Adler-32 checksum with `data` (pass `1` as initial `adler`).
+public adler32Update = fun adler: U32, data: str $R -> U32 with [/mem/Read R].
+    s1 = local adler band 0xFFFF
+    s2 = local (adler bshr 16) band 0xFFFF
+    i = local USize 0
+    while i < data.len.
+        ;; Defer modulo across chunks of up to 5552 bytes (largest count before U32 overflow).
+        chunk_end = /math/min data.len (i + 5552)
+        while i < chunk_end.
+            s1 <- s1 + U32 data[i]
+            s2 <- s2 + s1
+            i <- i + 1
+        s1 <- s1 % 65521
+        s2 <- s2 % 65521
+    (s2 bshl 16) bor s1
+
+;;; Compute the RFC 1950 Adler-32 checksum of `data`.
+public adler32 = fun data: str $R -> U32 with [/mem/Read R].
+    adler32Update 1 data
+
+private BitReader = struct {
+    .byte_pos: USize = 0
+    .bit_buf: U32 = 0
+    .bit_cnt: U8 = 0
+}
+
+private ensureBits = fun
+    br: ptr $Rb BitReader
+    src: str $Rs
+    n: U8
+-> Bool with [/mem/ReadWrite Rb, /mem/Read Rs].
+    while br.bit_cnt < n.
+        when br.byte_pos >= src.len. return false
+        br.bit_buf <- br.bit_buf bor (U32 src[br.byte_pos] bshl U32 br.bit_cnt)
+        br.byte_pos <- br.byte_pos + 1
+        br.bit_cnt <- br.bit_cnt + 8
+    true
+
+private readBits = fun
+    br: ptr $Rb BitReader
+    src: str $Rs
+    n: U8
+-> opt U32 with [/mem/ReadWrite Rb, /mem/Read Rs].
+    when n == 0. return 0
+    unless ensureBits br src n. return null
+    mask = (U32 1 bshl U32 n) - 1
+    v = br.bit_buf band mask
+    br.bit_buf <- br.bit_buf bshr U32 n
+    br.bit_cnt <- br.bit_cnt - n
+    v
+
+private alignByte = fun br: ptr $Rb BitReader -> () with [/mem/ReadWrite Rb].
+    drop = br.bit_cnt band 7
+    br.bit_buf <- br.bit_buf bshr U32 drop
+    br.bit_cnt <- br.bit_cnt - drop
+
+private rewindWholeBytes = fun br: ptr $Rb BitReader -> () with [/mem/ReadWrite Rb].
+    alignByte br
+    while br.bit_cnt >= 8.
+        br.byte_pos <- br.byte_pos - 1
+        br.bit_cnt <- br.bit_cnt - 8
+    br.bit_buf <- 0
+    br.bit_cnt <- 0
+
+private HuffTable = struct {
+    .counts: array 16 U16 = [U16 0] ** 16
+    .symbols: array 288 U16 = [U16 0] ** 288
+    .max_bits: U8 = 0
+}
+
+private buildHuffTable = fun
+    lengths: str $Rl
+    num_syms: USize
+    out: ptr $Ro HuffTable
+-> Bool with [/mem/Read Rl, /mem/ReadWrite Ro].
+    i = local USize 0
+    while i < 16.
+        out.counts[i] <- 0
+        i <- i + 1
+    out.max_bits <- 0
+
+    sym_cnt = /math/min num_syms (USize 288)
+    i <- 0
+    while i < sym_cnt.
+        l = lengths[i]
+        when l > 15. return false
+        when l > 0.
+            out.counts[USize l] <- out.counts[USize l] + 1
+            when l > out.max_bits. out.max_bits <- l
+        i <- i + 1
+
+    when out.max_bits == 0. return true
+
+    ;; Reject oversubscribed Huffman trees where total code weight exceeds 1.
+    left = local I32 1
+    b = local USize 1
+    while b <= 15.
+        left <- (left bshl 1) - I32 out.counts[b]
+        when left < 0. return false
+        b <- b + 1
+
+    offs = local [U16 0] ** 16
+    b <- 1
+    while b < 15.
+        offs[b + 1] <- offs[b] + out.counts[b]
+        b <- b + 1
+
+    i <- 0
+    while i < sym_cnt.
+        l = USize lengths[i]
+        when l > 0.
+            pos = USize offs[l]
+            when pos >= 288. return false
+            out.symbols[pos] <- /instr/castWrap U16 i
+            offs[l] <- offs[l] + 1
+        i <- i + 1
+    true
+
+private decodeHuff = fun
+    br: ptr $Rb BitReader
+    src: str $Rs
+    tbl: ptr $Rt HuffTable
+-> opt U16 with [/mem/ReadWrite Rb, /mem/Read Rs, /mem/Read Rt].
+    code = local I32 0
+    first = local I32 0
+    index = local I32 0
+    len = local USize 1
+    max_b = USize tbl.max_bits
+    while len <= max_b.
+        bit = readBits br src 1 orelse return null
+        code <- (code bshl 1) bor /instr/castWrap I32 bit
+        cnt = I32 tbl.counts[len]
+        when code - cnt < first.
+            sidx_i = index + (code - first)
+            when sidx_i < 0 or sidx_i >= 288. return null
+            return tbl.symbols[/instr/castWrap USize sidx_i]
+        index <- index + cnt
+        first <- (first + cnt) bshl 1
+        len <- len + 1
+    null
+
+private len_bases : array _ U16 = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+]
+
+private len_extra : array _ U8 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+]
+
+private dist_bases : array _ U16 = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+]
+
+private dist_extra : array _ U8 = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
+]
+
+private cl_order : array _ USize = [
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+]
+
+private inflateHuffBlock = fun
+    br: ptr $Rb BitReader
+    src: str $Rs
+    lit_tbl: ptr $Rl HuffTable
+    dist_tbl: ptr $Rd HuffTable
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    base_len: USize
+    max_bytes: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/Read Rs
+    /mem/Read Rl
+    /mem/Read Rd
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    loop
+        sym = decodeHuff br src lit_tbl orelse /ctrl/fail 'InvalidDeflate "truncated or invalid Huffman symbol"
+        if sym < 256.
+            when out.len () - base_len >= max_bytes.
+                /ctrl/fail 'InflateLimitExceeded "DEFLATE output exceeded max_bytes limit"
+            out.append (/instr/castWrap U8 sym)
+        else if sym == 256.
+            return
+        else
+            lidx = USize (sym - 257)
+            when lidx >= 29.
+                /ctrl/fail 'InvalidDeflate "invalid DEFLATE length symbol"
+            ex_l = readBits br src len_extra[lidx] orelse /ctrl/fail 'InvalidDeflate "truncated length extra bits"
+            match_len = USize len_bases[lidx] + USize ex_l
+
+            dsym = decodeHuff br src dist_tbl orelse /ctrl/fail 'InvalidDeflate "invalid DEFLATE distance symbol"
+            didx = USize dsym
+            when didx >= 30.
+                /ctrl/fail 'InvalidDeflate "DEFLATE distance code out of range"
+            ex_d = readBits br src dist_extra[didx] orelse /ctrl/fail 'InvalidDeflate "truncated distance extra bits"
+            dist = USize dist_bases[didx] + USize ex_d
+            produced = out.len () - base_len
+            when dist == 0 or dist > produced.
+                /ctrl/fail 'InvalidDeflate "DEFLATE back-reference distance exceeds output window"
+            when produced + match_len > max_bytes.
+                /ctrl/fail 'InflateLimitExceeded "DEFLATE output exceeded max_bytes limit"
+
+            out.ensureCapacity (out.len () + match_len)
+            k = local USize 0
+            while k < match_len.
+                cur_len = out.len ()
+                b = (out.slice ())[cur_len - dist]
+                out.append b
+                k <- k + 1
+
+private inflateRawTracked = fun
+    src: str $Rs
+    start_pos: USize
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    max_bytes: USize
+-> USize with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    base_len = out.len ()
+    br = local BitReader{ .byte_pos = start_pos }
+    lit_tbl = local HuffTable{}
+    dist_tbl = local HuffTable{}
+    cl_tbl = local HuffTable{}
+    fixed_lits = local [U8 0] ** 288
+    fixed_dists = local [U8 5] ** 32
+    i = local USize 0
+    while i < 144.
+        fixed_lits[i] <- 8
+        i <- i + 1
+    while i < 256.
+        fixed_lits[i] <- 9
+        i <- i + 1
+    while i < 280.
+        fixed_lits[i] <- 7
+        i <- i + 1
+    while i < 288.
+        fixed_lits[i] <- 8
+        i <- i + 1
+
+    loop
+        bfinal = readBits @br src 1 orelse /ctrl/fail 'InvalidDeflate "unexpected EOF reading DEFLATE block header"
+        btype = readBits @br src 2 orelse /ctrl/fail 'InvalidDeflate "unexpected EOF reading DEFLATE block type"
+        if btype == 0.
+            rewindWholeBytes @br
+            when br.byte_pos + 4 > src.len.
+                /ctrl/fail 'InvalidDeflate "truncated stored DEFLATE block header"
+            blen = USize (/bits/readLeU16 src br.byte_pos)
+            nlen = USize (/bits/readLeU16 src (br.byte_pos + 2))
+            when blen bxor nlen != 0xFFFF.
+                /ctrl/fail 'InvalidDeflate "stored DEFLATE block length complement mismatch"
+            br.byte_pos <- br.byte_pos + 4
+            when br.byte_pos + blen > src.len.
+                /ctrl/fail 'InvalidDeflate "truncated stored DEFLATE block payload"
+            when (out.len () - base_len) + blen > max_bytes.
+                /ctrl/fail 'InflateLimitExceeded "DEFLATE output exceeded max_bytes limit"
+            out.appendSlice src[br.byte_pos ..< br.byte_pos + blen]
+            br.byte_pos <- br.byte_pos + blen
+        else if btype == 1.
+            unless buildHuffTable (@fixed_lits)[..] 288 @lit_tbl.
+                /ctrl/fail 'InvalidDeflate "failed to construct fixed literal table"
+            unless buildHuffTable (@fixed_dists)[..] 32 @dist_tbl.
+                /ctrl/fail 'InvalidDeflate "failed to construct fixed distance table"
+            inflateHuffBlock @br src @lit_tbl @dist_tbl out base_len max_bytes
+        else if btype == 2.
+            hlit = USize (readBits @br src 5 orelse /ctrl/fail 'InvalidDeflate "truncated dynamic HLIT") + 257
+            hdist = USize (readBits @br src 5 orelse /ctrl/fail 'InvalidDeflate "truncated dynamic HDIST") + 1
+            hclen = USize (readBits @br src 4 orelse /ctrl/fail 'InvalidDeflate "truncated dynamic HCLEN") + 4
+            when hlit > 286 or hdist > 30.
+                /ctrl/fail 'InvalidDeflate "dynamic Huffman counts out of range"
+            cl_lens = local [U8 0] ** 19
+            ci = local USize 0
+            while ci < hclen.
+                v = readBits @br src 3 orelse /ctrl/fail 'InvalidDeflate "truncated code-length alphabet"
+                cl_lens[cl_order[ci]] <- /instr/castWrap U8 v
+                ci <- ci + 1
+            unless buildHuffTable (@cl_lens)[..] 19 @cl_tbl.
+                /ctrl/fail 'InvalidDeflate "invalid code-length Huffman tree"
+
+            total = hlit + hdist
+            all_lens = local [U8 0] ** 320
+            ai = local USize 0
+            while ai < total.
+                cs = decodeHuff @br src @cl_tbl orelse /ctrl/fail 'InvalidDeflate "invalid code-length symbol"
+                if cs < 16.
+                    all_lens[ai] <- /instr/castWrap U8 cs
+                    ai <- ai + 1
+                else if cs == 16.
+                    when ai == 0.
+                        /ctrl/fail 'InvalidDeflate "repeat code 16 with no preceding length"
+                    rep = USize (readBits @br src 2 orelse /ctrl/fail 'InvalidDeflate "truncated repeat count") + 3
+                    prev = all_lens[ai - 1]
+                    when ai + rep > total.
+                        /ctrl/fail 'InvalidDeflate "repeat code overflows code-length table"
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- prev
+                        ai <- ai + 1
+                        r <- r + 1
+                else if cs == 17.
+                    rep = USize (readBits @br src 3 orelse /ctrl/fail 'InvalidDeflate "truncated zero-repeat count") + 3
+                    when ai + rep > total.
+                        /ctrl/fail 'InvalidDeflate "zero-repeat overflows code-length table"
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- 0
+                        ai <- ai + 1
+                        r <- r + 1
+                else if cs == 18.
+                    rep = USize (readBits @br src 7 orelse /ctrl/fail 'InvalidDeflate "truncated long-zero count") + 11
+                    when ai + rep > total.
+                        /ctrl/fail 'InvalidDeflate "long-zero repeat overflows code-length table"
+                    r = local USize 0
+                    while r < rep.
+                        all_lens[ai] <- 0
+                        ai <- ai + 1
+                        r <- r + 1
+                else
+                    /ctrl/fail 'InvalidDeflate "unknown code-length symbol"
+            unless buildHuffTable (@all_lens)[0 ..< hlit] hlit @lit_tbl.
+                /ctrl/fail 'InvalidDeflate "invalid dynamic literal/length Huffman tree"
+            unless buildHuffTable (@all_lens)[hlit ..< total] hdist @dist_tbl.
+                /ctrl/fail 'InvalidDeflate "invalid dynamic distance Huffman tree"
+            inflateHuffBlock @br src @lit_tbl @dist_tbl out base_len max_bytes
+        else
+            /ctrl/fail 'InvalidDeflate "reserved DEFLATE block type 3"
+        when bfinal != 0. break
+
+    rewindWholeBytes @br
+    br.byte_pos
+
+;;; Decompress a raw RFC 1951 DEFLATE bitstream `src`, appending output bytes to `out`.
+public inflateRawInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    max_bytes: USize = default_max_inflate_bytes
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    _ = inflateRawTracked src 0 out max_bytes
+
+;;; Decompress a raw RFC 1951 DEFLATE bitstream `src` into a newly allocated byte list in `R`.
+public inflateRaw = fun
+    R: Region
+    src: str $Rs
+    max_bytes: USize = default_max_inflate_bytes
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    inflateRawInto src @out max_bytes
+    out
+
+;;; Decompress an RFC 1950 zlib stream `src`, appending output bytes to `out`.
+public inflateZlibInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    max_bytes: USize = default_max_inflate_bytes
+    verify_checksum: Bool = true
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when src.len < 6.
+        /ctrl/fail 'InvalidZlib "zlib stream shorter than 6 bytes"
+    cmf = src[0]
+    flg = src[1]
+    when cmf band 0x0F != 8.
+        /ctrl/fail 'InvalidZlib "unsupported zlib compression method (expected DEFLATE = 8)"
+    when cmf bshr 4 > 7.
+        /ctrl/fail 'InvalidZlib "invalid zlib window size (> 32 KiB)"
+    when ((U16 cmf bshl 8) bor U16 flg) % 31 != 0.
+        /ctrl/fail 'InvalidZlib "zlib header check bits invalid"
+    when flg band 0x20 != 0.
+        /ctrl/fail 'UnsupportedZlib "preset zlib dictionaries (FDICT) are not supported"
+
+    base_len = out.len ()
+    end_pos = inflateRawTracked src 2 out max_bytes
+    when verify_checksum.
+        when end_pos + 4 > src.len.
+            /ctrl/fail 'InvalidZlib "missing 4-byte zlib Adler-32 trailer"
+        expected = /bits/readBeU32 src end_pos
+        actual = adler32 (out.slice ())[base_len ..< out.len ()]
+        when actual != expected.
+            /ctrl/fail 'ChecksumMismatch "zlib Adler-32 checksum mismatch"
+
+;;; Decompress an RFC 1950 zlib stream `src` into a newly allocated byte list in `R`.
+public inflateZlib = fun
+    R: Region
+    src: str $Rs
+    max_bytes: USize = default_max_inflate_bytes
+    verify_checksum: Bool = true
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    inflateZlibInto src @out max_bytes verify_checksum
+    out
+
+private BitWriter = struct {
+    .bit_buf: U32 = 0
+    .bit_cnt: U8 = 0
+}
+
+private writeBits = fun
+    bw: ptr $Rb BitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    val_bits: U32
+    n: U8
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    bw.bit_buf <- bw.bit_buf bor (val_bits bshl U32 bw.bit_cnt)
+    bw.bit_cnt <- bw.bit_cnt + n
+    while bw.bit_cnt >= 8.
+        out.append (/instr/castWrap U8 (bw.bit_buf band 0xFF))
+        bw.bit_buf <- bw.bit_buf bshr 8
+        bw.bit_cnt <- bw.bit_cnt - 8
+
+private flushBits = fun
+    bw: ptr $Rb BitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when bw.bit_cnt > 0.
+        out.append (/instr/castWrap U8 (bw.bit_buf band 0xFF))
+        bw.bit_buf <- 0
+        bw.bit_cnt <- 0
+
+private reverseBits = fun code: U32, bits: U8 -> U32.
+    res = local U32 0
+    v = local code
+    i = local U8 0
+    while i < bits.
+        res <- (res bshl 1) bor (v band 1)
+        v <- v bshr 1
+        i <- i + 1
+    res
+
+private emitFixedLit = fun
+    bw: ptr $Rb BitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    sym: U16
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    if sym <= 143.
+        writeBits bw out (reverseBits (0x30 + U32 sym) 8) 8
+    else if sym <= 255.
+        writeBits bw out (reverseBits (0x190 + U32 (sym - 144)) 9) 9
+    else if sym <= 279.
+        writeBits bw out (reverseBits (U32 (sym - 256)) 7) 7
+    else
+        writeBits bw out (reverseBits (0xC0 + U32 (sym - 280)) 8) 8
+
+private emitFixedLenDist = fun
+    bw: ptr $Rb BitWriter
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    match_len: USize
+    dist: USize
+-> () with [
+    /mem/ReadWrite Rb
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Locate length code in RFC 1951 table.
+    lidx = local USize 28
+    i = local USize 0
+    while i < 28.
+        when match_len < USize len_bases[i + 1].
+            lidx <- i
+            break
+        i <- i + 1
+    emitFixedLit bw out (/instr/castWrap U16 (257 + lidx))
+    lex = len_extra[lidx]
+    when lex > 0.
+        writeBits bw out (/instr/castWrap U32 (match_len - USize len_bases[lidx])) lex
+
+    ;; Locate distance code (fixed Huffman uses 5-bit MSB-first codes 0..29).
+    didx = local USize 29
+    j = local USize 0
+    while j < 29.
+        when dist < USize dist_bases[j + 1].
+            didx <- j
+            break
+        j <- j + 1
+    writeBits bw out (reverseBits (/instr/castWrap U32 didx) 5) 5
+    dex = dist_extra[didx]
+    when dex > 0.
+        writeBits bw out (/instr/castWrap U32 (dist - USize dist_bases[didx])) dex
+
+private appendStoredBlocks = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when src.len == 0.
+        out.append 0x01
+        /bits/appendLeU16 out 0
+        /bits/appendLeU16 out 0xFFFF
+        return
+
+    pos = local USize 0
+    while pos < src.len.
+        rem = src.len - pos
+        chunk = /math/min rem (USize 65535)
+        is_final = pos + chunk >= src.len
+        out.append (if is_final. U8 0x01 else U8 0x00)
+        len16 = /instr/castWrap U16 chunk
+        /bits/appendLeU16 out len16
+        /bits/appendLeU16 out (len16 bxor 0xFFFF)
+        out.appendSlice src[pos ..< pos + chunk]
+        pos <- pos + chunk
+
+private hash3 = fun src: str $Rs, pos: USize -> USize with [/mem/Read Rs].
+    v = (U32 src[pos] bshl 16) bor (U32 src[pos + 1] bshl 8) bor U32 src[pos + 2]
+    USize ((/instr/mulWrap U32 v 0x1E35A7BD) bshr 20)
+
+;;; Compress `src` into a raw RFC 1951 DEFLATE bitstream, appending bytes to `out`.
+;;; `level == 0` emits uncompressed stored blocks; `level` in `1..=9` controls LZ77 search depth.
+public deflateRawInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    level: U8 = 6
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when level == 0 or src.len < 8.
+        appendStoredBlocks src out
+        return
+
+    ;; Bounded LZ77 hash-chain depth scaled by compression level (1..9).
+    max_chain: U32 = if level <= 1. 4
+        else if level <= 3. 12
+        else if level <= 6. 32
+        else 96
+
+    ;; Stage into a temporary buffer so incompressible inputs can fall back to stored blocks.
+    tmp = local (/mem/ArrayList R U8).empty
+    defer tmp.deinit ()
+    tmp.ensureCapacity (src.len + 16)
+
+    head = /mem/alloc R I32 4096
+    defer /mem/free head
+    prev = /mem/alloc R I32 32768
+    defer /mem/free prev
+    /mem/fill head (I32 -1)
+    /mem/fill prev (I32 -1)
+
+    bw = local BitWriter{}
+    ;; BFINAL = 1, BTYPE = 01 (fixed Huffman).
+    writeBits @bw @tmp 1 1
+    writeBits @bw @tmp 1 2
+
+    pos = local USize 0
+    while pos < src.len.
+        best_len = local USize 0
+        best_dist = local USize 0
+
+        when pos + 3 <= src.len.
+            h = hash3 src pos
+            cur = local head[h]
+            head[h] <- /instr/castWrap I32 pos
+            prev[pos band 32767] <- cur
+
+            limit = local max_chain
+            max_l = /math/min (USize 258) (src.len - pos)
+            while cur >= 0 and limit > 0.
+                cand = /instr/castWrap USize cur
+                dist = pos - cand
+                when dist == 0 or dist > 32768. break
+                when
+                    src[cand] == src[pos]
+                    src[cand + 1] == src[pos + 1]
+                    src[cand + 2] == src[pos + 2]
+                .
+                    ml = local USize 3
+                    while ml < max_l, src[cand + ml] == src[pos + ml].
+                        ml <- ml + 1
+                    when ml > best_len.
+                        best_len <- ml
+                        best_dist <- dist
+                        when best_len >= max_l. break
+                nxt = prev[cand band 32767]
+                when nxt >= cur. break
+                cur <- nxt
+                limit <- limit - 1
+
+        if best_len >= 3.
+            emitFixedLenDist @bw @tmp best_len best_dist
+            ;; Insert skipped positions into the hash chain for better follow-up matches.
+            step = local USize 1
+            while step < best_len.
+                p = pos + step
+                when p + 3 <= src.len.
+                    hp = hash3 src p
+                    old_h = head[hp]
+                    head[hp] <- /instr/castWrap I32 p
+                    prev[p band 32767] <- old_h
+                step <- step + 1
+            pos <- pos + best_len
+        else
+            emitFixedLit @bw @tmp (U16 src[pos])
+            pos <- pos + 1
+
+    ;; End-of-block symbol (256).
+    emitFixedLit @bw @tmp 256
+    flushBits @bw @tmp
+
+    stored_size = src.len + ((src.len + 65534) / 65535) * 5
+    if tmp.len () <= stored_size.
+        out.appendSlice (tmp.slice ())
+    else
+        appendStoredBlocks src out
+
+;;; Compress `src` into a newly allocated raw RFC 1951 DEFLATE byte list in `R`.
+public deflateRaw = fun
+    R: Region
+    src: str $Rs
+    level: U8 = 6
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    deflateRawInto src @out level
+    out
+
+;;; Compress `src` into an RFC 1950 zlib stream, appending bytes to `out`.
+public deflateZlibInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    level: U8 = 6
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; CMF = 0x78 (DEFLATE, 32 KiB window); choose FLG so (CMF*256 + FLG) % 31 == 0.
+    cmf : U8 = 0x78
+    flevel : U8 = if level == 0. 0
+        else if level <= 2. 1
+        else if level <= 6. 2
+        else 3
+    flg_base : U8 = flevel bshl 6
+    rem = ((U16 cmf bshl 8) bor U16 flg_base) % 31
+    fcheck : U8 = /instr/castWrap U8 (if rem == 0. 0 else 31 - rem)
+    out.append cmf
+    out.append (flg_base bor fcheck)
+
+    deflateRawInto src out level
+    /bits/appendBeU32 out (adler32 src)
+
+;;; Compress `src` into a newly allocated RFC 1950 zlib byte list in `R`.
+public deflateZlib = fun
+    R: Region
+    src: str $Rs
+    level: U8 = 6
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    deflateZlibInto src @out level
+    out
