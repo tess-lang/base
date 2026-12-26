@@ -1,0 +1,468 @@
+;;; Pure-Tess RFC 6455 WebSocket framing, `ws://`/`wss://` client, and HTTP server upgrade (`/ws/*`).
+
+crypto = /crypto
+http = /http
+net = /net
+
+private ws_guid : str 'Constant = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+;;; Default maximum reassembled WebSocket message size (`16 MiB`).
+public default_max_message_bytes : USize = 16777216
+
+;;; RFC 6455 WebSocket frame opcode.
+public Opcode = newtype enum {
+    .continuation
+    .text
+    .binary
+    .close
+    .ping
+    .pong
+} with
+    ;;; Encode as its 4-bit wire opcode.
+    toU8 = fun self: Self -> U8.
+        match self.
+            .continuation => 0x0
+            .text => 0x1
+            .binary => 0x2
+            .close => 0x8
+            .ping => 0x9
+            .pong => 0xA
+
+    ;;; Decode a 4-bit wire opcode.
+    fromU8 = fun code: U8 -> opt Self.
+        if code == 0x0. val (Self .continuation)
+        else if code == 0x1. val (Self .text)
+        else if code == 0x2. val (Self .binary)
+        else if code == 0x8. val (Self .close)
+        else if code == 0x9. val (Self .ping)
+        else if code == 0xA. val (Self .pong)
+        else null
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU8 () == b.toU8 ()
+
+;;; High-level WebSocket message received from a peer.
+public Message = fun R: Region -> Type.
+    newtype struct {
+        ;;; Message opcode (`.text`, `.binary`, or `.close`).
+        .opcode: Opcode = .binary
+        ;;; Close status code when `.opcode == .close` (default `1000` normal closure).
+        .close_code: U16 = 1000
+        ;;; Message payload bytes (UTF-8 validated when `.opcode == .text`).
+        .payload: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Free the message payload buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.payload.deinit ()
+
+        ;;; Borrow the payload bytes as a slice.
+        data = fun self: ptr $Rs Self -> str R with [/mem/Read Rs]. self.payload.slice ()
+
+;;; Compute the RFC 6455 §1.3 `Sec-WebSocket-Accept` value (`Base64(SHA-1(key || GUID))`).
+public computeAcceptKey = fun R: Region, client_key: str $Rk -> /mem/ArrayList R U8 with [
+    /mem/Read Rk
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    h = local crypto/Sha1{}
+    h.update client_key
+    h.update ws_guid
+    dig = h.finalize ()
+    crypto/base64Encode R dig[..]
+
+;;; Encode a single RFC 6455 WebSocket frame into `out` (masking with `mask_key` when `is_masked == true`).
+public encodeFrame = fun
+    R: Region
+    fin: Bool
+    opcode: Opcode
+    is_masked: Bool
+    mask_key: array 4 U8
+    payload: str $Rp
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rp
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    b0 : U8 = (if fin. U8 0x80 else 0) bor opcode.toU8 ()
+    out.append b0
+    mbit : U8 = if is_masked. 0x80 else 0
+    if payload.len < 126.
+        out.append (mbit bor /instr/castWrap U8 payload.len)
+    else if payload.len <= 65535.
+        out.append (mbit bor 126)
+        out.append (/instr/castWrap U8 (payload.len bshr 8))
+        out.append (/instr/castWrap U8 payload.len)
+    else
+        out.append (mbit bor 127)
+        /bits/appendBeU64 @out (U64 payload.len)
+    if is_masked.
+        out.appendSlice mask_key[..]
+        i = local USize 0
+        while i < payload.len.
+            out.append (payload[i] bxor mask_key[i band 3])
+            i <- i + 1
+    else
+        out.appendSlice payload
+    out
+
+;;; Decoded single RFC 6455 frame view.
+public DecodedFrame = fun R: Region -> Type.
+    newtype struct {
+        .fin: Bool = true
+        .opcode: Opcode = .binary
+        .masked: Bool = false
+        .payload: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.payload.deinit ()
+
+;;; Active RFC 6455 WebSocket connection (client or server) over an `HttpTransport R`.
+public WebSocket = fun R: Region -> Type.
+    newtype struct {
+        .transport: http/HttpTransport R
+        .is_client: Bool = true
+        .max_message_bytes: USize = default_max_message_bytes
+        .rx_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .rx_pos: USize = 0
+        .closed: Bool = false
+    } with
+        ;;; Free buffers and close the underlying TCP/TLS transport.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+            net/Net R
+        ].
+            self.transport.deinit ()
+            self.rx_buf.deinit ()
+            self.closed <- true
+
+        private ensureBytes = fun self: ptr $Rs Self, need: USize -> Bool with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when self.rx_buf.len () - self.rx_pos >= need. return true
+            ;; Compact unread prefix if cursor advanced.
+            when self.rx_pos > 0.
+                rem = self.rx_buf.len () - self.rx_pos
+                sl = self.rx_buf.slice ()
+                when rem > 0. /mem/move sl[0 ..< rem] sl[self.rx_pos ..< self.rx_buf.len ()]
+                while self.rx_buf.len () > rem. _ = self.rx_buf.pop ()
+                self.rx_pos <- 0
+            tmp = /mem/alloc R U8 4096
+            defer /mem/free tmp
+            while self.rx_buf.len () - self.rx_pos < need.
+                n = self.transport.read tmp
+                when n == 0. return false
+                self.rx_buf.appendSlice tmp[0 ..< n]
+            true
+
+        private readFrame = fun self: ptr $Rs Self -> opt (DecodedFrame R) with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            unless self.ensureBytes 2. return null
+            sl0 = self.rx_buf.slice ()
+            p0 = self.rx_pos
+            b0 = sl0[p0]
+            b1 = sl0[p0 + 1]
+            self.rx_pos <- p0 + 2
+            when b0 band 0x70 != 0. /ctrl/fail 'InvalidWsFrame "non-zero WebSocket RSV bits"
+            fin = b0 band 0x80 != 0
+            op = Opcode.fromU8 (b0 band 0x0F) orelse /ctrl/fail 'InvalidWsFrame "unknown WebSocket opcode"
+            masked = b1 band 0x80 != 0
+            ;; RFC 6455 §5.1: client->server frames MUST be masked; server->client MUST NOT be masked.
+            when not self.is_client and not masked.
+                /ctrl/fail 'InvalidWsFrame "unmasked frame received from WebSocket client"
+            when self.is_client and masked.
+                /ctrl/fail 'InvalidWsFrame "masked frame received from WebSocket server"
+
+            len7 = USize (b1 band 0x7F)
+            plen = local len7
+            if len7 == 126.
+                unless self.ensureBytes 2. /ctrl/fail 'UnexpectedEof "truncated WebSocket 16-bit length"
+                sl1 = self.rx_buf.slice ()
+                plen <- USize (/bits/readBeU16 sl1 self.rx_pos)
+                self.rx_pos <- self.rx_pos + 2
+            else when len7 == 127.
+                unless self.ensureBytes 8. /ctrl/fail 'UnexpectedEof "truncated WebSocket 64-bit length"
+                sl1 = self.rx_buf.slice ()
+                l64 = /bits/readBeU64 sl1 self.rx_pos
+                when l64 > U64 self.max_message_bytes.
+                    /ctrl/fail 'WsMessageTooLarge "WebSocket frame exceeds max_message_bytes"
+                plen <- /instr/castWrap USize l64
+                self.rx_pos <- self.rx_pos + 8
+
+            when plen > self.max_message_bytes.
+                /ctrl/fail 'WsMessageTooLarge "WebSocket frame exceeds max_message_bytes"
+
+            mask_key = local [U8 0] ** 4
+            when masked.
+                unless self.ensureBytes 4. /ctrl/fail 'UnexpectedEof "truncated WebSocket mask key"
+                slm = self.rx_buf.slice ()
+                /mem/move mask_key[..] slm[self.rx_pos ..< self.rx_pos + 4]
+                self.rx_pos <- self.rx_pos + 4
+
+            unless self.ensureBytes plen. /ctrl/fail 'UnexpectedEof "truncated WebSocket frame payload"
+            payload = local (/mem/ArrayList R U8).empty
+            unwind defer payload.deinit ()
+            when plen > 0.
+                slp = self.rx_buf.slice ()
+                pstart = self.rx_pos
+                if masked.
+                    i = local USize 0
+                    while i < plen.
+                        payload.append (slp[pstart + i] bxor mask_key[i band 3])
+                        i <- i + 1
+                else
+                    payload.appendSlice slp[pstart ..< pstart + plen]
+                self.rx_pos <- pstart + plen
+            (DecodedFrame R){ .fin = fin, .opcode = op, .masked = masked, .payload = payload }
+
+        private writeFrame = fun self: ptr $Rs Self, opcode: Opcode, payload: str $Rp -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            mkey = local [U8 0] ** 4
+            when self.is_client. crypto/fillBytes mkey[..]
+            frame = local encodeFrame R true opcode self.is_client mkey payload
+            defer frame.deinit ()
+            self.transport.writeAll (frame.slice ())
+
+        ;;; Send a UTF-8 `.text` message.
+        sendText = fun self: ptr $Rs Self, text: str $Rt -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rt
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.writeFrame .text text
+
+        ;;; Send a `.binary` message.
+        sendBinary = fun self: ptr $Rs Self, data: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.writeFrame .binary data
+
+        ;;; Send a `.ping` control frame.
+        sendPing = fun self: ptr $Rs Self, data: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.writeFrame .ping data
+
+        ;;; Send a `.close` frame with RFC 6455 `code` (e.g. `1000`) and optional UTF-8 `reason`.
+        close = fun self: ptr $Rs Self, code: U16, reason: str $Rr -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rr
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            unless self.closed.
+                body = local (/mem/ArrayList R U8).empty
+                defer body.deinit ()
+                body.append (/instr/castWrap U8 (code bshr 8))
+                body.append (/instr/castWrap U8 code)
+                when reason.len > 0. body.appendSlice reason[0 ..< /math/min reason.len 123]
+                (self.writeFrame .close (body.slice ())) catch ()
+                self.closed <- true
+
+        ;;; Receive the next complete `.text`, `.binary`, or `.close` message (automatically answering `.ping` with `.pong`
+        ;;; and reassembling fragmented frames).
+        recv = fun self: ptr $Rs Self -> opt (Message R) with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            accum = local (/mem/ArrayList R U8).empty
+            unwind defer accum.deinit ()
+            msg_op = local (opt Opcode) null
+
+            loop do
+                fr_opt = self.readFrame ()
+                fr = local fr_opt orelse do
+                    accum.deinit ()
+                    return null
+                defer fr.deinit ()
+
+                if fr.opcode == .ping.
+                    self.writeFrame .pong (fr.payload.slice ())
+                else if fr.opcode == .pong.
+                    ()
+                else if fr.opcode == .close.
+                    code = if fr.payload.len () >= 2. /bits/readBeU16 (fr.payload.slice ()) 0 else U16 1000
+                    unless self.closed.
+                        (self.close code "") catch ()
+                    accum.clear ()
+                    when fr.payload.len () > 2.
+                        accum.appendSlice (fr.payload.slice ())[2 ..< fr.payload.len ()]
+                    return (Message R){ .opcode = .close, .close_code = code, .payload = accum }
+                else
+                    if fr.opcode == .continuation.
+                        when msg_op == null. /ctrl/fail 'InvalidWsFrame "unexpected WebSocket continuation frame"
+                    else
+                        when msg_op != null. /ctrl/fail 'InvalidWsFrame "new data frame before previous fragmented message finished"
+                        msg_op <- fr.opcode
+                    when accum.len () + fr.payload.len () > self.max_message_bytes.
+                        /ctrl/fail 'WsMessageTooLarge "reassembled WebSocket message exceeds limit"
+                    accum.appendSlice (fr.payload.slice ())
+                    when fr.fin.
+                        op = msg_op orelse .binary
+                        when op == .text and not /unicode/isValidUtf8 (accum.slice ()).
+                            /ctrl/fail 'InvalidUtf8 "WebSocket text frame contains invalid UTF-8"
+                        return (Message R){ .opcode = op, .payload = accum }
+
+        ;;; Connect to a `ws://` or `wss://` endpoint using `client` for transport & TLS trust configuration.
+        connect = fun
+            client: ptr $Rc (http/Client R)
+            url: str $Ru
+        -> Self with [
+            /mem/ReadWrite Rc
+            /mem/Read Ru
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            parsed = local http/parseUri url
+            tr = local client.dial @parsed
+            unwind defer tr.deinit ()
+
+            nonce_raw = local [U8 0] ** 16
+            crypto/fillBytes nonce_raw[..]
+            ws_key = local crypto/base64Encode R nonce_raw[..]
+            defer ws_key.deinit ()
+
+            req = local (/mem/ArrayList R U8).empty
+            defer req.deinit ()
+            req.appendSlice "GET "
+            if parsed.path.len > 0. req.appendSlice parsed.path else req.append '/'
+            when parsed.query.len > 0.
+                req.append '?'
+                req.appendSlice parsed.query
+            req.appendSlice " HTTP/1.1\r\nHost: "
+            req.appendSlice parsed.host
+            def_p : U16 = if parsed.isTls (). 443 else 80
+            eff = parsed.effectivePort ()
+            when eff != def_p.
+                req.append ':'
+                pbuf = local [U8 0] ** 8
+                req.appendSlice (/str/formatUInt pbuf[..] (U64 eff) catch unreachable)
+            req.appendSlice "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+            req.appendSlice (ws_key.slice ())
+            req.appendSlice "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            tr.writeAll (req.slice ())
+
+            raw = local (/mem/ArrayList R U8).empty
+            unwind defer raw.deinit ()
+            tmp = /mem/alloc R U8 4096
+            defer /mem/free tmp
+            hend = local USize 0
+            loop do
+                when http/codec/findHeaderEnd (raw.slice ()) is val p.
+                    hend <- p
+                    break
+                when raw.len () >= http/codec/default_max_header_bytes.
+                    /ctrl/fail 'WsHandshakeError "WebSocket upgrade response headers too large"
+                n = tr.read tmp
+                when n == 0. /ctrl/fail 'WsHandshakeError "EOF during WebSocket handshake"
+                raw.appendSlice tmp[0 ..< n]
+
+            head = local http/codec/parseResponseHead R (raw.slice ())[0 ..< hend]
+            defer head.deinit ()
+            when head.status != 101.
+                /ctrl/fail 'WsHandshakeError "WebSocket server did not return 101 Switching Protocols"
+            got_accept = head.headers.get "Sec-WebSocket-Accept" orelse /ctrl/fail 'WsHandshakeError "missing Sec-WebSocket-Accept"
+            want_accept = local computeAcceptKey R (ws_key.slice ())
+            defer want_accept.deinit ()
+            unless crypto/ctEq got_accept (want_accept.slice ()).
+                /ctrl/fail 'WsHandshakeError "Sec-WebSocket-Accept verification failed"
+
+            leftover = local (/mem/ArrayList R U8).empty
+            unwind defer leftover.deinit ()
+            when hend < raw.len ().
+                leftover.appendSlice (raw.slice ())[hend ..< raw.len ()]
+            raw.deinit ()
+            Self{ .transport = tr, .is_client = true, .rx_buf = leftover }
+
+        ;;; Upgrade an incoming `/http/Request` on a server `ResponseWriter` into a server-side `WebSocket R`.
+        acceptUpgrade = fun
+            req: ptr $Rq (http/Request R)
+            res: ptr $Rw (http/ResponseWriter R)
+        -> Self with [
+            /mem/Read Rq
+            /mem/ReadWrite Rw
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            ws_key = req.headers.get "Sec-WebSocket-Key" orelse /ctrl/fail 'WsHandshakeError "missing Sec-WebSocket-Key"
+            accept = local computeAcceptKey R ws_key
+            defer accept.deinit ()
+
+            out = local (/mem/ArrayList R U8).empty
+            defer out.deinit ()
+            out.appendSlice "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "
+            out.appendSlice (accept.slice ())
+            out.appendSlice "\r\n\r\n"
+            tr_ptr = res.hijackTransport ()
+            tr_ptr.writeAll (out.slice ())
+            tr_val = tr_ptr.*
+            ;; Transfer ownership of the transport to the returned `WebSocket` (replace server slot with invalid handle).
+            tr_ptr.* <- .plain ((net/TcpStream R).fromHandle net/SocketHandle.invalid)
+            Self{ .transport = tr_val, .is_client = false }

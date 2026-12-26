@@ -1,0 +1,83 @@
+;;; Freestanding pure-Tess cryptographic primitives (`/crypto/*`).
+;;;
+;;; Provides constant-time primitives (`ctEq`, `secureZero`), CSPRNG (`Random`, `hostRandom`, `ChaChaRng`),
+;;; RFC 4648 Base64 & PEM decoding, SHA-1/256/384/512, HMAC, HKDF, TLS 1.3 key derivation,
+;;; ChaCha20-Poly1305, constant-time AES-128/256-GCM, X25519, Ed25519, P-256 ECDHE/ECDSA,
+;;; P-384 ECDSA, and RSA-PKCS1v1.5 / RSA-PSS verification.
+
+public ct = /crypto/ct
+public random = /crypto/random
+public base64 = /crypto/base64
+public sha = /crypto/sha
+public chacha20 = /crypto/chacha20
+public aes = /crypto/aes
+public curve25519 = /crypto/curve25519
+public ec_nist = /crypto/ec_nist
+public rsa = /crypto/rsa
+
+public ctEq = /crypto/ct/ctEq
+public secureZero = /crypto/ct/secureZero
+
+public EntropyBlock = /crypto/random/EntropyBlock
+public Random = /crypto/random/Random
+public fillBytes = /crypto/random/fillBytes
+public nextU64 = /crypto/random/nextU64
+public nextU32 = /crypto/random/nextU32
+public nextU16 = /crypto/random/nextU16
+public hostRandom = /crypto/random/hostRandom
+public ChaChaRng = /crypto/random/ChaChaRng
+
+public base64Encode = /crypto/base64/base64Encode
+public base64UrlEncode = /crypto/base64/base64UrlEncode
+public base64Decode = /crypto/base64/base64Decode
+public base64UrlDecode = /crypto/base64/base64UrlDecode
+public base64DecodePem = /crypto/base64/base64DecodePem
+public PemBlock = /crypto/base64/PemBlock
+public PemIter = /crypto/base64/PemIter
+
+public Sha1 = /crypto/sha/Sha1
+public Sha256 = /crypto/sha/Sha256
+public Sha384 = /crypto/sha/Sha384
+public Sha512 = /crypto/sha/Sha512
+public hmacSha256 = /crypto/sha/hmacSha256
+public hmacSha384 = /crypto/sha/hmacSha384
+public hkdfExtractSha256 = /crypto/sha/hkdfExtractSha256
+public hkdfExpandSha256 = /crypto/sha/hkdfExpandSha256
+public hkdfExtractSha384 = /crypto/sha/hkdfExtractSha384
+public hkdfExpandSha384 = /crypto/sha/hkdfExpandSha384
+public tls13ExpandLabelSha256 = /crypto/sha/tls13ExpandLabelSha256
+public tls13ExpandLabelSha384 = /crypto/sha/tls13ExpandLabelSha384
+
+public chacha20Block = /crypto/chacha20/chacha20Block
+public chacha20Xor = /crypto/chacha20/chacha20Xor
+public Poly1305 = /crypto/chacha20/Poly1305
+public chacha20Poly1305Seal = /crypto/chacha20/chacha20Poly1305Seal
+public chacha20Poly1305Open = /crypto/chacha20/chacha20Poly1305Open
+
+public AesKey = /crypto/aes/AesKey
+public aes128GcmSeal = /crypto/aes/aes128GcmSeal
+public aes128GcmOpen = /crypto/aes/aes128GcmOpen
+public aes256GcmSeal = /crypto/aes/aes256GcmSeal
+public aes256GcmOpen = /crypto/aes/aes256GcmOpen
+
+public x25519Raw = /crypto/curve25519/x25519Raw
+public x25519PublicKey = /crypto/curve25519/x25519PublicKey
+public x25519 = /crypto/curve25519/x25519
+public ed25519PublicKey = /crypto/curve25519/ed25519PublicKey
+public ed25519Sign = /crypto/curve25519/ed25519Sign
+public ed25519Verify = /crypto/curve25519/ed25519Verify
+
+public p256PublicKey = /crypto/ec_nist/p256PublicKey
+public p256Ecdhe = /crypto/ec_nist/p256Ecdhe
+public parseDerEcdsaSig = /crypto/ec_nist/parseDerEcdsaSig
+public encodeDerEcdsaSig = /crypto/ec_nist/encodeDerEcdsaSig
+public p256VerifyRaw = /crypto/ec_nist/p256VerifyRaw
+public p256VerifyDer = /crypto/ec_nist/p256VerifyDer
+public p256SignRaw = /crypto/ec_nist/p256SignRaw
+public p384VerifyRaw = /crypto/ec_nist/p384VerifyRaw
+public p384VerifyDer = /crypto/ec_nist/p384VerifyDer
+
+public RsaHash = /crypto/rsa/RsaHash
+public rsaModExp = /crypto/rsa/rsaModExp
+public rsaVerifyPkcs1v15 = /crypto/rsa/rsaVerifyPkcs1v15
+public rsaVerifyPss = /crypto/rsa/rsaVerifyPss

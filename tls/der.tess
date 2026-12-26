@@ -1,0 +1,208 @@
+;;; Strict ASN.1 DER cursor reader for X.509 certificates, PKCS#8 keys, and signature structures.
+;;;
+;;; Rejects indefinite lengths, non-minimal BER length encodings, and trailing/truncated bytes.
+
+;;; Common ASN.1 DER tag constants.
+public TAG_BOOL : U8 = 0x01
+public TAG_INT : U8 = 0x02
+public TAG_BIT_STRING : U8 = 0x03
+public TAG_OCTET_STRING : U8 = 0x04
+public TAG_NULL : U8 = 0x05
+public TAG_OID : U8 = 0x06
+public TAG_UTF8_STRING : U8 = 0x0C
+public TAG_SEQUENCE : U8 = 0x30
+public TAG_SET : U8 = 0x31
+public TAG_PRINTABLE_STRING : U8 = 0x13
+public TAG_IA5_STRING : U8 = 0x16
+public TAG_UTC_TIME : U8 = 0x17
+public TAG_GEN_TIME : U8 = 0x18
+
+;;; Decoded DER TLV element borrowing zero-copy slices from the underlying buffer `R`.
+public DerElem = fun R: Region -> Type.
+    struct {
+        ;;; Raw DER tag octet.
+        .tag: U8 = 0
+        ;;; Complete TLV slice including tag and length bytes.
+        .raw: str R
+        ;;; Payload value bytes (excluding tag and length header).
+        .val_bytes: str R
+    }
+
+;;; Stateful strict DER reader cursor over a byte slice in region `R`.
+public DerReader = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying DER byte slice.
+        .src: str R
+        ;;; Current byte offset within `.src`.
+        .pos: USize = 0
+    } with
+        ;;; Initialize a DER reader at offset 0 of `src`.
+        init = fun src: str R -> Self. Self{ .src = src, .pos = 0 }
+
+        ;;; Return `true` when all bytes have been consumed.
+        isEmpty = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs].
+            self.pos >= self.src.len
+
+        ;;; Return the unread remainder slice.
+        remaining = fun self: ptr $Rs Self -> str R with [/mem/Read Rs].
+            self.src[self.pos ..< self.src.len]
+
+        ;;; Peek the next DER tag byte without advancing, or `null` at EOF.
+        peekTag = fun self: ptr $Rs Self -> opt U8 with [/mem/Read Rs, /mem/Read R].
+            if self.pos < self.src.len. self.src[self.pos] else null
+
+        ;;; Read one strict TLV element, validating canonical definite-length DER encoding.
+        next = fun self: ptr $Rs Self -> DerElem R with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Err].
+            when self.pos + 2 > self.src.len.
+                /ctrl/fail 'InvalidDer "truncated DER element header"
+            start = self.pos
+            tag = self.src[self.pos]
+            ;; Reject high-tag-number multi-byte tags (unused in X.509/PKCS#8).
+            when tag band 0x1F == 0x1F.
+                /ctrl/fail 'InvalidDer "unsupported multi-byte DER tag"
+            self.pos <- self.pos + 1
+            lb = self.src[self.pos]
+            self.pos <- self.pos + 1
+            len = local USize 0
+            if lb band 0x80 == 0.
+                len <- USize lb
+            else
+                nbytes = USize (lb band 0x7F)
+                when nbytes == 0 or nbytes > 4 or self.pos + nbytes > self.src.len.
+                    /ctrl/fail 'InvalidDer "invalid or indefinite DER length"
+                ;; Enforce canonical minimal DER length: no leading 0x00 and value must be >= 128.
+                when self.src[self.pos] == 0.
+                    /ctrl/fail 'InvalidDer "non-canonical leading zero in DER length"
+                i = local USize 0
+                while i < nbytes.
+                    len <- (len bshl 8) bor USize self.src[self.pos + i]
+                    i <- i + 1
+                when len < 128.
+                    /ctrl/fail 'InvalidDer "non-canonical long-form DER length"
+                self.pos <- self.pos + nbytes
+            when len > self.src.len - self.pos.
+                /ctrl/fail 'InvalidDer "DER element length exceeds buffer"
+            vstart = self.pos
+            vend = vstart + len
+            self.pos <- vend
+            (DerElem R){
+                .tag = tag
+                .raw = self.src[start ..< vend]
+                .val_bytes = self.src[vstart ..< vend]
+            }
+
+        ;;; Read one element and verify its tag equals `expected_tag`.
+        expect = fun self: ptr $Rs Self, expected_tag: U8 -> DerElem R with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            el = self.next ()
+            when el.tag != expected_tag.
+                /ctrl/fail 'InvalidDer "unexpected DER tag"
+            el
+
+        ;;; Read a `SEQUENCE` element and return a nested `DerReader R` over its body.
+        readSeq = fun self: ptr $Rs Self -> Self with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Err].
+            el = self.expect TAG_SEQUENCE
+            init el.val_bytes
+
+        ;;; Read an optional context-specific element with exact tag byte `tag`, returning `null` if absent.
+        readOptTag = fun self: ptr $Rs Self, tag: U8 -> opt (DerElem R) with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when self.peekTag () == val tag.
+                return self.next ()
+            null
+
+        ;;; Read a `BIT STRING` with 0 unused trailing bits and return its inner byte slice.
+        readBitString = fun self: ptr $Rs Self -> str R with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            el = self.expect TAG_BIT_STRING
+            when el.val_bytes.len < 1 or el.val_bytes[0] != 0.
+                /ctrl/fail 'InvalidDer "DER BIT STRING missing or has non-zero unused bits"
+            el.val_bytes[1 ..< el.val_bytes.len]
+
+        ;;; Read an unsigned positive `INTEGER` as big-endian magnitude bytes (stripping a single canonical `0x00` sign byte).
+        readUintBytes = fun self: ptr $Rs Self -> str R with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+            /ctrl/Err
+        ].
+            el = self.expect TAG_INT
+            v = el.val_bytes
+            when v.len == 0.
+                /ctrl/fail 'InvalidDer "empty DER INTEGER"
+            when v[0] band 0x80 != 0.
+                /ctrl/fail 'InvalidDer "negative DER INTEGER where unsigned expected"
+            when v.len > 1 and v[0] == 0.
+                when v[1] band 0x80 == 0.
+                    /ctrl/fail 'InvalidDer "non-canonical leading zero in DER INTEGER"
+                return v[1 ..< v.len]
+            v
+
+        ;;; Read a non-negative `INTEGER` fitting into `U64`.
+        readU64 = fun self: ptr $Rs Self -> U64 with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Err].
+            b = self.readUintBytes ()
+            when b.len > 8. /ctrl/fail 'InvalidDer "DER INTEGER exceeds U64"
+            out = local U64 0
+            i = local USize 0
+            while i < b.len.
+                out <- (out bshl 8) bor U64 b[i]
+                i <- i + 1
+            out
+
+private parse2Digits = fun s: str $R, pos: USize -> opt I64 with [/mem/Read R].
+    when pos + 2 > s.len. return null
+    a = s[pos]
+    b = s[pos + 1]
+    when a < '0' or a > '9' or b < '0' or b > '9'. return null
+    I64 (a - '0') * 10 + I64 (b - '0')
+
+;;; Howard Hinnant's exact civil-from-days / days-from-civil Unix epoch conversion (UTC).
+private civilToUnixSec = fun year: I64, month: I64, day: I64, hour: I64, min: I64, sec: I64 -> opt I64.
+    when month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or min > 59 or sec > 60.
+        return null
+    y = if month <= 2. year - 1 else year
+    era = (if y >= 0. y else y - 399) / 400
+    yoe = y - era * 400
+    mp = if month > 2. month - 3 else month + 9
+    doy = (153 * mp + 2) / 5 + day - 1
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    days = era * 146097 + doe - 719468
+    days * 86400 + hour * 3600 + min * 60 + sec
+
+;;; Parse an X.509 `UTCTime` (`YYMMDDHHMMSSZ`) or `GeneralizedTime` (`YYYYMMDDHHMMSSZ`) element into Unix epoch seconds.
+public parseDerTime = fun el: DerElem $R -> I64 with [/mem/Read R, /ctrl/Err].
+    s = el.val_bytes
+    if el.tag == TAG_UTC_TIME.
+        when s.len != 13 or s[12] != 'Z'.
+            /ctrl/fail 'InvalidDer "invalid DER UTCTime format"
+        yy = parse2Digits s 0 orelse /ctrl/fail 'InvalidDer "invalid UTCTime year"
+        ;; RFC 5280 §4.1.2.5.1: 50..99 => 1950..1999, 00..49 => 2000..2049.
+        year = if yy >= 50. 1900 + yy else 2000 + yy
+        mon = parse2Digits s 2 orelse /ctrl/fail 'InvalidDer "invalid UTCTime month"
+        day = parse2Digits s 4 orelse /ctrl/fail 'InvalidDer "invalid UTCTime day"
+        hr = parse2Digits s 6 orelse /ctrl/fail 'InvalidDer "invalid UTCTime hour"
+        mn = parse2Digits s 8 orelse /ctrl/fail 'InvalidDer "invalid UTCTime minute"
+        sc = parse2Digits s 10 orelse /ctrl/fail 'InvalidDer "invalid UTCTime second"
+        civilToUnixSec year mon day hr mn sc orelse /ctrl/fail 'InvalidDer "out-of-range UTCTime"
+    else if el.tag == TAG_GEN_TIME.
+        when s.len != 15 or s[14] != 'Z'.
+            /ctrl/fail 'InvalidDer "invalid DER GeneralizedTime format"
+        cc = parse2Digits s 0 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime century"
+        yy = parse2Digits s 2 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime year"
+        year = cc * 100 + yy
+        mon = parse2Digits s 4 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime month"
+        day = parse2Digits s 6 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime day"
+        hr = parse2Digits s 8 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime hour"
+        mn = parse2Digits s 10 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime minute"
+        sc = parse2Digits s 12 orelse /ctrl/fail 'InvalidDer "invalid GeneralizedTime second"
+        civilToUnixSec year mon day hr mn sc orelse /ctrl/fail 'InvalidDer "out-of-range GeneralizedTime"
+    else
+        /ctrl/fail 'InvalidDer "expected UTCTime or GeneralizedTime tag"

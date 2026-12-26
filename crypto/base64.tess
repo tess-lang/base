@@ -1,0 +1,217 @@
+;;; RFC 4648 Base64 (standard and URL-safe) codecs and PEM block parser.
+
+private std_alpha : str 'Constant = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+private url_alpha : str 'Constant = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+private encodeWith = fun
+    R: Region
+    src: str $Rs
+    alpha: str 'Constant
+    pad: Bool
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i + 3 <= src.len.
+        v = (U32 src[i] bshl 16) bor (U32 src[i + 1] bshl 8) bor U32 src[i + 2]
+        out.append alpha[USize ((v bshr 18) band 0x3F)]
+        out.append alpha[USize ((v bshr 12) band 0x3F)]
+        out.append alpha[USize ((v bshr 6) band 0x3F)]
+        out.append alpha[USize (v band 0x3F)]
+        i <- i + 3
+    rem = src.len - i
+    if rem == 1.
+        v = U32 src[i] bshl 16
+        out.append alpha[USize ((v bshr 18) band 0x3F)]
+        out.append alpha[USize ((v bshr 12) band 0x3F)]
+        when pad.
+            out.append '='
+            out.append '='
+    else when rem == 2.
+        v = (U32 src[i] bshl 16) bor (U32 src[i + 1] bshl 8)
+        out.append alpha[USize ((v bshr 18) band 0x3F)]
+        out.append alpha[USize ((v bshr 12) band 0x3F)]
+        out.append alpha[USize ((v bshr 6) band 0x3F)]
+        when pad.
+            out.append '='
+    out
+
+private decodeVal = fun b: U8, url_safe: Bool -> opt U32.
+    if b >= 'A' and b <= 'Z'. U32 (b - 'A')
+    else if b >= 'a' and b <= 'z'. U32 (26 + b - 'a')
+    else if b >= '0' and b <= '9'. U32 (52 + b - '0')
+    else if not url_safe and b == '+'. 62
+    else if not url_safe and b == '/'. 63
+    else if url_safe and b == '-'. 62
+    else if url_safe and b == '_'. 63
+    else null
+
+;;; Encode `src` using standard RFC 4648 Base64 with `=` padding.
+public base64Encode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    encodeWith R src std_alpha true
+
+;;; Encode `src` using RFC 4648 URL-safe Base64 without padding.
+public base64UrlEncode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    encodeWith R src url_alpha false
+
+private decodeInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    url_safe: Bool
+    ignore_ws: Bool
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    quad = local [U32 0] ** 4
+    qlen = local USize 0
+    pad_seen = local USize 0
+    i = local USize 0
+    while i < src.len.
+        b = src[i]
+        i <- i + 1
+        when ignore_ws and (b == ' ' or b == '\t' or b == '\r' or b == '\n'). continue
+        if b == '='.
+            when qlen < 2 or pad_seen >= 2.
+                /ctrl/fail 'InvalidBase64 "unexpected Base64 padding"
+            pad_seen <- pad_seen + 1
+            quad[qlen] <- 0
+            qlen <- qlen + 1
+            when qlen == 4.
+                out.append (/instr/castWrap U8 ((quad[0] bshl 2) bor (quad[1] bshr 4)))
+                when pad_seen == 1.
+                    out.append (/instr/castWrap U8 (((quad[1] band 0x0F) bshl 4) bor (quad[2] bshr 2)))
+                qlen <- 0
+        else
+            when pad_seen > 0.
+                /ctrl/fail 'InvalidBase64 "data after Base64 padding"
+            v = decodeVal b url_safe orelse /ctrl/fail 'InvalidBase64 "invalid Base64 character"
+            quad[qlen] <- v
+            qlen <- qlen + 1
+            when qlen == 4.
+                out.append (/instr/castWrap U8 ((quad[0] bshl 2) bor (quad[1] bshr 4)))
+                out.append (/instr/castWrap U8 (((quad[1] band 0x0F) bshl 4) bor (quad[2] bshr 2)))
+                out.append (/instr/castWrap U8 (((quad[2] band 0x03) bshl 6) bor quad[3]))
+                qlen <- 0
+
+    when qlen == 1.
+        /ctrl/fail 'InvalidBase64 "truncated Base64 quantum"
+    when qlen == 2.
+        out.append (/instr/castWrap U8 ((quad[0] bshl 2) bor (quad[1] bshr 4)))
+    when qlen == 3.
+        out.append (/instr/castWrap U8 ((quad[0] bshl 2) bor (quad[1] bshr 4)))
+        out.append (/instr/castWrap U8 (((quad[1] band 0x0F) bshl 4) bor (quad[2] bshr 2)))
+
+;;; Decode standard RFC 4648 Base64 (rejects whitespace and invalid characters).
+public base64Decode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    decodeInto src @out false false
+    out
+
+;;; Decode RFC 4648 URL-safe Base64 (padded or unpadded).
+public base64UrlDecode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    decodeInto src @out true false
+    out
+
+;;; Decode PEM-style Base64 ignoring ASCII whitespace (` `, `\t`, `\r`, `\n`).
+public base64DecodePem = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    decodeInto src @out false true
+    out
+
+;;; Decoded PEM block (`-----BEGIN <label>-----` ... `-----END <label>-----`).
+public PemBlock = fun R: Region, Rs: Region -> Type.
+    newtype struct {
+        ;;; PEM header label slice borrowing from the source PEM text (e.g. `"CERTIFICATE"`).
+        .label: str Rs
+        ;;; Decoded binary DER payload bytes.
+        .der: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Free the decoded DER payload buffer.
+        deinit = fun self: ptr $Rp Self -> () with [
+            /mem/ReadWrite Rp
+            /mem/Alloc R
+        ].
+            self.der.deinit ()
+
+private findSub = fun hay: str $Rh, needle: str 'Constant, from: USize -> opt USize with [/mem/Read Rh].
+    when needle.len == 0 or from + needle.len > hay.len. return null
+    limit = hay.len - needle.len
+    i = local from
+    while i <= limit.
+        when /mem/eql hay[i ..< i + needle.len] needle. return i
+        i <- i + 1
+    null
+
+;;; Stateful iterator extracting decoded PEM blocks from a PEM bundle (such as a root CA bundle).
+public PemIter = fun Rs: Region -> Type.
+    newtype struct {
+        ;;; Source PEM bytes.
+        .src: str Rs
+        ;;; Current byte scan cursor.
+        .pos: USize = 0
+    } with
+        ;;; Create a PEM block iterator over `src`.
+        init = fun src: str Rs -> Self. Self{ .src = src, .pos = 0 }
+
+        ;;; Decode and return the next PEM block, or `null` when no more blocks exist.
+        next = fun self: ptr $Rp Self, R: Region -> opt (PemBlock R Rs) with [
+            /mem/ReadWrite Rp
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            b_idx = findSub self.src "-----BEGIN " self.pos orelse do
+                self.pos <- self.src.len
+                return null
+            lbl_start = b_idx + 11
+            hdr_end = findSub self.src "-----" lbl_start orelse /ctrl/fail 'InvalidPem "unterminated PEM BEGIN line"
+            label = self.src[lbl_start ..< hdr_end]
+            body_start = hdr_end + 5
+            e_idx = findSub self.src "-----END " body_start orelse /ctrl/fail 'InvalidPem "missing PEM END line"
+            end_lbl_start = e_idx + 9
+            end_hdr_end = findSub self.src "-----" end_lbl_start orelse /ctrl/fail 'InvalidPem "unterminated PEM END line"
+            end_label = self.src[end_lbl_start ..< end_hdr_end]
+            unless /str/eql label end_label.
+                /ctrl/fail 'InvalidPem "mismatched PEM BEGIN/END labels"
+            self.pos <- end_hdr_end + 5
+            der = base64DecodePem R self.src[body_start ..< e_idx]
+            (PemBlock R Rs){ .label = label, .der = der }

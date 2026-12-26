@@ -1,0 +1,335 @@
+;;; RFC 8446 TLS 1.3 cipher suites, transcript hasher, HKDF key schedule, and AEAD record protection.
+
+crypto = /crypto
+
+;;; TLS 1.3 cipher suite identifiers (RFC 8446 §B.4).
+public CS_AES_128_GCM_SHA256 : U16 = 0x1301
+public CS_AES_256_GCM_SHA384 : U16 = 0x1302
+public CS_CHACHA20_POLY1305_SHA256 : U16 = 0x1303
+
+;;; TLS 1.3 record outer content types.
+public CT_CHANGE_CIPHER_SPEC : U8 = 20
+public CT_ALERT : U8 = 21
+public CT_HANDSHAKE : U8 = 22
+public CT_APPLICATION_DATA : U8 = 23
+
+;;; TLS 1.3 maximum plaintext fragment length (16 KiB per RFC 8446 §5.1).
+public MAX_PLAINTEXT_LEN : USize = 16384
+;;; TLS 1.3 maximum encrypted record payload length (`16384 + 256` per RFC 8446 §5.2).
+public MAX_CIPHERTEXT_LEN : USize = 16640
+
+;;; Negotiated TLS 1.3 cipher suite.
+public CipherSuite = newtype enum {
+    ;;; `TLS_AES_128_GCM_SHA256` (`0x1301`).
+    .aes_128_gcm_sha256
+    ;;; `TLS_AES_256_GCM_SHA384` (`0x1302`).
+    .aes_256_gcm_sha384
+    ;;; `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
+    .chacha20_poly1305_sha256
+} with
+    ;;; Decode a 16-bit TLS cipher suite wire code.
+    fromCode = fun code: U16 -> opt Self.
+        if code == CS_AES_128_GCM_SHA256. val (Self .aes_128_gcm_sha256)
+        else if code == CS_AES_256_GCM_SHA384. val (Self .aes_256_gcm_sha384)
+        else if code == CS_CHACHA20_POLY1305_SHA256. val (Self .chacha20_poly1305_sha256)
+        else null
+
+    ;;; Encode as its 16-bit wire code.
+    toCode = fun self: Self -> U16.
+        match self.
+            .aes_128_gcm_sha256 => CS_AES_128_GCM_SHA256
+            .aes_256_gcm_sha384 => CS_AES_256_GCM_SHA384
+            .chacha20_poly1305_sha256 => CS_CHACHA20_POLY1305_SHA256
+
+    ;;; Hash digest length in bytes (`32` for SHA-256 suites, `48` for SHA-384).
+    hashLen = fun self: Self -> USize.
+        if self == .aes_256_gcm_sha384. 48 else 32
+
+    ;;; AEAD key length in bytes (`16` for AES-128, `32` for AES-256 and ChaCha20).
+    keyLen = fun self: Self -> USize.
+        if self == .aes_128_gcm_sha256. 16 else 32
+
+    ;;; Return `true` if this suite uses SHA-384.
+    isSha384 = fun self: Self -> Bool. self == .aes_256_gcm_sha384
+
+;;; Fixed-capacity digest buffer holding either 32 (SHA-256) or 48 (SHA-384) bytes.
+public DigestBuf = newtype struct {
+    .bytes: array 48 U8 = [U8 0] ** 48
+    .len: USize = 32
+} with
+    ;;; Borrow the active digest bytes.
+    \slice = fun self: ptr $R Self -> str R with [/mem/Read R].
+        self.bytes[0 ..< self.len]
+
+;;; Dual SHA-256 / SHA-384 handshake transcript hasher (feeds both until `ServerHello` selects the suite).
+public Transcript = newtype struct {
+    .h256: crypto/Sha256 = crypto/Sha256{}
+    .h384: crypto/Sha384 = crypto/Sha384{}
+    .use_sha384: Bool = false
+} with
+    ;;; Initialize a fresh handshake transcript.
+    init = fun -> Self. Self{}
+
+    ;;; Append handshake message bytes to the running transcript.
+    update = fun self: ptr $R Self, msg: str $Rm -> () with [/mem/ReadWrite R, /mem/Read Rm].
+        self.h256.update msg
+        self.h384.update msg
+
+    ;;; Replace the transcript after `HelloRetryRequest` per RFC 8446 §4.4.1 (`message_hash`).
+    applyHelloRetry = fun self: ptr $R Self, hrr_msg: str $Rm -> () with [
+        /mem/ReadWrite R
+        /mem/Read Rm
+    ].
+        d256 = self.h256.peekDigest ()
+        d384 = self.h384.peekDigest ()
+        self.h256 <- crypto/Sha256{}
+        hdr256 : array 4 U8 = [254, 0, 0, 32]
+        self.h256.update hdr256[..]
+        self.h256.update d256[..]
+        self.h256.update hrr_msg
+
+        self.h384 <- crypto/Sha384{}
+        hdr384 : array 4 U8 = [254, 0, 0, 48]
+        self.h384.update hdr384[..]
+        self.h384.update d384[..]
+        self.h384.update hrr_msg
+
+    ;;; Lock the transcript hash function once `CipherSuite` is chosen.
+    setSuite = fun self: ptr $R Self, suite: CipherSuite -> () with [/mem/ReadWrite R].
+        self.use_sha384 <- suite.isSha384 ()
+
+    ;;; Snapshot the current transcript hash without mutating the hasher state.
+    currentHash = fun self: ptr $R Self -> DigestBuf with [/mem/Read R].
+        out = local DigestBuf{}
+        if self.use_sha384.
+            d = self.h384.peekDigest ()
+            /mem/move out.bytes[0 ..< 48] d[..]
+            out.len <- 48
+        else
+            d = self.h256.peekDigest ()
+            /mem/move out.bytes[0 ..< 32] d[..]
+            out.len <- 32
+        out
+
+;;; Compute HKDF-Extract using the suite's hash algorithm.
+public hkdfExtract = fun suite: CipherSuite, salt: str $Rs, ikm: str $Ri -> DigestBuf with [
+    /mem/Read Rs
+    /mem/Read Ri
+].
+    out = local DigestBuf{}
+    if suite.isSha384 ().
+        d = crypto/hkdfExtractSha384 salt ikm
+        /mem/move out.bytes[0 ..< 48] d[..]
+        out.len <- 48
+    else
+        d = crypto/hkdfExtractSha256 salt ikm
+        /mem/move out.bytes[0 ..< 32] d[..]
+        out.len <- 32
+    out
+
+;;; Compute `HKDF-Expand-Label` using the suite's hash algorithm.
+public hkdfExpandLabel = fun
+    suite: CipherSuite
+    secret: str $Rs
+    label: str $Rl
+    context: str $Rc
+    out: str $Ro
+-> () with [/mem/Read Rs, /mem/Read Rl, /mem/Read Rc, /mem/Write Ro, /ctrl/Err].
+    if suite.isSha384 ().
+        crypto/tls13ExpandLabelSha384 secret label context out
+    else
+        crypto/tls13ExpandLabelSha256 secret label context out
+
+;;; Compute RFC 8446 §7.1 `Derive-Secret(Secret, Label, TranscriptHash)`.
+public deriveSecret = fun
+    suite: CipherSuite
+    secret: str $Rs
+    label: str $Rl
+    transcript_hash: str $Rt
+-> DigestBuf with [/mem/Read Rs, /mem/Read Rl, /mem/Read Rt, /ctrl/Err].
+    hlen = suite.hashLen ()
+    out = local DigestBuf{ .len = hlen }
+    hkdfExpandLabel suite secret label transcript_hash out.bytes[0 ..< hlen]
+    out
+
+;;; Compute `HMAC(finished_key, transcript_hash)` for TLS 1.3 `Finished` messages.
+public computeFinishedVerifyData = fun
+    suite: CipherSuite
+    base_secret: str $Rs
+    transcript_hash: str $Rt
+-> DigestBuf with [/mem/Read Rs, /mem/Read Rt, /ctrl/Err].
+    hlen = suite.hashLen ()
+    fk = local [U8 0] ** 48
+    hkdfExpandLabel suite base_secret "finished" "" fk[0 ..< hlen]
+    out = local DigestBuf{ .len = hlen }
+    if suite.isSha384 ().
+        mac = crypto/hmacSha384 fk[0 ..< 48] transcript_hash
+        /mem/move out.bytes[0 ..< 48] mac[..]
+    else
+        mac = crypto/hmacSha256 fk[0 ..< 32] transcript_hash
+        /mem/move out.bytes[0 ..< 32] mac[..]
+    crypto/secureZero fk[..]
+    out
+
+;;; Return the empty-input hash (`Hash("")`) for `suite`.
+public emptyHash = fun suite: CipherSuite -> DigestBuf.
+    out = local DigestBuf{ .len = suite.hashLen () }
+    if suite.isSha384 ().
+        d = crypto/Sha384.hash ""
+        /mem/move out.bytes[0 ..< 48] d[..]
+    else
+        d = crypto/Sha256.hash ""
+        /mem/move out.bytes[0 ..< 32] d[..]
+    out
+
+;;; Single-direction TLS 1.3 traffic encryption/decryption state.
+public TrafficCipher = newtype struct {
+    .active: Bool = false
+    .suite: CipherSuite = .aes_128_gcm_sha256
+    .secret: DigestBuf = {}
+    .key: array 32 U8 = [U8 0] ** 32
+    .iv: array 12 U8 = [U8 0] ** 12
+    .seq: U64 = 0
+} with
+    ;;; Create an inactive (plaintext) traffic state.
+    inactive = Self{}
+
+    ;;; Derive traffic key and IV from `secret` for `suite` and reset record sequence number to 0.
+    init = fun suite: CipherSuite, secret: DigestBuf -> Self with [/ctrl/Err].
+        st = local Self{ .active = true, .suite = suite, .secret = secret, .seq = 0 }
+        klen = suite.keyLen ()
+        hkdfExpandLabel suite (st.secret.slice ()) "key" "" st.key[0 ..< klen]
+        hkdfExpandLabel suite (st.secret.slice ()) "iv" "" st.iv[..]
+        st
+
+    ;;; Ratchet traffic keys in place per RFC 8446 §7.2 (`KeyUpdate`).
+    updateKey = fun self: ptr $R Self -> () with [/mem/ReadWrite R, /ctrl/Err].
+        unless self.active. return
+        hlen = self.suite.hashLen ()
+        next_sec = local DigestBuf{ .len = hlen }
+        hkdfExpandLabel self.suite (self.secret.slice ()) "traffic upd" "" next_sec.bytes[0 ..< hlen]
+        crypto/secureZero self.secret.bytes[..]
+        self.secret <- next_sec
+        klen = self.suite.keyLen ()
+        hkdfExpandLabel self.suite (self.secret.slice ()) "key" "" self.key[0 ..< klen]
+        hkdfExpandLabel self.suite (self.secret.slice ()) "iv" "" self.iv[..]
+        self.seq <- 0
+
+    ;;; Zero all sensitive key and IV bytes.
+    zeroize = fun self: ptr $R Self -> () with [/mem/ReadWrite R].
+        crypto/secureZero self.secret.bytes[..]
+        crypto/secureZero self.key[..]
+        crypto/secureZero self.iv[..]
+        self.active <- false
+
+    private makeNonce = fun self: ptr $R Self -> array 12 U8 with [/mem/Read R].
+        nonce = local self.iv
+        s = self.seq
+        nonce[4] <- nonce[4] bxor /instr/castWrap U8 (s bshr 56)
+        nonce[5] <- nonce[5] bxor /instr/castWrap U8 (s bshr 48)
+        nonce[6] <- nonce[6] bxor /instr/castWrap U8 (s bshr 40)
+        nonce[7] <- nonce[7] bxor /instr/castWrap U8 (s bshr 32)
+        nonce[8] <- nonce[8] bxor /instr/castWrap U8 (s bshr 24)
+        nonce[9] <- nonce[9] bxor /instr/castWrap U8 (s bshr 16)
+        nonce[10] <- nonce[10] bxor /instr/castWrap U8 (s bshr 8)
+        nonce[11] <- nonce[11] bxor /instr/castWrap U8 s
+        nonce
+
+    ;;; Encrypt a TLS 1.3 inner record `(inner_type, plaintext)` into `out_record` (5-byte header + ciphertext + 16-byte tag),
+    ;;; returning total written record length.
+    sealRecord = fun
+        self: ptr $Rs Self
+        inner_type: U8
+        plaintext: str $Rp
+        out_record: str $Ro
+    -> USize with [/mem/ReadWrite Rs, /mem/Read Rp, /mem/ReadWrite Ro, /ctrl/Err].
+        when plaintext.len > MAX_PLAINTEXT_LEN.
+            /ctrl/fail 'TlsRecordOverflow "TLS plaintext fragment exceeds 16384 bytes"
+        unless self.active.
+            ;; Unencrypted handshake record (`0x03 0x03`).
+            total = 5 + plaintext.len
+            when out_record.len < total. /ctrl/fail 'BufferTooSmall "TLS record buffer too small"
+            out_record[0] <- inner_type
+            out_record[1] <- 0x03
+            out_record[2] <- 0x03
+            out_record[3] <- /instr/castWrap U8 (plaintext.len bshr 8)
+            out_record[4] <- /instr/castWrap U8 plaintext.len
+            when plaintext.len > 0. /mem/move out_record[5 ..< total] plaintext
+            return total
+
+        when self.seq == bnot U64 0.
+            /ctrl/fail 'TlsSeqOverflow "TLS record sequence number exhausted"
+        inner_len = plaintext.len + 1
+        cipher_len = inner_len + 16
+        total = 5 + cipher_len
+        when out_record.len < total. /ctrl/fail 'BufferTooSmall "TLS encrypted record buffer too small"
+
+        out_record[0] <- CT_APPLICATION_DATA
+        out_record[1] <- 0x03
+        out_record[2] <- 0x03
+        out_record[3] <- /instr/castWrap U8 (cipher_len bshr 8)
+        out_record[4] <- /instr/castWrap U8 cipher_len
+
+        ;; Assemble `TLSInnerPlaintext = plaintext || inner_type` in-place in `out_record[5 ..< 5 + inner_len]`.
+        when plaintext.len > 0. /mem/move out_record[5 ..< 5 + plaintext.len] plaintext
+        out_record[5 + plaintext.len] <- inner_type
+
+        nonce = local self.makeNonce ()
+        aad = out_record[0 ..< 5]
+        pt_slice = out_record[5 ..< 5 + inner_len]
+        tag = local [U8 0] ** 16
+        match self.suite.
+            .aes_128_gcm_sha256 => do
+                k16 = local [U8 0] ** 16
+                /mem/move k16[..] self.key[0 ..< 16]
+                tag <- crypto/aes128GcmSeal @k16 @nonce aad pt_slice pt_slice
+                crypto/secureZero k16[..]
+            .aes_256_gcm_sha384 => do
+                tag <- crypto/aes256GcmSeal (@self.key) @nonce aad pt_slice pt_slice
+            .chacha20_poly1305_sha256 => do
+                tag <- crypto/chacha20Poly1305Seal (@self.key) @nonce aad pt_slice pt_slice
+        /mem/move out_record[5 + inner_len ..< total] tag[..]
+        self.seq <- self.seq + 1
+        total
+
+    ;;; Decrypt an encrypted TLS 1.3 record payload in place, strip trailing zero padding, and return
+    ;;; `(inner_content_type, plaintext_len)`.
+    openRecord = fun
+        self: ptr $Rs Self
+        header5: str $Rh
+        payload: str $Rp
+        out_type: ptr $Rt U8
+    -> USize with [/mem/ReadWrite Rs, /mem/Read Rh, /mem/ReadWrite Rp, /mem/Write Rt, /ctrl/Err].
+        when payload.len < 17 or payload.len > MAX_CIPHERTEXT_LEN.
+            /ctrl/fail 'TlsBadRecord "TLS encrypted record payload length invalid"
+        when self.seq == bnot U64 0.
+            /ctrl/fail 'TlsSeqOverflow "TLS record sequence number exhausted"
+
+        ct_len = payload.len - 16
+        tag = local [U8 0] ** 16
+        /mem/move tag[..] payload[ct_len ..< payload.len]
+        nonce = local self.makeNonce ()
+        ct_slice = payload[0 ..< ct_len]
+        match self.suite.
+            .aes_128_gcm_sha256 => do
+                k16 = local [U8 0] ** 16
+                /mem/move k16[..] self.key[0 ..< 16]
+                crypto/aes128GcmOpen @k16 @nonce header5 ct_slice @tag ct_slice
+                crypto/secureZero k16[..]
+            .aes_256_gcm_sha384 => do
+                crypto/aes256GcmOpen (@self.key) @nonce header5 ct_slice @tag ct_slice
+            .chacha20_poly1305_sha256 => do
+                crypto/chacha20Poly1305Open (@self.key) @nonce header5 ct_slice @tag ct_slice
+        self.seq <- self.seq + 1
+
+        ;; Scan backwards past zero padding to find the inner content type octet (RFC 8446 §5.4).
+        end = local ct_len
+        while end > 0 and payload[end - 1] == 0.
+            end <- end - 1
+        when end == 0.
+            /ctrl/fail 'TlsUnexpectedMessage "TLS inner plaintext missing content type"
+        pt_len = end - 1
+        when pt_len > MAX_PLAINTEXT_LEN.
+            /ctrl/fail 'TlsRecordOverflow "TLS decrypted inner plaintext exceeds 16384 bytes"
+        out_type.* <- payload[pt_len]
+        pt_len

@@ -1,0 +1,326 @@
+;;; RFC 8439 ChaCha20 stream cipher, Poly1305 one-time authenticator, and ChaCha20-Poly1305 AEAD.
+
+ct = /crypto/ct
+
+private rotl32 = fun v: U32, n: U32 -> U32.
+    (v bshl n) bor (v bshr (32 - n))
+
+private quarterRound = fun st: ptr $R array 16 U32, a: USize, b: USize, c: USize, d: USize -> () with [/mem/ReadWrite R].
+    st[a] <- /instr/addWrap U32 st[a] st[b]
+    st[d] <- rotl32 (st[d] bxor st[a]) 16
+    st[c] <- /instr/addWrap U32 st[c] st[d]
+    st[b] <- rotl32 (st[b] bxor st[c]) 12
+    st[a] <- /instr/addWrap U32 st[a] st[b]
+    st[d] <- rotl32 (st[d] bxor st[a]) 8
+    st[c] <- /instr/addWrap U32 st[c] st[d]
+    st[b] <- rotl32 (st[b] bxor st[c]) 7
+
+;;; Compute one 64-byte RFC 8439 ChaCha20 keystream block for 32-byte `key`, 12-byte `nonce`, and `counter`.
+public chacha20Block = fun
+    key: ptr $Rk array 32 U8
+    counter: U32
+    nonce: ptr $Rn array 12 U8
+-> array 64 U8 with [/mem/Read Rk, /mem/Read Rn].
+    st = local [U32 0] ** 16
+    st[0] <- 0x61707865
+    st[1] <- 0x3320646E
+    st[2] <- 0x79622D32
+    st[3] <- 0x6B206574
+    i = local USize 0
+    while i < 8.
+        st[4 + i] <- /bits/readLeU32 key[..] (i * 4)
+        i <- i + 1
+    st[12] <- counter
+    st[13] <- /bits/readLeU32 nonce[..] 0
+    st[14] <- /bits/readLeU32 nonce[..] 4
+    st[15] <- /bits/readLeU32 nonce[..] 8
+
+    w = local st
+    r = local USize 0
+    while r < 10.
+        quarterRound @w 0 4 8 12
+        quarterRound @w 1 5 9 13
+        quarterRound @w 2 6 10 14
+        quarterRound @w 3 7 11 15
+        quarterRound @w 0 5 10 15
+        quarterRound @w 1 6 11 12
+        quarterRound @w 2 7 8 13
+        quarterRound @w 3 4 9 14
+        r <- r + 1
+
+    out = local [U8 0] ** 64
+    j = local USize 0
+    while j < 16.
+        word = /instr/addWrap U32 w[j] st[j]
+        /bits/writeLeU32 out[..] (j * 4) word
+        j <- j + 1
+    out
+
+;;; XOR `src` with the RFC 8439 ChaCha20 keystream starting at `counter`, writing into `dst` (may alias `src`).
+public chacha20Xor = fun
+    key: ptr $Rk array 32 U8
+    counter: U32
+    nonce: ptr $Rn array 12 U8
+    src: str $Rs
+    dst: str $Rd
+-> () with [/mem/Read Rk, /mem/Read Rn, /mem/Read Rs, /mem/Write Rd, /ctrl/Err].
+    when src.len != dst.len.
+        /ctrl/fail 'InvalidLength "ChaCha20 source and destination lengths must match"
+    pos = local USize 0
+    ctr = local counter
+    while pos < src.len.
+        ks = chacha20Block key ctr nonce
+        take = /math/min (src.len - pos) 64
+        i = local USize 0
+        while i < take.
+            dst[pos + i] <- src[pos + i] bxor ks[i]
+            i <- i + 1
+        pos <- pos + take
+        ctr <- /instr/addWrap U32 ctr 1
+
+;;; Streaming RFC 8439 Poly1305 authenticator using constant-time 26-bit limb arithmetic.
+public Poly1305 = newtype struct {
+    .r: array 5 U32 = [U32 0] ** 5
+    .h: array 5 U32 = [U32 0] ** 5
+    .pad: array 4 U32 = [U32 0] ** 4
+    .buf: array 16 U8 = [U8 0] ** 16
+    .buf_len: USize = 0
+} with
+    ;;; Initialize a Poly1305 state from a 32-byte one-time key.
+    init = fun key: ptr $Rk array 32 U8 -> Self with [/mem/Read Rk].
+        t0 = /bits/readLeU32 key[..] 0
+        t1 = /bits/readLeU32 key[..] 4
+        t2 = /bits/readLeU32 key[..] 8
+        t3 = /bits/readLeU32 key[..] 12
+        r0 = t0 band 0x03FF_FFFF
+        r1 = ((t0 bshr 26) bor (t1 bshl 6)) band 0x03FF_FF03
+        r2 = ((t1 bshr 20) bor (t2 bshl 12)) band 0x03FF_C0FF
+        r3 = ((t2 bshr 14) bor (t3 bshl 18)) band 0x03F0_3FFF
+        r4 = (t3 bshr 8) band 0x000F_FFFF
+        Self{
+            .r = [r0, r1, r2, r3, r4]
+            .pad = [
+                /bits/readLeU32 key[..] 16
+                /bits/readLeU32 key[..] 20
+                /bits/readLeU32 key[..] 24
+                /bits/readLeU32 key[..] 28
+            ]
+        }
+
+    private block = fun self: ptr $Rs Self, blk: str $Rb, hibit: U32 -> () with [
+        /mem/ReadWrite Rs
+        /mem/Read Rb
+    ].
+        t0 = /bits/readLeU32 blk 0
+        t1 = /bits/readLeU32 blk 4
+        t2 = /bits/readLeU32 blk 8
+        t3 = /bits/readLeU32 blk 12
+
+        h0 = self.h[0] + (t0 band 0x03FF_FFFF)
+        h1 = self.h[1] + (((t0 bshr 26) bor (t1 bshl 6)) band 0x03FF_FFFF)
+        h2 = self.h[2] + (((t1 bshr 20) bor (t2 bshl 12)) band 0x03FF_FFFF)
+        h3 = self.h[3] + (((t2 bshr 14) bor (t3 bshl 18)) band 0x03FF_FFFF)
+        h4 = self.h[4] + (t3 bshr 8) + hibit
+
+        r0 = U64 self.r[0]
+        r1 = U64 self.r[1]
+        r2 = U64 self.r[2]
+        r3 = U64 self.r[3]
+        r4 = U64 self.r[4]
+        s1 = r1 * 5
+        s2 = r2 * 5
+        s3 = r3 * 5
+        s4 = r4 * 5
+
+        u0 = U64 h0
+        u1 = U64 h1
+        u2 = U64 h2
+        u3 = U64 h3
+        u4 = U64 h4
+
+        d0 = u0 * r0 + u1 * s4 + u2 * s3 + u3 * s2 + u4 * s1
+        d1 = u0 * r1 + u1 * r0 + u2 * s4 + u3 * s3 + u4 * s2
+        d2 = u0 * r2 + u1 * r1 + u2 * r0 + u3 * s4 + u4 * s3
+        d3 = u0 * r3 + u1 * r2 + u2 * r1 + u3 * r0 + u4 * s4
+        d4 = u0 * r4 + u1 * r3 + u2 * r2 + u3 * r1 + u4 * r0
+
+        c = local U64 (d0 bshr 26)
+        nh0 = local /instr/castWrap U32 (d0 band 0x03FF_FFFF)
+        nd1 = d1 + c
+        c <- nd1 bshr 26
+        nh1 = local /instr/castWrap U32 (nd1 band 0x03FF_FFFF)
+        nd2 = d2 + c
+        c <- nd2 bshr 26
+        nh2 = /instr/castWrap U32 (nd2 band 0x03FF_FFFF)
+        nd3 = d3 + c
+        c <- nd3 bshr 26
+        nh3 = /instr/castWrap U32 (nd3 band 0x03FF_FFFF)
+        nd4 = d4 + c
+        c <- nd4 bshr 26
+        nh4 = /instr/castWrap U32 (nd4 band 0x03FF_FFFF)
+        nh0 <- nh0 + /instr/castWrap U32 (c * 5)
+        c2 = nh0 bshr 26
+        nh0 <- nh0 band 0x03FF_FFFF
+        nh1 <- nh1 + c2
+
+        self.h[0] <- nh0
+        self.h[1] <- nh1
+        self.h[2] <- nh2
+        self.h[3] <- nh3
+        self.h[4] <- nh4
+
+    ;;; Feed `data` into this Poly1305 authenticator.
+    update = fun self: ptr $Rs Self, data: str $Rd -> () with [/mem/ReadWrite Rs, /mem/Read Rd].
+        pos = local USize 0
+        when self.buf_len > 0.
+            take = /math/min (16 - self.buf_len) data.len
+            /mem/move self.buf[self.buf_len ..< self.buf_len + take] data[0 ..< take]
+            self.buf_len <- self.buf_len + take
+            pos <- pos + take
+            when self.buf_len == 16.
+                self.block self.buf[..] (U32 1 bshl 24)
+                self.buf_len <- 0
+        while pos + 16 <= data.len.
+            self.block data[pos ..< pos + 16] (U32 1 bshl 24)
+            pos <- pos + 16
+        when pos < data.len.
+            rem = data.len - pos
+            /mem/move self.buf[0 ..< rem] data[pos ..< data.len]
+            self.buf_len <- rem
+
+    ;;; Pad with zero bytes to the next 16-byte boundary (used by AEAD ChaCha20-Poly1305).
+    pad16 = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs].
+        when self.buf_len > 0.
+            rem = 16 - self.buf_len
+            zeros = local [U8 0] ** 16
+            self.update zeros[0 ..< rem]
+
+    ;;; Finalize and return the 16-byte Poly1305 authentication tag.
+    finalize = fun self: ptr $Rs Self -> array 16 U8 with [/mem/ReadWrite Rs].
+        when self.buf_len > 0.
+            self.buf[self.buf_len] <- 1
+            /mem/fill self.buf[self.buf_len + 1 ..< 16] 0
+            self.block self.buf[..] 0
+            self.buf_len <- 0
+
+        h0 = local self.h[0]
+        h1 = local self.h[1]
+        h2 = local self.h[2]
+        h3 = local self.h[3]
+        h4 = local self.h[4]
+
+        c = local h1 bshr 26
+        h1 <- h1 band 0x03FF_FFFF
+        h2 <- h2 + c
+        c <- h2 bshr 26
+        h2 <- h2 band 0x03FF_FFFF
+        h3 <- h3 + c
+        c <- h3 bshr 26
+        h3 <- h3 band 0x03FF_FFFF
+        h4 <- h4 + c
+        c <- h4 bshr 26
+        h4 <- h4 band 0x03FF_FFFF
+        h0 <- h0 + c * 5
+        c <- h0 bshr 26
+        h0 <- h0 band 0x03FF_FFFF
+        h1 <- h1 + c
+
+        ;; Compute `h + 5 - 2^130` and select constant-time if `h >= 2^130 - 5`.
+        g0 = local h0 + 5
+        c <- g0 bshr 26
+        g0 <- g0 band 0x03FF_FFFF
+        g1 = local h1 + c
+        c <- g1 bshr 26
+        g1 <- g1 band 0x03FF_FFFF
+        g2 = local h2 + c
+        c <- g2 bshr 26
+        g2 <- g2 band 0x03FF_FFFF
+        g3 = local h3 + c
+        c <- g3 bshr 26
+        g3 <- g3 band 0x03FF_FFFF
+        g4 = /instr/subWrap U32 (h4 + c) (U32 1 bshl 26)
+
+        ;; `mask = 0xFFFFFFFF` if `h >= p` (`g4` MSB is 0), else `0`.
+        mask = /instr/subWrap U32 (g4 bshr 31) 1
+        h0 <- ct/ctSelectU32 mask g0 h0
+        h1 <- ct/ctSelectU32 mask g1 h1
+        h2 <- ct/ctSelectU32 mask g2 h2
+        h3 <- ct/ctSelectU32 mask g3 h3
+        h4 <- ct/ctSelectU32 mask g4 h4
+
+        f0 = U64 (h0 bor (h1 bshl 26)) + U64 self.pad[0]
+        f1 = U64 ((h1 bshr 6) bor (h2 bshl 20)) + U64 self.pad[1] + (f0 bshr 32)
+        f2 = U64 ((h2 bshr 12) bor (h3 bshl 14)) + U64 self.pad[2] + (f1 bshr 32)
+        f3 = U64 ((h3 bshr 18) bor (h4 bshl 8)) + U64 self.pad[3] + (f2 bshr 32)
+
+        tag = local [U8 0] ** 16
+        /bits/writeLeU32 tag[..] 0 (/instr/castWrap U32 f0)
+        /bits/writeLeU32 tag[..] 4 (/instr/castWrap U32 f1)
+        /bits/writeLeU32 tag[..] 8 (/instr/castWrap U32 f2)
+        /bits/writeLeU32 tag[..] 12 (/instr/castWrap U32 f3)
+        tag
+
+private computeAeadTag = fun
+    key: ptr $Rk array 32 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    ciphertext: str $Rc
+-> array 16 U8 with [/mem/Read Rk, /mem/Read Rn, /mem/Read Ra, /mem/Read Rc].
+    otk_blk = chacha20Block key 0 nonce
+    otk = local [U8 0] ** 32
+    /mem/move otk[..] otk_blk[0 ..< 32]
+    poly = local Poly1305.init @otk
+    poly.update aad
+    poly.pad16 ()
+    poly.update ciphertext
+    poly.pad16 ()
+    lens = local [U8 0] ** 16
+    /bits/writeLeU64 lens[..] 0 (U64 aad.len)
+    /bits/writeLeU64 lens[..] 8 (U64 ciphertext.len)
+    poly.update lens[..]
+    tag = poly.finalize ()
+    ct/secureZero otk[..]
+    tag
+
+;;; Encrypt `plaintext` into `dst` (same length) with RFC 8439 ChaCha20-Poly1305 and return the 16-byte tag.
+public chacha20Poly1305Seal = fun
+    key: ptr $Rk array 32 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    plaintext: str $Rp
+    dst: str $Rd
+-> array 16 U8 with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rp
+    /mem/ReadWrite Rd
+    /ctrl/Err
+].
+    chacha20Xor key 1 nonce plaintext dst
+    computeAeadTag key nonce aad dst
+
+;;; Verify `tag` in constant time and decrypt `ciphertext` into `dst` (zeros `dst` and fails with `'AuthFailed` on mismatch).
+public chacha20Poly1305Open = fun
+    key: ptr $Rk array 32 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    ciphertext: str $Rc
+    tag: ptr $Rt array 16 U8
+    dst: str $Rd
+-> () with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rc
+    /mem/Read Rt
+    /mem/Write Rd
+    /ctrl/Err
+].
+    when ciphertext.len != dst.len.
+        /ctrl/fail 'InvalidLength "ChaCha20-Poly1305 ciphertext and destination lengths must match"
+    expected = computeAeadTag key nonce aad ciphertext
+    unless ct/ctEq expected[..] tag[..].
+        ct/secureZero dst
+        /ctrl/fail 'AuthFailed "ChaCha20-Poly1305 authentication tag mismatch"
+    chacha20Xor key 1 nonce ciphertext dst

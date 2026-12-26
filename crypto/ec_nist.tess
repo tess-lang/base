@@ -1,0 +1,826 @@
+;;; Constant-time NIST P-256 (`secp256r1`) ECDHE + ECDSA sign/verify and P-384 (`secp384r1`) ECDSA verify.
+;;;
+;;; Uses Montgomery prime-field arithmetic over 64-bit limbs (4 limbs for P-256, 6 limbs for P-384)
+;;; and complete Renes-Costello-Batina projective addition formulas (`a = -3`) free of edge-case branches.
+
+ct = /crypto/ct
+sha = /crypto/sha
+
+;; Generic 4-limb (256-bit) Montgomery arithmetic for P-256 field `p` and order `n`.
+
+private U256 = array 4 U64
+
+private u256Zero = fun -> U256. [U64 0, 0, 0, 0]
+private u256One = fun -> U256. [U64 1, 0, 0, 0]
+
+private u256FromBe = fun b: str $Rb -> U256 with [/mem/Read Rb].
+    [
+        /bits/readBeU64 b 24
+        /bits/readBeU64 b 16
+        /bits/readBeU64 b 8
+        /bits/readBeU64 b 0
+    ]
+
+private u256ToBe = fun a: U256 -> array 32 U8.
+    out = local [U8 0] ** 32
+    /bits/writeBeU64 out[..] 0 a[3]
+    /bits/writeBeU64 out[..] 8 a[2]
+    /bits/writeBeU64 out[..] 16 a[1]
+    /bits/writeBeU64 out[..] 24 a[0]
+    out
+
+private u256IsZero = fun a: U256 -> Bool.
+    a[0] bor a[1] bor a[2] bor a[3] == 0
+
+private u256Gte = fun a: U256, b: U256 -> U64.
+    ;; Return 1 if `a >= b`, else 0 (constant-time via borrow chain).
+    bw = local U64 0
+    i = local USize 0
+    while i < 4.
+        ai = a[i]
+        bi = b[i]
+        t = /instr/subWrap U64 ai bw
+        bw1 : U64 = if ai < bw. 1 else 0
+        bw2 : U64 = if t < bi. 1 else 0
+        bw <- bw1 bor bw2
+        i <- i + 1
+    1 - bw
+
+private u256SubMod = fun a: U256, b: U256, m: U256 -> U256.
+    d = local [U64 0] ** 4
+    bw = local U64 0
+    i = local USize 0
+    while i < 4.
+        ai = a[i]
+        bi = b[i]
+        t = /instr/subWrap U64 ai bw
+        bw1 : U64 = if ai < bw. 1 else 0
+        di = /instr/subWrap U64 t bi
+        bw2 : U64 = if t < bi. 1 else 0
+        d[i] <- di
+        bw <- bw1 bor bw2
+        i <- i + 1
+    ;; If underflow (`bw == 1`), add `m` back constant-time.
+    mask = ct/ctMaskFromBitU64 bw
+    out = local [U64 0] ** 4
+    c = local U128 0
+    j = local USize 0
+    while j < 4.
+        s = U128 d[j] + U128 (m[j] band mask) + c
+        out[j] <- /instr/castWrap U64 s
+        c <- s bshr 64
+        j <- j + 1
+    out
+
+private u256AddMod = fun a: U256, b: U256, m: U256 -> U256.
+    s = local [U64 0] ** 4
+    c = local U128 0
+    i = local USize 0
+    while i < 4.
+        v = U128 a[i] + U128 b[i] + c
+        s[i] <- /instr/castWrap U64 v
+        c <- v bshr 64
+        i <- i + 1
+    d = local [U64 0] ** 4
+    bw = local U64 0
+    j = local USize 0
+    while j < 4.
+        t = /instr/subWrap U64 s[j] bw
+        bw1 : U64 = if s[j] < bw. 1 else 0
+        dj = /instr/subWrap U64 t m[j]
+        bw2 : U64 = if t < m[j]. 1 else 0
+        d[j] <- dj
+        bw <- bw1 bor bw2
+        j <- j + 1
+    ge = /instr/castWrap U64 c bor (1 - bw)
+    mask = ct/ctMaskFromBitU64 ge
+    [
+        ct/ctSelectU64 mask d[0] s[0]
+        ct/ctSelectU64 mask d[1] s[1]
+        ct/ctSelectU64 mask d[2] s[2]
+        ct/ctSelectU64 mask d[3] s[3]
+    ]
+
+private montMul256 = fun a: U256, b: U256, m: U256, m_inv: U64 -> U256.
+    t = local [U64 0] ** 6
+    i = local USize 0
+    while i < 4.
+        ai = U128 a[i]
+        c = local U128 0
+        j = local USize 0
+        while j < 4.
+            v = U128 t[j] + ai * U128 b[j] + c
+            t[j] <- /instr/castWrap U64 v
+            c <- v bshr 64
+            j <- j + 1
+        s1 = U128 t[4] + c
+        t[4] <- /instr/castWrap U64 s1
+        t[5] <- /instr/castWrap U64 (s1 bshr 64)
+
+        q = /instr/mulWrap U64 t[0] m_inv
+        q128 = U128 q
+        c2 = local (U128 t[0] + q128 * U128 m[0]) bshr 64
+        j <- 1
+        while j < 4.
+            v = U128 t[j] + q128 * U128 m[j] + c2
+            t[j - 1] <- /instr/castWrap U64 v
+            c2 <- v bshr 64
+            j <- j + 1
+        s2 = U128 t[4] + c2
+        t[3] <- /instr/castWrap U64 s2
+        t[4] <- /instr/addWrap U64 t[5] (/instr/castWrap U64 (s2 bshr 64))
+        t[5] <- 0
+        i <- i + 1
+
+    r = [t[0], t[1], t[2], t[3]]
+    d = local [U64 0] ** 4
+    bw = local U64 0
+    k = local USize 0
+    while k < 4.
+        tk = /instr/subWrap U64 r[k] bw
+        bw1 : U64 = if r[k] < bw. 1 else 0
+        dk = /instr/subWrap U64 tk m[k]
+        bw2 : U64 = if tk < m[k]. 1 else 0
+        d[k] <- dk
+        bw <- bw1 bor bw2
+        k <- k + 1
+    ge = (if t[4] != 0. U64 1 else 0) bor (1 - bw)
+    mask = ct/ctMaskFromBitU64 ge
+    [
+        ct/ctSelectU64 mask d[0] r[0]
+        ct/ctSelectU64 mask d[1] r[1]
+        ct/ctSelectU64 mask d[2] r[2]
+        ct/ctSelectU64 mask d[3] r[3]
+    ]
+
+private montPow256 = fun base_m: U256, exp: U256, m: U256, m_inv: U64, one_m: U256 -> U256.
+    acc = local one_m
+    bit = local I32 255
+    while bit >= 0.
+        acc <- montMul256 acc acc m m_inv
+        bu = /instr/castWrap USize bit
+        eb = (exp[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1
+        prod = montMul256 acc base_m m m_inv
+        mask = ct/ctMaskFromBitU64 eb
+        acc[0] <- ct/ctSelectU64 mask prod[0] acc[0]
+        acc[1] <- ct/ctSelectU64 mask prod[1] acc[1]
+        acc[2] <- ct/ctSelectU64 mask prod[2] acc[2]
+        acc[3] <- ct/ctSelectU64 mask prod[3] acc[3]
+        bit <- bit - 1
+    acc
+
+;; P-256 prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` and Montgomery constants (`-p^-1 mod 2^64 = 1`).
+private p256_p : U256 = [0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFF, 0x0000_0000_0000_0000, 0xFFFF_FFFF_0000_0001]
+private p256_p_inv : U64 = 1
+private p256_p_r : U256 = [0x0000_0000_0000_0001, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_FFFF_FFFE]
+private p256_p_r2 : U256 = [0x0000_0000_0000_0003, 0xFFFF_FFFB_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFE, 0x0000_0004_FFFF_FFFD]
+private p256_p_m2 : U256 = [0xFFFF_FFFF_FFFF_FFFD, 0x0000_0000_FFFF_FFFF, 0x0000_0000_0000_0000, 0xFFFF_FFFF_0000_0001]
+private p256_p_b : U256 = [0x3BCE_3C3E_27D2_604B, 0x651D_06B0_CC53_B0F6, 0xB3EB_BD55_7698_86BC, 0x5AC6_35D8_AA3A_93E7]
+private p256_gx : U256 = [0xF4A1_3945_D898_C296, 0x7703_7D81_2DEB_33A0, 0xF8BC_E6E5_63A4_40F2, 0x6B17_D1F2_E12C_4247]
+private p256_gy : U256 = [0xCBB6_4068_37BF_51F5, 0x2BCE_3357_6B31_5ECE, 0x8EE7_EB4A_7C0F_9E16, 0x4FE3_42E2_FE1A_7F9B]
+
+;; P-256 group order `n` and Montgomery constants (`-n^-1 mod 2^64`).
+private p256_n : U256 = [0xF3B9_CAC2_FC63_2551, 0xBCE6_FAAD_A717_9E84, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000]
+private p256_n_inv : U64 = 0xCCD1_C8AA_EE00_BC4F
+private p256_n_r : U256 = [0x0C46_353D_039C_DAAF, 0x4319_0552_58E8_617B, 0x0000_0000_0000_0000, 0x0000_0000_FFFF_FFFF]
+private p256_n_r2 : U256 = [0x8324_4C95_BE79_EEA2, 0x4699_799C_49BD_6FA6, 0x2845_B239_2B6B_EC59, 0x66E1_2D94_F3D9_5620]
+private p256_n_m2 : U256 = [0xF3B9_CAC2_FC63_254F, 0xBCE6_FAAD_A717_9E84, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_0000_0000]
+
+private fp256Add = fun a: U256, b: U256 -> U256. u256AddMod a b p256_p
+private fp256Sub = fun a: U256, b: U256 -> U256. u256SubMod a b p256_p
+private fp256Mul = fun a: U256, b: U256 -> U256. montMul256 a b p256_p p256_p_inv
+private fp256ToMont = fun a: U256 -> U256. fp256Mul a p256_p_r2
+private fp256FromMont = fun a: U256 -> U256. fp256Mul a (u256One ())
+private fp256Inv = fun a: U256 -> U256. montPow256 a p256_p_m2 p256_p p256_p_inv p256_p_r
+
+private fn256Add = fun a: U256, b: U256 -> U256. u256AddMod a b p256_n
+private fn256Mul = fun a: U256, b: U256 -> U256. montMul256 a b p256_n p256_n_inv
+private fn256ToMont = fun a: U256 -> U256. fn256Mul a p256_n_r2
+private fn256FromMont = fun a: U256 -> U256. fn256Mul a (u256One ())
+private fn256Inv = fun a: U256 -> U256. montPow256 a p256_n_m2 p256_n p256_n_inv p256_n_r
+
+private P256Point = struct {
+    .x: U256 = [U64 0] ** 4
+    .y: U256 = [U64 0] ** 4
+    .z: U256 = [U64 0] ** 4
+}
+
+private p256Identity = fun -> P256Point.
+    P256Point{ .x = u256Zero (), .y = p256_p_r, .z = u256Zero () }
+
+private p256Base = fun -> P256Point.
+    P256Point{ .x = fp256ToMont p256_gx, .y = fp256ToMont p256_gy, .z = p256_p_r }
+
+;;; Complete projective point addition for short Weierstrass curves with `a = -3` (Renes-Costello-Batina Alg. 4).
+private p256Add = fun p: P256Point, q: P256Point, bm: U256 -> P256Point.
+    t0 = fp256Mul p.x q.x
+    t1 = fp256Mul p.y q.y
+    t2 = fp256Mul p.z q.z
+    t3 = fp256Add p.x p.y
+    t4 = fp256Add q.x q.y
+    t3b = fp256Mul t3 t4
+    t4b = fp256Add t0 t1
+    t3c = fp256Sub t3b t4b
+    t4c = fp256Add p.y p.z
+    x3_0 = fp256Add q.y q.z
+    t4d = fp256Mul t4c x3_0
+    x3_1 = fp256Add t1 t2
+    t4e = fp256Sub t4d x3_1
+    x3_2 = fp256Add p.x p.z
+    y3_0 = fp256Add q.x q.z
+    x3_3 = fp256Mul x3_2 y3_0
+    y3_1 = fp256Add t0 t2
+    y3_2 = fp256Sub x3_3 y3_1
+    z3_0 = fp256Mul bm t2
+    x3_4 = fp256Sub y3_2 z3_0
+    z3_1 = fp256Add x3_4 x3_4
+    x3_5 = fp256Add x3_4 z3_1
+    z3_2 = fp256Sub t1 x3_5
+    x3_6 = fp256Add t1 x3_5
+    y3_3 = fp256Mul bm y3_2
+    t1b = fp256Add t2 t2
+    t2b = fp256Add t1b t2
+    y3_4 = fp256Sub y3_3 t2b
+    y3_5 = fp256Sub y3_4 t0
+    t1c = fp256Add y3_5 y3_5
+    y3_6 = fp256Add t1c y3_5
+    t1d = fp256Add t0 t0
+    t0b = fp256Add t1d t0
+    t0c = fp256Sub t0b t2b
+    t1e = fp256Mul t4e y3_6
+    t2c = fp256Mul t0c y3_6
+    y3_7 = fp256Mul x3_6 z3_2
+    y3_8 = fp256Add y3_7 t2c
+    x3_7 = fp256Mul t3c x3_6
+    x3_8 = fp256Sub x3_7 t1e
+    z3_3 = fp256Mul t4e z3_2
+    t1f = fp256Mul t3c t0c
+    z3_4 = fp256Add z3_3 t1f
+    P256Point{ .x = x3_8, .y = y3_8, .z = z3_4 }
+
+private p256Select = fun mask: U64, a: P256Point, b: P256Point -> P256Point.
+    out = local P256Point{}
+    i = local USize 0
+    while i < 4.
+        out.x[i] <- ct/ctSelectU64 mask a.x[i] b.x[i]
+        out.y[i] <- ct/ctSelectU64 mask a.y[i] b.y[i]
+        out.z[i] <- ct/ctSelectU64 mask a.z[i] b.z[i]
+        i <- i + 1
+    out
+
+private p256ScalarMul = fun k: U256, base: P256Point -> P256Point.
+    bm = fp256ToMont p256_p_b
+    acc = local p256Identity ()
+    bit = local I32 255
+    while bit >= 0.
+        acc <- p256Add acc acc bm
+        bu = /instr/castWrap USize bit
+        kb = (k[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1
+        sum = p256Add acc base bm
+        acc <- p256Select (ct/ctMaskFromBitU64 kb) sum acc
+        bit <- bit - 1
+    acc
+
+private p256DecodeUncompressed = fun pub_bytes: str $Rp -> opt P256Point with [/mem/Read Rp].
+    when pub_bytes.len != 65 or pub_bytes[0] != 0x04. return null
+    x = u256FromBe pub_bytes[1 ..< 33]
+    y = u256FromBe pub_bytes[33 ..< 65]
+    when u256Gte x p256_p != 0 or u256Gte y p256_p != 0. return null
+    xm = fp256ToMont x
+    ym = fp256ToMont y
+    ;; Verify `y^2 == x^3 - 3x + b (mod p)`.
+    lhs = fp256Mul ym ym
+    x2 = fp256Mul xm xm
+    x3 = fp256Mul x2 xm
+    x3m = fp256Add (fp256Add xm xm) xm
+    rhs = fp256Add (fp256Sub x3 x3m) (fp256ToMont p256_p_b)
+    lhs_c = fp256FromMont lhs
+    rhs_c = fp256FromMont rhs
+    when lhs_c[0] != rhs_c[0] or lhs_c[1] != rhs_c[1] or lhs_c[2] != rhs_c[2] or lhs_c[3] != rhs_c[3].
+        return null
+    P256Point{ .x = xm, .y = ym, .z = p256_p_r }
+
+private p256EncodeUncompressed = fun pt: P256Point -> opt array 65 U8.
+    when u256IsZero pt.z. return null
+    zi = fp256Inv pt.z
+    x = fp256FromMont (fp256Mul pt.x zi)
+    y = fp256FromMont (fp256Mul pt.y zi)
+    xb = u256ToBe x
+    yb = u256ToBe y
+    out = local [U8 0] ** 65
+    out[0] <- 0x04
+    /mem/move out[1 ..< 33] xb[..]
+    /mem/move out[33 ..< 65] yb[..]
+    out
+
+;;; Derive the 65-byte uncompressed SEC1 public key (`0x04 || X || Y`) from a 32-byte big-endian P-256 scalar.
+public p256PublicKey = fun secret_be: str $Rs -> array 65 U8 with [/mem/Read Rs, /ctrl/Err].
+    when secret_be.len != 32. /ctrl/fail 'InvalidKey "P-256 private key must be 32 bytes"
+    k = u256FromBe secret_be
+    when u256IsZero k or u256Gte k p256_n != 0.
+        /ctrl/fail 'InvalidKey "P-256 private scalar out of range"
+    p256EncodeUncompressed (p256ScalarMul k (p256Base ())) orelse /ctrl/fail 'InvalidKey "point at infinity"
+
+;;; Compute the 32-byte P-256 ECDHE shared secret (`x` coordinate) with a 65-byte uncompressed peer public key.
+public p256Ecdhe = fun secret_be: str $Rs, peer_pub: str $Rp -> array 32 U8 with [
+    /mem/Read Rs
+    /mem/Read Rp
+    /ctrl/Err
+].
+    when secret_be.len != 32. /ctrl/fail 'InvalidKey "P-256 private key must be 32 bytes"
+    k = u256FromBe secret_be
+    when u256IsZero k or u256Gte k p256_n != 0.
+        /ctrl/fail 'InvalidKey "P-256 private scalar out of range"
+    peer_pt = p256DecodeUncompressed peer_pub orelse /ctrl/fail 'InvalidKeyShare "invalid P-256 peer public key"
+    shared_pt = p256ScalarMul k peer_pt
+    when u256IsZero shared_pt.z. /ctrl/fail 'InvalidKeyShare "P-256 shared point at infinity"
+    zi = fp256Inv shared_pt.z
+    x = fp256FromMont (fp256Mul shared_pt.x zi)
+    u256ToBe x
+
+;;; Parse an ASN.1 DER-encoded ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`) into fixed-width big-endian `r` and `s`.
+public parseDerEcdsaSig = fun
+    der: str $Rd
+    out_r: str $Rr
+    out_s: str $Rs
+-> Bool with [/mem/Read Rd, /mem/Write Rr, /mem/Write Rs].
+    when der.len < 8 or der[0] != 0x30. return false
+    pos = local USize 1
+    seq_len = local USize 0
+    if der[pos] band 0x80 == 0.
+        seq_len <- USize der[pos]
+        pos <- pos + 1
+    else if der[pos] == 0x81 and pos + 1 < der.len.
+        seq_len <- USize der[pos + 1]
+        pos <- pos + 2
+    else
+        return false
+    when pos + seq_len != der.len. return false
+
+    readInt = fun p: ptr $Rp USize, dst: str $Ro -> Bool with [
+        /mem/ReadWrite Rp
+        /mem/Write Ro
+        /mem/Read Rd
+    ].
+        cur = p.*
+        when cur + 2 > der.len or der[cur] != 0x02. return false
+        ilen = USize der[cur + 1]
+        when ilen == 0 or cur + 2 + ilen > der.len. return false
+        start = local cur + 2
+        rem = local ilen
+        when der[start] == 0 and rem > 1.
+            start <- start + 1
+            rem <- rem - 1
+        when rem > dst.len. return false
+        /mem/fill dst 0
+        /mem/move dst[dst.len - rem ..< dst.len] der[start ..< start + rem]
+        p.* <- cur + 2 + ilen
+        true
+
+    unless readInt @pos out_r. return false
+    unless readInt @pos out_s. return false
+    pos == der.len
+
+;;; Encode raw big-endian `(r, s)` into an ASN.1 DER ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`).
+public encodeDerEcdsaSig = fun
+    r_be: str $Rr
+    s_be: str $Rs
+    out: str $Ro
+-> USize with [/mem/Read Rr, /mem/Read Rs, /mem/Write Ro, /ctrl/Err].
+    trim = fun b: str $Rb -> str Rb with [/mem/Read Rb].
+        i = local USize 0
+        while i + 1 < b.len and b[i] == 0. i <- i + 1
+        b[i ..< b.len]
+    rt = trim r_be
+    st = trim s_be
+    r_pad : USize = if rt[0] band 0x80 != 0. 1 else 0
+    s_pad : USize = if st[0] band 0x80 != 0. 1 else 0
+    r_len = rt.len + r_pad
+    s_len = st.len + s_pad
+    body_len = 2 + r_len + 2 + s_len
+    when out.len < 2 + body_len. /ctrl/fail 'BufferTooSmall "DER ECDSA signature buffer too small"
+    pos = local USize 0
+    out[pos] <- 0x30
+    out[pos + 1] <- /instr/castWrap U8 body_len
+    pos <- pos + 2
+    out[pos] <- 0x02
+    out[pos + 1] <- /instr/castWrap U8 r_len
+    pos <- pos + 2
+    when r_pad == 1.
+        out[pos] <- 0
+        pos <- pos + 1
+    /mem/move out[pos ..< pos + rt.len] rt
+    pos <- pos + rt.len
+    out[pos] <- 0x02
+    out[pos + 1] <- /instr/castWrap U8 s_len
+    pos <- pos + 2
+    when s_pad == 1.
+        out[pos] <- 0
+        pos <- pos + 1
+    /mem/move out[pos ..< pos + st.len] st
+    pos + st.len
+
+;;; Verify a P-256 ECDSA-SHA256 signature (`r || s`, 64 bytes) over `msg` against 65-byte uncompressed `pub_key`.
+public p256VerifyRaw = fun pub_key: str $Rp, msg: str $Rm, r_be: str $Rr, s_be: str $Rs -> Bool with [
+    /mem/Read Rp
+    /mem/Read Rm
+    /mem/Read Rr
+    /mem/Read Rs
+].
+    when r_be.len != 32 or s_be.len != 32. return false
+    q_pt = p256DecodeUncompressed pub_key orelse return false
+    r = u256FromBe r_be
+    s = u256FromBe s_be
+    when u256IsZero r or u256Gte r p256_n != 0. return false
+    when u256IsZero s or u256Gte s p256_n != 0. return false
+
+    dig = sha/Sha256.hash msg
+    e0 = u256FromBe dig[..]
+    e = if u256Gte e0 p256_n != 0. u256SubMod e0 p256_n p256_n else e0
+
+    sm = fn256ToMont s
+    w = fn256Inv sm
+    u1 = fn256FromMont (fn256Mul (fn256ToMont e) w)
+    u2 = fn256FromMont (fn256Mul (fn256ToMont r) w)
+
+    pt = p256Add (p256ScalarMul u1 (p256Base ())) (p256ScalarMul u2 q_pt) (fp256ToMont p256_p_b)
+    when u256IsZero pt.z. return false
+    zi = fp256Inv pt.z
+    px = fp256FromMont (fp256Mul pt.x zi)
+    v = if u256Gte px p256_n != 0. u256SubMod px p256_n p256_n else px
+    v[0] == r[0] and v[1] == r[1] and v[2] == r[2] and v[3] == r[3]
+
+;;; Verify a DER-encoded P-256 ECDSA-SHA256 signature over `msg` against 65-byte uncompressed `pub_key`.
+public p256VerifyDer = fun pub_key: str $Rp, msg: str $Rm, der_sig: str $Rs -> Bool with [
+    /mem/Read Rp
+    /mem/Read Rm
+    /mem/Read Rs
+].
+    rb = local [U8 0] ** 32
+    sb = local [U8 0] ** 32
+    unless parseDerEcdsaSig der_sig rb[..] sb[..]. return false
+    p256VerifyRaw pub_key msg rb[..] sb[..]
+
+;;; Sign `msg` with a 32-byte P-256 private scalar using deterministic RFC 6979 nonce, returning 64-byte `r || s`.
+public p256SignRaw = fun secret_be: str $Rs, msg: str $Rm -> array 64 U8 with [
+    /mem/Read Rs
+    /mem/Read Rm
+    /ctrl/Err
+].
+    when secret_be.len != 32. /ctrl/fail 'InvalidKey "P-256 private key must be 32 bytes"
+    d = u256FromBe secret_be
+    when u256IsZero d or u256Gte d p256_n != 0.
+        /ctrl/fail 'InvalidKey "P-256 private scalar out of range"
+
+    h1 = sha/Sha256.hash msg
+    ;; RFC 6979 HMAC-DRBG (SHA-256) for deterministic nonce `k`.
+    v = local [U8 1] ** 32
+    key_k = local [U8 0] ** 32
+
+    tmp = local [U8 0] ** 97
+    /mem/move tmp[0 ..< 32] v[..]
+    tmp[32] <- 0x00
+    /mem/move tmp[33 ..< 65] secret_be
+    /mem/move tmp[65 ..< 97] h1[..]
+    key_k <- sha/hmacSha256 key_k[..] tmp[..]
+    v <- sha/hmacSha256 key_k[..] v[..]
+
+    /mem/move tmp[0 ..< 32] v[..]
+    tmp[32] <- 0x01
+    /mem/move tmp[33 ..< 65] secret_be
+    /mem/move tmp[65 ..< 97] h1[..]
+    key_k <- sha/hmacSha256 key_k[..] tmp[..]
+    v <- sha/hmacSha256 key_k[..] v[..]
+
+    e0 = u256FromBe h1[..]
+    e = if u256Gte e0 p256_n != 0. u256SubMod e0 p256_n p256_n else e0
+
+    loop do
+        v <- sha/hmacSha256 key_k[..] v[..]
+        k = u256FromBe v[..]
+        when not u256IsZero k and u256Gte k p256_n == 0.
+            pt = p256ScalarMul k (p256Base ())
+            unless u256IsZero pt.z.
+                zi = fp256Inv pt.z
+                rx = fp256FromMont (fp256Mul pt.x zi)
+                r = if u256Gte rx p256_n != 0. u256SubMod rx p256_n p256_n else rx
+                unless u256IsZero r.
+                    km_inv = fn256Inv (fn256ToMont k)
+                    rd = fn256FromMont (fn256Mul (fn256ToMont r) (fn256ToMont d))
+                    e_plus_rd = fn256Add e rd
+                    s = fn256FromMont (fn256Mul km_inv (fn256ToMont e_plus_rd))
+                    unless u256IsZero s.
+                        rb = u256ToBe r
+                        sb = u256ToBe s
+                        out = local [U8 0] ** 64
+                        /mem/move out[0 ..< 32] rb[..]
+                        /mem/move out[32 ..< 64] sb[..]
+                        ct/secureZero key_k[..]
+                        ct/secureZero v[..]
+                        ct/secureZero tmp[..]
+                        return out
+        tmp33 = local [U8 0] ** 33
+        /mem/move tmp33[0 ..< 32] v[..]
+        tmp33[32] <- 0x00
+        key_k <- sha/hmacSha256 key_k[..] tmp33[..]
+        v <- sha/hmacSha256 key_k[..] v[..]
+
+;; 6-limb (384-bit) Montgomery arithmetic for P-384 (`secp384r1`) ECDSA-SHA384 verify.
+
+private U384 = array 6 U64
+
+private u384Zero = fun -> U384. [U64 0, 0, 0, 0, 0, 0]
+private u384One = fun -> U384. [U64 1, 0, 0, 0, 0, 0]
+
+private u384FromBe = fun b: str $Rb -> U384 with [/mem/Read Rb].
+    [
+        /bits/readBeU64 b 40
+        /bits/readBeU64 b 32
+        /bits/readBeU64 b 24
+        /bits/readBeU64 b 16
+        /bits/readBeU64 b 8
+        /bits/readBeU64 b 0
+    ]
+
+private u384IsZero = fun a: U384 -> Bool.
+    a[0] bor a[1] bor a[2] bor a[3] bor a[4] bor a[5] == 0
+
+private u384Gte = fun a: U384, b: U384 -> U64.
+    bw = local U64 0
+    i = local USize 0
+    while i < 6.
+        t = /instr/subWrap U64 a[i] bw
+        bw1 : U64 = if a[i] < bw. 1 else 0
+        bw2 : U64 = if t < b[i]. 1 else 0
+        bw <- bw1 bor bw2
+        i <- i + 1
+    1 - bw
+
+private u384SubMod = fun a: U384, b: U384, m: U384 -> U384.
+    d = local [U64 0] ** 6
+    bw = local U64 0
+    i = local USize 0
+    while i < 6.
+        t = /instr/subWrap U64 a[i] bw
+        bw1 : U64 = if a[i] < bw. 1 else 0
+        d[i] <- /instr/subWrap U64 t b[i]
+        bw2 : U64 = if t < b[i]. 1 else 0
+        bw <- bw1 bor bw2
+        i <- i + 1
+    mask = ct/ctMaskFromBitU64 bw
+    out = local [U64 0] ** 6
+    c = local U128 0
+    j = local USize 0
+    while j < 6.
+        s = U128 d[j] + U128 (m[j] band mask) + c
+        out[j] <- /instr/castWrap U64 s
+        c <- s bshr 64
+        j <- j + 1
+    out
+
+private u384AddMod = fun a: U384, b: U384, m: U384 -> U384.
+    s = local [U64 0] ** 6
+    c = local U128 0
+    i = local USize 0
+    while i < 6.
+        v = U128 a[i] + U128 b[i] + c
+        s[i] <- /instr/castWrap U64 v
+        c <- v bshr 64
+        i <- i + 1
+    d = local [U64 0] ** 6
+    bw = local U64 0
+    j = local USize 0
+    while j < 6.
+        t = /instr/subWrap U64 s[j] bw
+        bw1 : U64 = if s[j] < bw. 1 else 0
+        d[j] <- /instr/subWrap U64 t m[j]
+        bw2 : U64 = if t < m[j]. 1 else 0
+        bw <- bw1 bor bw2
+        j <- j + 1
+    ge = /instr/castWrap U64 c bor (1 - bw)
+    mask = ct/ctMaskFromBitU64 ge
+    out = local [U64 0] ** 6
+    k = local USize 0
+    while k < 6.
+        out[k] <- ct/ctSelectU64 mask d[k] s[k]
+        k <- k + 1
+    out
+
+private montMul384 = fun a: U384, b: U384, m: U384, m_inv: U64 -> U384.
+    t = local [U64 0] ** 8
+    i = local USize 0
+    while i < 6.
+        ai = U128 a[i]
+        c = local U128 0
+        j = local USize 0
+        while j < 6.
+            v = U128 t[j] + ai * U128 b[j] + c
+            t[j] <- /instr/castWrap U64 v
+            c <- v bshr 64
+            j <- j + 1
+        s1 = U128 t[6] + c
+        t[6] <- /instr/castWrap U64 s1
+        t[7] <- /instr/castWrap U64 (s1 bshr 64)
+
+        q = /instr/mulWrap U64 t[0] m_inv
+        q128 = U128 q
+        c2 = local (U128 t[0] + q128 * U128 m[0]) bshr 64
+        j <- 1
+        while j < 6.
+            v = U128 t[j] + q128 * U128 m[j] + c2
+            t[j - 1] <- /instr/castWrap U64 v
+            c2 <- v bshr 64
+            j <- j + 1
+        s2 = U128 t[6] + c2
+        t[5] <- /instr/castWrap U64 s2
+        t[6] <- /instr/addWrap U64 t[7] (/instr/castWrap U64 (s2 bshr 64))
+        t[7] <- 0
+        i <- i + 1
+
+    r = [t[0], t[1], t[2], t[3], t[4], t[5]]
+    d = local [U64 0] ** 6
+    bw = local U64 0
+    k = local USize 0
+    while k < 6.
+        tk = /instr/subWrap U64 r[k] bw
+        bw1 : U64 = if r[k] < bw. 1 else 0
+        d[k] <- /instr/subWrap U64 tk m[k]
+        bw2 : U64 = if tk < m[k]. 1 else 0
+        bw <- bw1 bor bw2
+        k <- k + 1
+    ge = (if t[6] != 0. U64 1 else 0) bor (1 - bw)
+    mask = ct/ctMaskFromBitU64 ge
+    out = local [U64 0] ** 6
+    l = local USize 0
+    while l < 6.
+        out[l] <- ct/ctSelectU64 mask d[l] r[l]
+        l <- l + 1
+    out
+
+private montPow384 = fun base_m: U384, exp: U384, m: U384, m_inv: U64, one_m: U384 -> U384.
+    acc = local one_m
+    bit = local I32 383
+    while bit >= 0.
+        acc <- montMul384 acc acc m m_inv
+        bu = /instr/castWrap USize bit
+        eb = (exp[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1
+        when eb != 0. acc <- montMul384 acc base_m m m_inv
+        bit <- bit - 1
+    acc
+
+;; P-384 curve parameters (`p`, `b`, `G`, `n`).
+private p384_p : U384 = [
+    0x0000_0000_FFFF_FFFF, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF_FFFF_FFFE
+    0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+]
+private p384_p_inv : U64 = 0x0000_0001_0000_0001
+private p384_p_r : U384 = [
+    0xFFFF_FFFF_0000_0001, 0x0000_0000_FFFF_FFFF, 0x0000_0000_0000_0001
+    0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000
+]
+private p384_p_m2 : U384 = [
+    0x0000_0000_FFFF_FFFD, 0xFFFF_FFFF_0000_0000, 0xFFFF_FFFF_FFFF_FFFE
+    0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+]
+private p384_b : U384 = [
+    0x2A85_C8ED_D3EC_2AEF, 0xC656_398D_8A2E_D19D, 0x0314_088F_5013_875A
+    0x181D_9C6E_FE81_4112, 0x988E_056B_E3F8_2D19, 0xB331_2FA7_E23E_E7E4
+]
+private p384_gx : U384 = [
+    0x3A54_5E38_7276_0AB7, 0x5502_F25D_BF55_296C, 0x59F7_41E0_8254_2A38
+    0x6E1D_3B62_8BA7_9B98, 0x8EB1_C71E_F320_AD74, 0xAA87_CA22_BE8B_0537
+]
+private p384_gy : U384 = [
+    0x7A43_1D7C_90EA_0E5F, 0x0A60_B1CE_1D7E_819D, 0xE9DA_3113_B5F0_B8C0
+    0xF8F4_1DBD_289A_147C, 0x5D9E_98BF_9292_DC29, 0x3617_DE4A_9626_2C6F
+]
+private p384_n : U384 = [
+    0xECEC_196A_CCC5_2973, 0x581A_0DB2_48B0_A77A, 0xC763_4D81_F437_2DDF
+    0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+]
+private p384_n_inv : U64 = 0x6ED4_6089_E88F_DC45
+private p384_n_r : U384 = [
+    0x1313_E695_333A_D68D, 0xA7E5_F24D_B74F_5885, 0x389C_B27E_0BC8_D220
+    0x0000_0000_0000_0000, 0x0000_0000_0000_0000, 0x0000_0000_0000_0000
+]
+private p384_n_m2 : U384 = [
+    0xECEC_196A_CCC5_2971, 0x581A_0DB2_48B0_A77A, 0xC763_4D81_F437_2DDF
+    0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+]
+
+private p384_p_r2 : U384 = [
+    0xFFFF_FFFE_0000_0001, 0x0000_0002_0000_0000, 0xFFFF_FFFE_0000_0000
+    0x0000_0002_0000_0000, 0x0000_0000_0000_0001, 0x0000_0000_0000_0000
+]
+private p384_n_r2 : U384 = [
+    0x2D31_9B24_19B4_09A9, 0xFF3D_81E5_DF1A_A419, 0xBC3E_483A_FCB8_2947
+    0xD40D_4917_4AAB_1CC5, 0x3FB0_5B7A_2826_6895, 0x0C84_EE01_2B39_BF21
+]
+
+private fp384Add = fun a: U384, b: U384 -> U384. u384AddMod a b p384_p
+private fp384Sub = fun a: U384, b: U384 -> U384. u384SubMod a b p384_p
+private fp384Mul = fun a: U384, b: U384 -> U384. montMul384 a b p384_p p384_p_inv
+private fp384Inv = fun a: U384 -> U384. montPow384 a p384_p_m2 p384_p p384_p_inv p384_p_r
+
+private fn384Mul = fun a: U384, b: U384 -> U384. montMul384 a b p384_n p384_n_inv
+private fn384Inv = fun a: U384 -> U384. montPow384 a p384_n_m2 p384_n p384_n_inv p384_n_r
+
+private P384Point = struct {
+    .x: U384 = [U64 0] ** 6
+    .y: U384 = [U64 0] ** 6
+    .z: U384 = [U64 0] ** 6
+}
+
+private p384Add = fun p: P384Point, q: P384Point, bm: U384 -> P384Point.
+    t0 = fp384Mul p.x q.x
+    t1 = fp384Mul p.y q.y
+    t2 = fp384Mul p.z q.z
+    t3 = fp384Mul (fp384Add p.x p.y) (fp384Add q.x q.y)
+    t3b = fp384Sub t3 (fp384Add t0 t1)
+    t4 = fp384Mul (fp384Add p.y p.z) (fp384Add q.y q.z)
+    t4b = fp384Sub t4 (fp384Add t1 t2)
+    x3_0 = fp384Mul (fp384Add p.x p.z) (fp384Add q.x q.z)
+    y3_0 = fp384Sub x3_0 (fp384Add t0 t2)
+    z3_0 = fp384Mul bm t2
+    x3_1 = fp384Sub y3_0 z3_0
+    x3_2 = fp384Add x3_1 (fp384Add x3_1 x3_1)
+    z3_1 = fp384Sub t1 x3_2
+    x3_3 = fp384Add t1 x3_2
+    y3_1 = fp384Mul bm y3_0
+    t2b = fp384Add (fp384Add t2 t2) t2
+    y3_2 = fp384Sub (fp384Sub y3_1 t2b) t0
+    y3_3 = fp384Add (fp384Add y3_2 y3_2) y3_2
+    t0b = fp384Sub (fp384Add (fp384Add t0 t0) t0) t2b
+    t1b = fp384Mul t4b y3_3
+    t2c = fp384Mul t0b y3_3
+    y3_4 = fp384Add (fp384Mul x3_3 z3_1) t2c
+    x3_4 = fp384Sub (fp384Mul t3b x3_3) t1b
+    z3_2 = fp384Add (fp384Mul t4b z3_1) (fp384Mul t3b t0b)
+    P384Point{ .x = x3_4, .y = y3_4, .z = z3_2 }
+
+private p384ScalarMul = fun k: U384, base: P384Point, bm: U384 -> P384Point.
+    acc = local P384Point{ .x = u384Zero (), .y = p384_p_r, .z = u384Zero () }
+    bit = local I32 383
+    while bit >= 0.
+        acc <- p384Add acc acc bm
+        bu = /instr/castWrap USize bit
+        when (k[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1 != 0.
+            acc <- p384Add acc base bm
+        bit <- bit - 1
+    acc
+
+;;; Verify a P-384 ECDSA-SHA384 signature (`r_be`, `s_be`, 48 bytes each) over `msg` against 97-byte uncompressed `pub_key`.
+public p384VerifyRaw = fun pub_key: str $Rp, msg: str $Rm, r_be: str $Rr, s_be: str $Rs -> Bool with [
+    /mem/Read Rp
+    /mem/Read Rm
+    /mem/Read Rr
+    /mem/Read Rs
+].
+    when pub_key.len != 97 or pub_key[0] != 0x04 or r_be.len != 48 or s_be.len != 48. return false
+    px_raw = u384FromBe pub_key[1 ..< 49]
+    py_raw = u384FromBe pub_key[49 ..< 97]
+    when u384Gte px_raw p384_p != 0 or u384Gte py_raw p384_p != 0. return false
+    r = u384FromBe r_be
+    s = u384FromBe s_be
+    when u384IsZero r or u384Gte r p384_n != 0. return false
+    when u384IsZero s or u384Gte s p384_n != 0. return false
+
+    xm = fp384Mul px_raw p384_p_r2
+    ym = fp384Mul py_raw p384_p_r2
+    bm = fp384Mul p384_b p384_p_r2
+    ;; Verify `y^2 == x^3 - 3x + b (mod p)`.
+    lhs = fp384Mul (fp384Mul ym ym) (u384One ())
+    x3 = fp384Mul (fp384Mul xm xm) xm
+    rhs = fp384Mul (fp384Add (fp384Sub x3 (fp384Add (fp384Add xm xm) xm)) bm) (u384One ())
+    k = local USize 0
+    while k < 6.
+        when lhs[k] != rhs[k]. return false
+        k <- k + 1
+
+    dig = sha/Sha384.hash msg
+    e0 = u384FromBe dig[..]
+    e = if u384Gte e0 p384_n != 0. u384SubMod e0 p384_n p384_n else e0
+
+    w = fn384Inv (fn384Mul s p384_n_r2)
+    u1 = fn384Mul (fn384Mul (fn384Mul e p384_n_r2) w) (u384One ())
+    u2 = fn384Mul (fn384Mul (fn384Mul r p384_n_r2) w) (u384One ())
+
+    g_pt = P384Point{ .x = fp384Mul p384_gx p384_p_r2, .y = fp384Mul p384_gy p384_p_r2, .z = p384_p_r }
+    q_pt = P384Point{ .x = xm, .y = ym, .z = p384_p_r }
+    pt = p384Add (p384ScalarMul u1 g_pt bm) (p384ScalarMul u2 q_pt bm) bm
+    when u384IsZero pt.z. return false
+    zi = fp384Inv pt.z
+    vx = fp384Mul (fp384Mul pt.x zi) (u384One ())
+    v = if u384Gte vx p384_n != 0. u384SubMod vx p384_n p384_n else vx
+    v[0] == r[0] and v[1] == r[1] and v[2] == r[2] and v[3] == r[3] and v[4] == r[4] and v[5] == r[5]
+
+;;; Verify a DER-encoded P-384 ECDSA-SHA384 signature over `msg` against 97-byte uncompressed `pub_key`.
+public p384VerifyDer = fun pub_key: str $Rp, msg: str $Rm, der_sig: str $Rs -> Bool with [
+    /mem/Read Rp
+    /mem/Read Rm
+    /mem/Read Rs
+].
+    rb = local [U8 0] ** 48
+    sb = local [U8 0] ** 48
+    unless parseDerEcdsaSig der_sig rb[..] sb[..]. return false
+    p384VerifyRaw pub_key msg rb[..] sb[..]

@@ -1,0 +1,643 @@
+;;; Pure-Tess HTTP/1.1 & HTTPS (TLS 1.3) client with streaming downloads, chunked decoding,
+;;; automatic `gzip`/`deflate` decompression, and safe cross-origin redirect handling (`/http/client`).
+
+uri = /http/uri
+codec = /http/codec
+net = /net
+tls = /tls
+crypto = /crypto
+
+;;; Default maximum buffered HTTP response body (`64 MiB`).
+public default_max_body_bytes : USize = 67108864
+
+;;; Unified stream transport abstracting plaintext TCP (`http://`/`ws://`) and TLS 1.3 (`https://`/`wss://`).
+public HttpTransport = fun R: Region -> Type.
+    newtype union [/attr/tagged] {
+        ;;; Unencrypted TCP connection.
+        .plain: net/TcpStream R
+        ;;; TLS 1.3 encrypted stream.
+        .tls: tls/TlsStream R
+    } with
+        ;;; Read bytes into `dst` (returns `0` on EOF).
+        read = fun self: ptr $Rs Self, dst: str R -> USize with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            match self.*.
+                .plain s => do
+                    sl = local s
+                    n = sl.read dst
+                    self.* <- .plain sl
+                    n
+                .tls t => do
+                    tl = local t
+                    n = tl.read dst
+                    self.* <- .tls tl
+                    n
+
+        ;;; Write all bytes in `src` to the underlying TCP or TLS transport.
+        writeAll = fun self: ptr $Rs Self, src: str $Rp -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            match self.*.
+                .plain s => do
+                    sl = local s
+                    sl.writeBytes src
+                    self.* <- .plain sl
+                .tls t => do
+                    tl = local t
+                    tl.writeAll src
+                    self.* <- .tls tl
+
+        ;;; Close and release underlying transport resources.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+            net/Net R
+        ].
+            match self.*.
+                .plain s => do
+                    sl = local s
+                    sl.close ()
+                    self.* <- .plain sl
+                .tls t => do
+                    tl = local t
+                    tl.deinit ()
+                    self.* <- .tls tl
+
+;;; Buffered HTTP/1.1 response returned by `Client.send` / `Client.get` / `Client.post`.
+public Response = fun R: Region -> Type.
+    newtype struct {
+        ;;; HTTP status code (e.g. `200`, `404`).
+        .status: U16 = 0
+        ;;; Response headers.
+        .headers: codec/Headers R = (codec/Headers R).empty
+        ;;; Decoded response body bytes (after chunked & `gzip`/`deflate` decoding).
+        .body: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    } with
+        ;;; Free response headers and body buffer.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.headers.deinit ()
+            self.body.deinit ()
+
+        ;;; Borrow the response body as a UTF-8 / byte slice.
+        bodySlice = fun self: ptr $Rs Self -> str R with [/mem/Read Rs]. self.body.slice ()
+
+;;; Configuration options for an HTTP/HTTPS `Client`.
+public ClientConfig = struct {
+    ;;; Default `User-Agent` header value sent on every request unless overridden.
+    .user_agent: str 'Constant = "tess-http/0.7"
+    ;;; Follow `301`/`302`/`303`/`307`/`308` redirects automatically when `true`.
+    .follow_redirects: Bool = true
+    ;;; Maximum number of redirect hops permitted before failing with `'TooManyRedirects`.
+    .max_redirects: U32 = 10
+    ;;; Automatically advertise and decode `Content-Encoding: gzip, deflate`.
+    .accept_gzip: Bool = true
+    ;;; Maximum buffered response body bytes for `send`/`get`/`post`.
+    .max_body_bytes: USize = default_max_body_bytes
+    ;;; Explicit opt-in to skip TLS certificate verification (testing/dev only).
+    .insecure_skip_verify: Bool = false
+}
+
+private appendUInt = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    buf = local [U8 0] ** 24
+    s = /str/formatUInt buf[..] v catch unreachable
+    out.appendSlice s
+
+private writeRequestWire = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    method: codec/Method
+    parsed: ptr $Ru (uri/Uri $Ruri)
+    headers: ptr $Rh (codec/Headers R)
+    body: str $Rb
+    cfg: ClientConfig
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/Read Ru
+    /mem/Read Ruri
+    /mem/Read Rh
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+].
+    req = local (/mem/ArrayList R U8).empty
+    defer req.deinit ()
+    req.appendSlice (method.asStr ())
+    req.append ' '
+    if parsed.path.len > 0. req.appendSlice parsed.path else req.append '/'
+    when parsed.query.len > 0.
+        req.append '?'
+        req.appendSlice parsed.query
+    req.appendSlice " HTTP/1.1\r\n"
+
+    ;; Host header (with explicit port if non-default).
+    when headers.get "Host" == null.
+        req.appendSlice "Host: "
+        if parsed.is_ipv6_literal.
+            req.append '['
+            req.appendSlice parsed.host
+            req.append ']'
+        else
+            req.appendSlice parsed.host
+        def_port : U16 = if parsed.isTls (). 443 else 80
+        eff = parsed.effectivePort ()
+        when eff != def_port.
+            req.append ':'
+            appendUInt @req (U64 eff)
+        req.appendSlice "\r\n"
+
+    when headers.get "User-Agent" == null.
+        req.appendSlice "User-Agent: "
+        req.appendSlice cfg.user_agent
+        req.appendSlice "\r\n"
+
+    when cfg.accept_gzip and headers.get "Accept-Encoding" == null.
+        req.appendSlice "Accept-Encoding: gzip, deflate\r\n"
+
+    when headers.get "Connection" == null.
+        req.appendSlice "Connection: close\r\n"
+
+    when body.len > 0 and headers.get "Content-Length" == null.
+        req.appendSlice "Content-Length: "
+        appendUInt @req (U64 body.len)
+        req.appendSlice "\r\n"
+
+    hsl = headers.items.slice ()
+    i = local USize 0
+    while i < hsl.len.
+        req.appendSlice (hsl[i].name.slice ())
+        req.appendSlice ": "
+        req.appendSlice (hsl[i].value.slice ())
+        req.appendSlice "\r\n"
+        i <- i + 1
+    req.appendSlice "\r\n"
+    tr.writeAll (req.slice ())
+    when body.len > 0.
+        tr.writeAll body
+
+private readUntilHeaders = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    buf: ptr $Rb (/mem/ArrayList R U8)
+    max_hdr_bytes: USize = codec/default_max_header_bytes
+-> USize with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+].
+    tmp = /mem/alloc R U8 4096
+    defer /mem/free tmp
+    loop do
+        when codec/findHeaderEnd (buf.slice ()) is val hend.
+            return hend
+        when buf.len () >= max_hdr_bytes.
+            /ctrl/fail 'InvalidHttp "HTTP response headers exceed maximum size"
+        n = tr.read tmp
+        when n == 0.
+            /ctrl/fail 'UnexpectedEof "EOF before end of HTTP response headers"
+        buf.appendSlice tmp[0 ..< n]
+
+private streamBodyChunks = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    framing: codec/BodyFraming
+    initial: str $Ri
+    on_chunk: fun str R -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$E]
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/Read Ri
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+    ...E
+].
+    match framing.
+        .none _ => return
+        .content_length cl => do
+            rem = local cl
+            when initial.len > 0 and rem > 0.
+                take = /math/min initial.len (/instr/castWrap USize (if rem > U64 (bnot USize 0). U64 (bnot USize 0) else rem))
+                cp = /mem/alloc R U8 take
+                defer /mem/free cp
+                /mem/move cp initial[0 ..< take]
+                on_chunk cp
+                rem <- rem - U64 take
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+            while rem > 0.
+                want = /math/min tmp.len (/instr/castWrap USize (if rem > 16384. 16384 else rem))
+                n = tr.read tmp[0 ..< want]
+                when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP Content-Length body"
+                on_chunk tmp[0 ..< n]
+                rem <- rem - U64 n
+        .until_eof _ => do
+            when initial.len > 0.
+                cp = /mem/alloc R U8 initial.len
+                defer /mem/free cp
+                /mem/move cp initial
+                on_chunk cp
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+            loop do
+                n = tr.read tmp
+                when n == 0. break
+                on_chunk tmp[0 ..< n]
+        .chunked _ => do
+            ;; Streaming RFC 9112 chunked decoder.
+            cbuf = local (/mem/ArrayList R U8).empty
+            defer cbuf.deinit ()
+            when initial.len > 0. cbuf.appendSlice initial
+            pos = local USize 0
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+
+            loop do
+                eol = local USize 0
+                loop do
+                    sl = cbuf.slice ()
+                    i = local pos
+                    found_l = local false
+                    while i + 1 < sl.len.
+                        when sl[i] == '\r' and sl[i + 1] == '\n'.
+                            eol <- i
+                            found_l <- true
+                            break
+                        i <- i + 1
+                    when found_l. break
+                    when sl.len - pos > 8192. /ctrl/fail 'InvalidHttp "HTTP chunk header line too long"
+                    n = tr.read tmp
+                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk header"
+                    cbuf.appendSlice tmp[0 ..< n]
+                sl = cbuf.slice ()
+                sline = sl[pos ..< eol]
+                pos <- eol + 2
+                semi = local sline.len
+                si = local USize 0
+                while si < sline.len.
+                    when sline[si] == ';'.
+                        semi <- si
+                        break
+                    si <- si + 1
+                ;; Trim OWS around chunk hex length.
+                a = local USize 0
+                b = local semi
+                while a < b and (sline[a] == ' ' or sline[a] == '\t'). a <- a + 1
+                while b > a and (sline[b - 1] == ' ' or sline[b - 1] == '\t'). b <- b - 1
+                sz = codec/parseHexUSize sline[a ..< b] orelse /ctrl/fail 'InvalidHttp "invalid HTTP chunk size"
+                when sz == 0. return
+
+                ;; Deliver chunk bytes streaming as they arrive.
+                rem = local sz
+                while rem > 0.
+                    avail = cbuf.len () - pos
+                    if avail > 0.
+                        take = /math/min avail rem
+                        cur_sl = cbuf.slice ()
+                        on_chunk cur_sl[pos ..< pos + take]
+                        pos <- pos + take
+                        rem <- rem - take
+                        when pos == cbuf.len ().
+                            cbuf.clear ()
+                            pos <- 0
+                    else
+                        cbuf.clear ()
+                        pos <- 0
+                        want = /math/min tmp.len rem
+                        n = tr.read tmp[0 ..< want]
+                        when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk payload"
+                        on_chunk tmp[0 ..< n]
+                        rem <- rem - n
+
+                ;; Consume trailing CRLF after chunk payload.
+                while cbuf.len () - pos < 2.
+                    n = tr.read tmp
+                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk CRLF"
+                    cbuf.appendSlice tmp[0 ..< n]
+                sl2 = cbuf.slice ()
+                when sl2[pos] != '\r' or sl2[pos + 1] != '\n'.
+                    /ctrl/fail 'InvalidHttp "missing CRLF after HTTP chunk"
+                pos <- pos + 2
+                when pos == cbuf.len ().
+                    cbuf.clear ()
+                    pos <- 0
+
+;;; Reusable HTTP/1.1 & HTTPS (TLS 1.3) client caching the OS root CA trust store in region `R`.
+public Client = fun R: Region -> Type.
+    newtype struct {
+        ;;; Client configuration.
+        .cfg: ClientConfig = {}
+        ;;; Trusted root CA certificate store used for `https://` connections.
+        .trust_store: tls/TrustStore R = (tls/TrustStore R).empty
+        ;;; `true` once `.trust_store` has loaded OS roots or custom certificates.
+        .roots_loaded: Bool = false
+    } with
+        ;;; Create a new HTTP/HTTPS client with `cfg`.
+        init = fun cfg: ClientConfig = ClientConfig{} -> Self.
+            Self{ .cfg = cfg, .trust_store = (tls/TrustStore R).empty, .roots_loaded = false }
+
+        ;;; Free the cached TLS trust store.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.trust_store.deinit ()
+
+        ;;; Explicitly load OS root CA certificates into this client's `TrustStore`.
+        loadSystemRoots = fun self: ptr $Rs Self -> USize with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /host/Interop
+            /ctrl/Err
+        ].
+            n = self.trust_store.loadSystemRoots ()
+            self.roots_loaded <- true
+            n
+
+        ;;; Add a custom trusted DER root certificate (e.g. for local/private HTTPS testing).
+        addRootDer = fun self: ptr $Rs Self, der_bytes: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.trust_store.addDer der_bytes
+            self.roots_loaded <- true
+
+        ;;; Open an `HttpTransport R` (`plain` or `tls`) to `parsed` URI.
+        dial = fun self: ptr $Rs Self, parsed: ptr $Ru (uri/Uri $Ruri) -> HttpTransport R with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Ruri
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            port = parsed.effectivePort ()
+            tcp = (net/TcpStream R).connectHost parsed.host port
+            if parsed.isTls ().
+                when not self.roots_loaded and not self.cfg.insecure_skip_verify.
+                    _ = self.loadSystemRoots ()
+                tcfg = (tls/ClientConfig Rs R Ruri){
+                    .server_name = parsed.host
+                    .alpn = "http/1.1"
+                    .trust_store = @self.trust_store
+                    .insecure_skip_verify = self.cfg.insecure_skip_verify
+                }
+                .tls ((tls/TlsStream R).connect tcp tcfg)
+            else
+                .plain tcp
+
+        ;;; Execute an HTTP/HTTPS request, following redirects safely and buffering/decompressing the body.
+        send = fun
+            self: ptr $Rs Self
+            method: codec/Method
+            url: str $Ru
+            extra_headers: opt ptr $Rh (codec/Headers R)
+            body: str $Rb
+        -> Response R with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rh
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            cur_url = local (/mem/ArrayList R U8).empty
+            defer cur_url.deinit ()
+            cur_url.appendSlice url
+            cur_method = local method
+            cur_headers = local match extra_headers.
+                val hp => hp.clone false
+                null => (codec/Headers R).empty
+            defer cur_headers.deinit ()
+            cur_body = local (/mem/ArrayList R U8).empty
+            defer cur_body.deinit ()
+            when body.len > 0. cur_body.appendSlice body
+
+            hops = local U32 0
+            raw = local (/mem/ArrayList R U8).empty
+            defer raw.deinit ()
+            raw_body = local (/mem/ArrayList R U8).empty
+            defer raw_body.deinit ()
+            loop do
+                parsed = local uri/parseUri (cur_url.slice ())
+                tr = local self.dial @parsed
+                defer tr.deinit ()
+
+                writeRequestWire R @tr cur_method @parsed @cur_headers (cur_body.slice ()) self.cfg
+
+                raw.clear ()
+                hend = readUntilHeaders R @tr @raw
+                head = local codec/parseResponseHead R (raw.slice ())[0 ..< hend]
+                unwind defer head.deinit ()
+
+                is_redirect = head.status == 301 or head.status == 302 or head.status == 303 or head.status == 307 or head.status == 308
+                when
+                    self.cfg.follow_redirects
+                    is_redirect
+                    head.headers.get "Location" is val loc
+                .
+                    hops <- hops + 1
+                    when hops > self.cfg.max_redirects.
+                        /ctrl/fail 'TooManyRedirects "HTTP redirect limit exceeded"
+                    next_url = local uri/resolveRelative R @parsed loc
+                    defer next_url.deinit ()
+                    next_parsed = local uri/parseUri (next_url.slice ())
+                    cross_origin = not parsed.sameOrigin @next_parsed
+                    when cross_origin.
+                        cur_headers.remove "Authorization"
+                        cur_headers.remove "Cookie"
+                    when head.status == 303 or ((head.status == 301 or head.status == 302) and cur_method == .post).
+                        cur_method <- .get
+                        cur_body.clear ()
+                        cur_headers.remove "Content-Length"
+                        cur_headers.remove "Content-Type"
+                    cur_url.clear ()
+                    cur_url.appendSlice (next_url.slice ())
+                    head.deinit ()
+                    continue
+
+                framing : codec/BodyFraming = if cur_method == .head.
+                    .none ()
+                else
+                    codec/determineFraming (@head.headers) false head.status
+
+                raw_body.clear ()
+                max_b = self.cfg.max_body_bytes
+                initial = (raw.slice ())[hend ..< raw.len ()]
+                streamBodyChunks R @tr framing initial fun chunk.
+                    when raw_body.len () + chunk.len > max_b.
+                        /ctrl/fail 'HttpBodyTooLarge "HTTP response body exceeds max_body_bytes"
+                    raw_body.appendSlice chunk
+
+                final_body = local (/mem/ArrayList R U8).empty
+                unwind defer final_body.deinit ()
+                ce_opt = head.headers.get "Content-Encoding"
+                if ce_opt is val ce, codec/eqIgnoreCase ce "gzip" and raw_body.len () > 0.
+                    /compress/inflateGzipInto (raw_body.slice ()) @final_body max_b
+                else if ce_opt is val ce, codec/eqIgnoreCase ce "deflate" and raw_body.len () > 0.
+                    /compress/inflateZlibInto (raw_body.slice ()) @final_body max_b
+                else
+                    final_body.appendSlice (raw_body.slice ())
+
+                return (Response R){
+                    .status = head.status
+                    .headers = head.headers
+                    .body = final_body
+                }
+
+        ;;; Stream an HTTP/HTTPS `GET` response directly to `on_chunk` without buffering the whole body in memory.
+        ;;; Follows redirects safely and returns the final HTTP status code.
+        getStream = fun
+            self: ptr $Rs Self
+            url: str $Ru
+            extra_headers: opt ptr $Rh (codec/Headers R)
+            on_chunk: fun str R -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$E]
+        -> U16 with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+            ...E
+        ].
+            cur_url = local (/mem/ArrayList R U8).empty
+            defer cur_url.deinit ()
+            cur_url.appendSlice url
+            cur_headers = local match extra_headers.
+                val hp => hp.clone false
+                null => (codec/Headers R).empty
+            defer cur_headers.deinit ()
+
+            ;; Disable transparent gzip in raw streaming mode unless caller opted in, so bytes stream directly.
+            stream_cfg = local self.cfg
+            stream_cfg.accept_gzip <- false
+
+            hops = local U32 0
+            raw = local (/mem/ArrayList R U8).empty
+            defer raw.deinit ()
+            loop do
+                parsed = local uri/parseUri (cur_url.slice ())
+                tr = local self.dial @parsed
+                defer tr.deinit ()
+
+                writeRequestWire R @tr .get @parsed @cur_headers "" stream_cfg
+                raw.clear ()
+                hend = readUntilHeaders R @tr @raw
+                head = local codec/parseResponseHead R (raw.slice ())[0 ..< hend]
+                defer head.deinit ()
+
+                is_redirect = head.status == 301 or head.status == 302 or head.status == 303 or head.status == 307 or head.status == 308
+                when
+                    stream_cfg.follow_redirects
+                    is_redirect
+                    head.headers.get "Location" is val loc
+                .
+                    hops <- hops + 1
+                    when hops > stream_cfg.max_redirects.
+                        /ctrl/fail 'TooManyRedirects "HTTP redirect limit exceeded"
+                    next_url = local uri/resolveRelative R @parsed loc
+                    defer next_url.deinit ()
+                    next_parsed = local uri/parseUri (next_url.slice ())
+                    unless parsed.sameOrigin @next_parsed.
+                        cur_headers.remove "Authorization"
+                        cur_headers.remove "Cookie"
+                    cur_url.clear ()
+                    cur_url.appendSlice (next_url.slice ())
+                    continue
+
+                framing = codec/determineFraming (@head.headers) false head.status
+                initial = (raw.slice ())[hend ..< raw.len ()]
+                streamBodyChunks R @tr framing initial on_chunk
+                return head.status
+
+        ;;; Convenience `GET` helper.
+        get = fun self: ptr $Rs Self, url: str $Ru -> Response R with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            no_hdrs : opt ptr R (codec/Headers R) = null
+            self.send .get url no_hdrs ""
+
+        ;;; Convenience `POST` helper with `content_type` and `body`.
+        post = fun self: ptr $Rs Self, url: str $Ru, content_type: str $Rc, body: str $Rb -> Response R with [
+            /mem/ReadWrite Rs
+            /mem/Read Ru
+            /mem/Read Rc
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            net/Dns
+            crypto/Random
+            /fs/FsRead R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            hs = local (codec/Headers R).empty
+            defer hs.deinit ()
+            hs.set "Content-Type" content_type
+            self.send .post url (@hs) body

@@ -1,0 +1,599 @@
+;;; RFC 8446 TLS 1.3 handshake message codecs, client/server key schedule,
+;;; `CertificateVerify` signing/verification, and `HelloRetryRequest` support.
+
+crypto = /crypto
+rec = /tls/record
+x509 = /tls/x509
+
+;; Handshake message types (RFC 8446 §4).
+public HT_CLIENT_HELLO : U8 = 1
+public HT_SERVER_HELLO : U8 = 2
+public HT_NEW_SESSION_TICKET : U8 = 4
+public HT_ENCRYPTED_EXTENSIONS : U8 = 8
+public HT_CERTIFICATE : U8 = 11
+public HT_CERTIFICATE_VERIFY : U8 = 15
+public HT_FINISHED : U8 = 20
+public HT_KEY_UPDATE : U8 = 24
+
+;; Extension types (RFC 8446 §4.2).
+public EXT_SERVER_NAME : U16 = 0
+public EXT_SUPPORTED_GROUPS : U16 = 10
+public EXT_SIGNATURE_ALGORITHMS : U16 = 13
+public EXT_ALPN : U16 = 16
+public EXT_SUPPORTED_VERSIONS : U16 = 43
+public EXT_KEY_SHARE : U16 = 51
+
+;; Named groups.
+public GROUP_SECP256R1 : U16 = 0x0017
+public GROUP_X25519 : U16 = 0x001D
+
+;; Signature schemes (RFC 8446 §4.2.3).
+public SIG_ECDSA_P256_SHA256 : U16 = 0x0403
+public SIG_ECDSA_P384_SHA384 : U16 = 0x0503
+public SIG_RSA_PSS_RSAE_SHA256 : U16 = 0x0804
+public SIG_RSA_PSS_RSAE_SHA384 : U16 = 0x0805
+public SIG_RSA_PSS_RSAE_SHA512 : U16 = 0x0806
+public SIG_ED25519 : U16 = 0x0807
+
+;; RFC 8446 §4.1.3 HelloRetryRequest magic `random` sentinel.
+public hrr_magic : array 32 U8 = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11
+    0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E
+    0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C
+]
+
+private appendU16 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U16 -> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.append (/instr/castWrap U8 (v bshr 8))
+    out.append (/instr/castWrap U8 v)
+
+private appendU24 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: USize -> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out.append (/instr/castWrap U8 (v bshr 16))
+    out.append (/instr/castWrap U8 (v bshr 8))
+    out.append (/instr/castWrap U8 v)
+
+private patchU16 = fun out: ptr $Ro (/mem/ArrayList $R U8), pos: USize, v: U16 -> () with [
+    /mem/Read Ro
+    /mem/Write R
+].
+    sl = out.slice ()
+    sl[pos] <- /instr/castWrap U8 (v bshr 8)
+    sl[pos + 1] <- /instr/castWrap U8 v
+
+private patchU24 = fun out: ptr $Ro (/mem/ArrayList $R U8), pos: USize, v: USize -> () with [
+    /mem/Read Ro
+    /mem/Write R
+].
+    sl = out.slice ()
+    sl[pos] <- /instr/castWrap U8 (v bshr 16)
+    sl[pos + 1] <- /instr/castWrap U8 (v bshr 8)
+    sl[pos + 2] <- /instr/castWrap U8 v
+
+;;; Build a TLS 1.3 `ClientHello` handshake message (4-byte header + body).
+public buildClientHello = fun
+    R: Region
+    client_random: ptr $Rr array 32 U8
+    session_id: ptr $Rs array 32 U8
+    server_name: str $Sn
+    alpn: str $Sa
+    key_group: U16
+    key_share_pub: str $Sk
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rr
+    /mem/Read Rs
+    /mem/Read Sn
+    /mem/Read Sa
+    /mem/Read Sk
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    ;; Handshake header: type=1, length=placeholder(3).
+    out.append HT_CLIENT_HELLO
+    len_pos = out.len ()
+    appendU24 @out 0
+
+    ;; legacy_version = 0x0303 (TLS 1.2).
+    appendU16 @out 0x0303
+    out.appendSlice client_random[..]
+    ;; legacy_session_id (32 bytes for middlebox compatibility).
+    out.append 32
+    out.appendSlice session_id[..]
+
+    ;; cipher_suites: AES_128_GCM_SHA256, AES_256_GCM_SHA384, CHACHA20_POLY1305_SHA256.
+    appendU16 @out 6
+    appendU16 @out rec/CS_AES_128_GCM_SHA256
+    appendU16 @out rec/CS_AES_256_GCM_SHA384
+    appendU16 @out rec/CS_CHACHA20_POLY1305_SHA256
+
+    ;; legacy_compression_methods: 1 byte [0x00].
+    out.append 1
+    out.append 0
+
+    ;; Extensions length placeholder.
+    exts_len_pos = out.len ()
+    appendU16 @out 0
+    exts_start = out.len ()
+
+    ;; Extension: server_name (SNI) — only for DNS hostnames (not literal IPs per RFC 6066 §3).
+    when server_name.len > 0 and /net/addr/IpAddr.parse server_name == null.
+        appendU16 @out EXT_SERVER_NAME
+        appendU16 @out (/instr/castWrap U16 (server_name.len + 5))
+        appendU16 @out (/instr/castWrap U16 (server_name.len + 3))
+        out.append 0
+        appendU16 @out (/instr/castWrap U16 server_name.len)
+        out.appendSlice server_name
+
+    ;; Extension: supported_versions = [TLS 1.3 (0x0304)].
+    appendU16 @out EXT_SUPPORTED_VERSIONS
+    appendU16 @out 3
+    out.append 2
+    appendU16 @out 0x0304
+
+    ;; Extension: supported_groups = [x25519, secp256r1].
+    appendU16 @out EXT_SUPPORTED_GROUPS
+    appendU16 @out 6
+    appendU16 @out 4
+    appendU16 @out GROUP_X25519
+    appendU16 @out GROUP_SECP256R1
+
+    ;; Extension: signature_algorithms.
+    appendU16 @out EXT_SIGNATURE_ALGORITHMS
+    appendU16 @out 14
+    appendU16 @out 12
+    appendU16 @out SIG_ED25519
+    appendU16 @out SIG_ECDSA_P256_SHA256
+    appendU16 @out SIG_ECDSA_P384_SHA384
+    appendU16 @out SIG_RSA_PSS_RSAE_SHA256
+    appendU16 @out SIG_RSA_PSS_RSAE_SHA384
+    appendU16 @out SIG_RSA_PSS_RSAE_SHA512
+
+    ;; Extension: key_share.
+    ks_entry_len = 4 + key_share_pub.len
+    appendU16 @out EXT_KEY_SHARE
+    appendU16 @out (/instr/castWrap U16 (2 + ks_entry_len))
+    appendU16 @out (/instr/castWrap U16 ks_entry_len)
+    appendU16 @out key_group
+    appendU16 @out (/instr/castWrap U16 key_share_pub.len)
+    out.appendSlice key_share_pub
+
+    ;; Optional Extension: ALPN.
+    when alpn.len > 0 and alpn.len <= 255.
+        appendU16 @out EXT_ALPN
+        appendU16 @out (/instr/castWrap U16 (3 + alpn.len))
+        appendU16 @out (/instr/castWrap U16 (1 + alpn.len))
+        out.append (/instr/castWrap U8 alpn.len)
+        out.appendSlice alpn
+
+    patchU16 @out exts_len_pos (/instr/castWrap U16 (out.len () - exts_start))
+    patchU24 @out len_pos (out.len () - 4)
+    out
+
+;;; Parsed `ServerHello` fields.
+public ParsedServerHello = fun R: Region -> Type.
+    struct {
+        .is_hrr: Bool = false
+        .suite: rec/CipherSuite = .aes_128_gcm_sha256
+        .selected_group: U16 = 0
+        .peer_key_share: str R
+    }
+
+;;; Parse a `ServerHello` body (without 4-byte handshake header) and validate TLS 1.3 requirements.
+public parseServerHello = fun body: str $R -> ParsedServerHello R with [/mem/Read R, /ctrl/Err].
+    when body.len < 38. /ctrl/fail 'TlsHandshakeError "ServerHello too short"
+    ver = /bits/readBeU16 body 0
+    when ver != 0x0303. /ctrl/fail 'TlsProtocolVersion "ServerHello legacy_version is not 0x0303"
+    is_hrr = crypto/ctEq body[2 ..< 34] hrr_magic[..]
+    sid_len = USize body[34]
+    pos = local 35 + sid_len
+    when pos + 5 > body.len. /ctrl/fail 'TlsHandshakeError "ServerHello truncated after session_id"
+    cs_code = /bits/readBeU16 body pos
+    suite = rec/CipherSuite.fromCode cs_code orelse /ctrl/fail 'TlsHandshakeError "unsupported TLS 1.3 cipher suite"
+    pos <- pos + 2
+    when body[pos] != 0. /ctrl/fail 'TlsHandshakeError "non-zero ServerHello compression method"
+    pos <- pos + 1
+    exts_len = USize (/bits/readBeU16 body pos)
+    pos <- pos + 2
+    when pos + exts_len != body.len. /ctrl/fail 'TlsHandshakeError "ServerHello extensions length mismatch"
+
+    got_v13 = local false
+    sel_group = local U16 0
+    peer_ks = local body[0 ..< 0]
+
+    end = pos + exts_len
+    while pos + 4 <= end.
+        etype = /bits/readBeU16 body pos
+        elen = USize (/bits/readBeU16 body (pos + 2))
+        pos <- pos + 4
+        when pos + elen > end. /ctrl/fail 'TlsHandshakeError "ServerHello extension truncated"
+        edata = body[pos ..< pos + elen]
+        pos <- pos + elen
+        if etype == EXT_SUPPORTED_VERSIONS.
+            when elen != 2 or /bits/readBeU16 edata 0 != 0x0304.
+                /ctrl/fail 'TlsProtocolVersion "server did not negotiate TLS 1.3"
+            got_v13 <- true
+        else when etype == EXT_KEY_SHARE.
+            if is_hrr.
+                when elen != 2. /ctrl/fail 'TlsHandshakeError "invalid HRR key_share extension"
+                sel_group <- /bits/readBeU16 edata 0
+            else
+                when elen < 4. /ctrl/fail 'TlsHandshakeError "truncated ServerHello key_share"
+                sel_group <- /bits/readBeU16 edata 0
+                klen = USize (/bits/readBeU16 edata 2)
+                when 4 + klen != elen. /ctrl/fail 'TlsHandshakeError "ServerHello key_share length mismatch"
+                peer_ks <- edata[4 ..< elen]
+
+    unless got_v13. /ctrl/fail 'TlsProtocolVersion "ServerHello missing supported_versions TLS 1.3"
+    when sel_group == 0. /ctrl/fail 'TlsHandshakeError "ServerHello missing key_share"
+    (ParsedServerHello R){
+        .is_hrr = is_hrr
+        .suite = suite
+        .selected_group = sel_group
+        .peer_key_share = peer_ks
+    }
+
+;;; Derived TLS 1.3 handshake and application traffic secrets.
+public HandshakeSecrets = struct {
+    .hs_secret: rec/DigestBuf = {}
+    .client_hs: rec/DigestBuf = {}
+    .server_hs: rec/DigestBuf = {}
+    .master_secret: rec/DigestBuf = {}
+    .client_app: rec/DigestBuf = {}
+    .server_app: rec/DigestBuf = {}
+}
+
+;;; Derive `handshake_secret`, `client_handshake_traffic_secret`, and `server_handshake_traffic_secret`.
+public deriveHandshakeSecrets = fun
+    suite: rec/CipherSuite
+    shared_secret: str $Rs
+    sh_transcript_hash: str $Rt
+-> HandshakeSecrets with [/mem/Read Rs, /mem/Read Rt, /ctrl/Err].
+    hlen = suite.hashLen ()
+    zeros = local [U8 0] ** 48
+    early = local rec/hkdfExtract suite zeros[0 ..< hlen] zeros[0 ..< hlen]
+    eh = local rec/emptyHash suite
+    derived_early = local rec/deriveSecret suite (early.slice ()) "derived" (eh.slice ())
+    hs = local rec/hkdfExtract suite (derived_early.slice ()) shared_secret
+    c_hs = rec/deriveSecret suite (hs.slice ()) "c hs traffic" sh_transcript_hash
+    s_hs = rec/deriveSecret suite (hs.slice ()) "s hs traffic" sh_transcript_hash
+    crypto/secureZero early.bytes[..]
+    crypto/secureZero derived_early.bytes[..]
+    HandshakeSecrets{
+        .hs_secret = hs
+        .client_hs = c_hs
+        .server_hs = s_hs
+    }
+
+;;; Derive `master_secret`, `client_application_traffic_secret_0`, and `server_application_traffic_secret_0`.
+public deriveAppSecrets = fun
+    suite: rec/CipherSuite
+    secs: ptr $Rs HandshakeSecrets
+    sf_transcript_hash: str $Rt
+-> () with [/mem/ReadWrite Rs, /mem/Read Rt, /ctrl/Err].
+    hlen = suite.hashLen ()
+    zeros = local [U8 0] ** 48
+    eh = local rec/emptyHash suite
+    derived_hs = local rec/deriveSecret suite (secs.hs_secret.slice ()) "derived" (eh.slice ())
+    master = local rec/hkdfExtract suite (derived_hs.slice ()) zeros[0 ..< hlen]
+    secs.master_secret <- master
+    secs.client_app <- rec/deriveSecret suite (master.slice ()) "c ap traffic" sf_transcript_hash
+    secs.server_app <- rec/deriveSecret suite (master.slice ()) "s ap traffic" sf_transcript_hash
+    crypto/secureZero derived_hs.bytes[..]
+
+;;; Construct the RFC 8446 §4.4.3 `CertificateVerify` signed payload: `0x20*64 || context || 0x00 || transcript_hash`.
+public buildCertVerifyInput = fun
+    is_server: Bool
+    transcript_hash: str $Rt
+    out: str $Ro
+-> USize with [/mem/Read Rt, /mem/Write Ro].
+    /mem/fill out[0 ..< 64] 0x20
+    ctx_str : str 'Constant = if is_server. "TLS 1.3, server CertificateVerify" else "TLS 1.3, client CertificateVerify"
+    /mem/move out[64 ..< 64 + ctx_str.len] ctx_str
+    pos = 64 + ctx_str.len
+    out[pos] <- 0x00
+    /mem/move out[pos + 1 ..< pos + 1 + transcript_hash.len] transcript_hash
+    pos + 1 + transcript_hash.len
+
+;;; Verify a server `CertificateVerify` handshake message body against `leaf_key` and `transcript_hash`.
+public verifyCertVerify = fun
+    body: str $Rb
+    leaf_key: ptr $Rk (x509/PublicKey $Rkey)
+    transcript_hash: str $Rt
+-> Bool with [/mem/Read Rb, /mem/Read Rk, /mem/Read Rkey, /mem/Read Rt].
+    when body.len < 4. return false
+    scheme = /bits/readBeU16 body 0
+    slen = USize (/bits/readBeU16 body 2)
+    when 4 + slen != body.len. return false
+    sig = body[4 ..< body.len]
+
+    msg_buf = local [U8 0] ** 160
+    mlen = buildCertVerifyInput true transcript_hash msg_buf[..]
+    msg = msg_buf[0 ..< mlen]
+
+    match leaf_key.*.
+        .ed25519 pk => scheme == SIG_ED25519 and crypto/ed25519Verify pk msg sig
+        .ecdsa_p256 pk => scheme == SIG_ECDSA_P256_SHA256 and crypto/p256VerifyDer pk msg sig
+        .ecdsa_p384 pk => scheme == SIG_ECDSA_P384_SHA384 and crypto/p384VerifyDer pk msg sig
+        .rsa rk =>
+            if scheme == SIG_RSA_PSS_RSAE_SHA256. crypto/rsaVerifyPss .sha256 rk.n rk.e msg sig
+            else if scheme == SIG_RSA_PSS_RSAE_SHA384. crypto/rsaVerifyPss .sha384 rk.n rk.e msg sig
+            else if scheme == SIG_RSA_PSS_RSAE_SHA512. crypto/rsaVerifyPss .sha512 rk.n rk.e msg sig
+            else false
+
+;;; Parse a TLS 1.3 `Certificate` message body into a list of raw DER certificate slices borrowing from `body`.
+public parseCertificateMsg = fun
+    R: Region
+    body: str $Rb
+-> /mem/ArrayList R str Rb with [
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when body.len < 4. /ctrl/fail 'TlsHandshakeError "Certificate message too short"
+    ctx_len = USize body[0]
+    pos = local 1 + ctx_len
+    when pos + 3 > body.len. /ctrl/fail 'TlsHandshakeError "Certificate message missing list length"
+    list_len = (USize body[pos] bshl 16) bor (USize body[pos + 1] bshl 8) bor USize body[pos + 2]
+    pos <- pos + 3
+    when pos + list_len != body.len. /ctrl/fail 'TlsHandshakeError "Certificate list length mismatch"
+
+    certs = local (/mem/ArrayList R str Rb).empty
+    unwind defer certs.deinit ()
+    end = pos + list_len
+    while pos < end.
+        when pos + 3 > end. /ctrl/fail 'TlsHandshakeError "truncated Certificate entry length"
+        clen = (USize body[pos] bshl 16) bor (USize body[pos + 1] bshl 8) bor USize body[pos + 2]
+        pos <- pos + 3
+        when pos + clen + 2 > end. /ctrl/fail 'TlsHandshakeError "truncated Certificate entry payload"
+        certs.append body[pos ..< pos + clen]
+        pos <- pos + clen
+        elen = USize (/bits/readBeU16 body pos)
+        pos <- pos + 2 + elen
+        when pos > end. /ctrl/fail 'TlsHandshakeError "truncated Certificate entry extensions"
+    certs
+
+;;; Build a TLS 1.3 `Finished` handshake message (4-byte header + verify_data).
+public buildFinishedMsg = fun
+    R: Region
+    verify_data: str $Rv
+-> /mem/ArrayList R U8 with [/mem/Read Rv, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.append HT_FINISHED
+    appendU24 @out verify_data.len
+    out.appendSlice verify_data
+    out
+
+;;; Parsed `ClientHello` fields used by the pure-Tess TLS 1.3 server.
+public ParsedClientHello = fun R: Region -> Type.
+    struct {
+        .session_id: str R
+        .suite: rec/CipherSuite = .aes_128_gcm_sha256
+        .has_v13: Bool = false
+        .key_group: U16 = 0
+        .peer_key_share: str R
+        .server_name: str R
+    }
+
+;;; Parse a `ClientHello` body (without 4-byte handshake header) for the TLS 1.3 server.
+public parseClientHello = fun body: str $R -> ParsedClientHello R with [/mem/Read R, /ctrl/Err].
+    when body.len < 42. /ctrl/fail 'TlsHandshakeError "ClientHello too short"
+    sid_len = USize body[34]
+    pos = local 35 + sid_len
+    when pos + 2 > body.len. /ctrl/fail 'TlsHandshakeError "ClientHello truncated at cipher_suites"
+    session_id = body[35 ..< 35 + sid_len]
+    cs_len = USize (/bits/readBeU16 body pos)
+    pos <- pos + 2
+    when cs_len < 2 or cs_len % 2 != 0 or pos + cs_len > body.len.
+        /ctrl/fail 'TlsHandshakeError "invalid ClientHello cipher_suites"
+
+    chosen_suite = local (opt rec/CipherSuite) null
+    ci = local USize 0
+    while ci < cs_len.
+        code = /bits/readBeU16 body (pos + ci)
+        when chosen_suite == null, rec/CipherSuite.fromCode code is val s.
+            chosen_suite <- s
+        ci <- ci + 2
+    pos <- pos + cs_len
+    suite = chosen_suite orelse /ctrl/fail 'TlsHandshakeError "no mutually supported TLS 1.3 cipher suite"
+
+    when pos + 1 > body.len. /ctrl/fail 'TlsHandshakeError "ClientHello missing compression methods"
+    comp_len = USize body[pos]
+    pos <- pos + 1 + comp_len
+    when pos + 2 > body.len. /ctrl/fail 'TlsHandshakeError "ClientHello missing extensions"
+    exts_len = USize (/bits/readBeU16 body pos)
+    pos <- pos + 2
+    when pos + exts_len > body.len. /ctrl/fail 'TlsHandshakeError "ClientHello extensions truncated"
+
+    has_v13 = local false
+    kgroup = local U16 0
+    ks_pub = local body[0 ..< 0]
+    sni = local body[0 ..< 0]
+    end = pos + exts_len
+    while pos + 4 <= end.
+        etype = /bits/readBeU16 body pos
+        elen = USize (/bits/readBeU16 body (pos + 2))
+        pos <- pos + 4
+        when pos + elen > end. /ctrl/fail 'TlsHandshakeError "ClientHello extension truncated"
+        edata = body[pos ..< pos + elen]
+        pos <- pos + elen
+        if etype == EXT_SUPPORTED_VERSIONS and elen >= 3.
+            vlen = USize edata[0]
+            vi = local USize 1
+            while vi + 1 <= vlen and vi + 1 < elen.
+                when /bits/readBeU16 edata vi == 0x0304. has_v13 <- true
+                vi <- vi + 2
+        else if etype == EXT_KEY_SHARE and elen >= 2.
+            klist_len = USize (/bits/readBeU16 edata 0)
+            kp = local USize 2
+            kend = /math/min (2 + klist_len) elen
+            while kp + 4 <= kend.
+                grp = /bits/readBeU16 edata kp
+                gl = USize (/bits/readBeU16 edata (kp + 2))
+                kp <- kp + 4
+                when kp + gl > kend. break
+                if grp == GROUP_X25519 and gl == 32.
+                    kgroup <- GROUP_X25519
+                    ks_pub <- edata[kp ..< kp + gl]
+                else when kgroup == 0 and grp == GROUP_SECP256R1 and gl == 65.
+                    kgroup <- GROUP_SECP256R1
+                    ks_pub <- edata[kp ..< kp + gl]
+                kp <- kp + gl
+        else when etype == EXT_SERVER_NAME and elen >= 5.
+            nlen = USize (/bits/readBeU16 edata 3)
+            when edata[2] == 0 and 5 + nlen <= elen.
+                sni <- edata[5 ..< 5 + nlen]
+
+    unless has_v13. /ctrl/fail 'TlsProtocolVersion "client does not offer TLS 1.3"
+    when kgroup == 0. /ctrl/fail 'TlsHandshakeError "client offered no supported key_share (x25519/secp256r1)"
+    (ParsedClientHello R){
+        .session_id = session_id
+        .suite = suite
+        .has_v13 = true
+        .key_group = kgroup
+        .peer_key_share = ks_pub
+        .server_name = sni
+    }
+
+;;; Build a TLS 1.3 `ServerHello` handshake message.
+public buildServerHello = fun
+    R: Region
+    server_random: ptr $Rr array 32 U8
+    session_id: str $Rs
+    suite: rec/CipherSuite
+    key_group: U16
+    key_share_pub: str $Sk
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rr
+    /mem/Read Rs
+    /mem/Read Sk
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.append HT_SERVER_HELLO
+    len_pos = out.len ()
+    appendU24 @out 0
+    appendU16 @out 0x0303
+    out.appendSlice server_random[..]
+    out.append (/instr/castWrap U8 session_id.len)
+    out.appendSlice session_id
+    appendU16 @out (suite.toCode ())
+    out.append 0
+
+    exts_len_pos = out.len ()
+    appendU16 @out 0
+    exts_start = out.len ()
+
+    appendU16 @out EXT_SUPPORTED_VERSIONS
+    appendU16 @out 2
+    appendU16 @out 0x0304
+
+    appendU16 @out EXT_KEY_SHARE
+    appendU16 @out (/instr/castWrap U16 (4 + key_share_pub.len))
+    appendU16 @out key_group
+    appendU16 @out (/instr/castWrap U16 key_share_pub.len)
+    out.appendSlice key_share_pub
+
+    patchU16 @out exts_len_pos (/instr/castWrap U16 (out.len () - exts_start))
+    patchU24 @out len_pos (out.len () - 4)
+    out
+
+;;; Build an empty TLS 1.3 `EncryptedExtensions` handshake message.
+public buildEncryptedExtensions = fun R: Region -> /mem/ArrayList R U8 with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.append HT_ENCRYPTED_EXTENSIONS
+    appendU24 @out 2
+    appendU16 @out 0
+    out
+
+;;; Build a TLS 1.3 `Certificate` handshake message from one or more DER certificate slices.
+public buildCertificateMsg = fun
+    R: Region
+    certs_der: ptr $Rc slice str $Rd
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rc
+    /mem/Read Rd
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.append HT_CERTIFICATE
+    len_pos = out.len ()
+    appendU24 @out 0
+    ;; Empty certificate_request_context.
+    out.append 0
+    list_len_pos = out.len ()
+    appendU24 @out 0
+    list_start = out.len ()
+    i = local USize 0
+    while i < certs_der.len.
+        c = certs_der[i]
+        appendU24 @out c.len
+        out.appendSlice c
+        appendU16 @out 0
+        i <- i + 1
+    patchU24 @out list_len_pos (out.len () - list_start)
+    patchU24 @out len_pos (out.len () - 4)
+    out
+
+;;; Build a server `CertificateVerify` handshake message signed with `priv_key` (Ed25519 or P-256).
+public buildServerCertVerify = fun
+    R: Region
+    priv_key: x509/PrivateKey
+    transcript_hash: str $Rt
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rt
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    msg_buf = local [U8 0] ** 160
+    mlen = buildCertVerifyInput true transcript_hash msg_buf[..]
+    msg = msg_buf[0 ..< mlen]
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    out.append HT_CERTIFICATE_VERIFY
+    len_pos = out.len ()
+    appendU24 @out 0
+    match priv_key.
+        .ed25519 seed_val => do
+            seed = local seed_val
+            sig = crypto/ed25519Sign @seed msg
+            appendU16 @out SIG_ED25519
+            appendU16 @out 64
+            out.appendSlice sig[..]
+        .ecdsa_p256 scalar_val => do
+            scalar = local scalar_val
+            raw_sig = crypto/p256SignRaw scalar[..] msg
+            der_buf = local [U8 0] ** 80
+            dlen = crypto/encodeDerEcdsaSig raw_sig[0 ..< 32] raw_sig[32 ..< 64] der_buf[..]
+            appendU16 @out SIG_ECDSA_P256_SHA256
+            appendU16 @out (/instr/castWrap U16 dlen)
+            out.appendSlice der_buf[0 ..< dlen]
+    patchU24 @out len_pos (out.len () - 4)
+    out

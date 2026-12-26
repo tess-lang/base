@@ -1,0 +1,309 @@
+;;; RFC 3986 URI parser, percent-encoding, and relative redirect resolver (`/http/uri`).
+
+;;; Zero-copy parsed URI borrowing slices from the input string in region `R`.
+public Uri = fun R: Region -> Type.
+    newtype struct {
+        ;;; URI scheme (e.g. `"http"`, `"https"`, `"ws"`, `"wss"`).
+        .scheme: str R
+        ;;; Hostname or bracket-stripped IPv6 literal.
+        .host: str R
+        ;;; `true` if `.host` was enclosed in `[...]` (IPv6 literal).
+        .is_ipv6_literal: Bool = false
+        ;;; Explicit port number if present in the URI.
+        .port: opt U16 = null
+        ;;; Request path component (empty when omitted; `requestTarget` normalizes empty to `"/"`).
+        .path: str R
+        ;;; Optional query string (without leading `?`).
+        .query: str R
+        ;;; Optional fragment (without leading `#`).
+        .fragment: str R
+    } with
+        ;;; Return the effective TCP port, applying standard defaults (`80` for `http`/`ws`, `443` for `https`/`wss`).
+        effectivePort = fun self: ptr $Rs Self -> U16 with [/mem/Read Rs, /mem/Read R].
+            when self.port is val p. return p
+            if self.isTls (). 443 else 80
+
+        ;;; Return `true` for TLS-secured schemes (`https`, `wss`, `wt`).
+        isTls = fun self: ptr $Rs Self -> Bool with [/mem/Read Rs, /mem/Read R].
+            eqFold self.scheme "https" or eqFold self.scheme "wss" or eqFold self.scheme "wt"
+
+        ;;; Return `true` when `other` shares the exact same `(scheme, host, effectivePort)` origin.
+        sameOrigin = fun self: ptr $Ra Self, other: ptr $Rb (Uri $R2) -> Bool with [
+            /mem/Read Ra
+            /mem/Read Rb
+            /mem/Read R
+            /mem/Read R2
+        ].
+            o_tls = eqFold other.scheme "https" or eqFold other.scheme "wss" or eqFold other.scheme "wt"
+            o_port = other.port orelse (if o_tls. U16 443 else U16 80)
+            eqFold self.scheme other.scheme
+                and eqFold self.host other.host
+                and self.effectivePort () == o_port
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqFold = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+        i <- i + 1
+    true
+
+private parsePortStr = fun s: str $R -> opt U16 with [/mem/Read R].
+    when s.len == 0 or s.len > 5. return null
+    v = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when c < '0' or c > '9'. return null
+        v <- v * 10 + U32 (c - '0')
+        when v > 65535. return null
+        i <- i + 1
+    when v == 0. return null
+    /instr/castWrap U16 v
+
+;;; Parse an absolute `scheme://host[:port][/path][?query][#fragment]` URI (rejects control bytes & whitespace).
+public parseUri = fun raw: str $R -> Uri R with [/mem/Read R, /ctrl/Err].
+    when raw.len == 0. /ctrl/fail 'InvalidUri "empty URI"
+    k = local USize 0
+    while k < raw.len.
+        c = raw[k]
+        when c <= 0x20 or c == 0x7F.
+            /ctrl/fail 'InvalidUri "URI contains whitespace or control character"
+        k <- k + 1
+
+    ;; Locate `://`.
+    sep = local USize 0
+    found_sep = local false
+    i = local USize 0
+    while i + 2 < raw.len.
+        when raw[i] == ':' and raw[i + 1] == '/' and raw[i + 2] == '/'.
+            sep <- i
+            found_sep <- true
+            break
+        i <- i + 1
+    when not found_sep or sep == 0.
+        /ctrl/fail 'InvalidUri "URI missing scheme:// prefix"
+    scheme = raw[0 ..< sep]
+    pos = local sep + 3
+
+    ;; Authority runs until `/`, `?`, `#`, or end.
+    auth_start : USize = pos
+    while pos < raw.len and raw[pos] != '/' and raw[pos] != '?' and raw[pos] != '#'.
+        pos <- pos + 1
+    auth = raw[auth_start ..< pos]
+    when auth.len == 0.
+        /ctrl/fail 'InvalidUri "URI missing host"
+
+    ;; Strip optional `userinfo@` if present (ignore credentials in host parsing).
+    hostport = local auth
+    at_i = local USize 0
+    while at_i < auth.len.
+        when auth[at_i] == '@'.
+            hostport <- auth[at_i + 1 ..< auth.len]
+            break
+        at_i <- at_i + 1
+    when hostport.len == 0.
+        /ctrl/fail 'InvalidUri "URI missing host after @"
+
+    host = local hostport
+    is_v6 = local false
+    port = local (opt U16) null
+    if hostport[0] == '['.
+        close_b = local USize 0
+        found_b = local false
+        j = local USize 1
+        while j < hostport.len.
+            when hostport[j] == ']'.
+                close_b <- j
+                found_b <- true
+                break
+            j <- j + 1
+        when not found_b or close_b <= 1.
+            /ctrl/fail 'InvalidUri "unterminated IPv6 host bracket"
+        host <- hostport[1 ..< close_b]
+        is_v6 <- true
+        when close_b + 1 < hostport.len.
+            when hostport[close_b + 1] != ':'.
+                /ctrl/fail 'InvalidUri "unexpected trailing bytes after IPv6 host"
+            p = parsePortStr hostport[close_b + 2 ..< hostport.len] orelse /ctrl/fail 'InvalidUri "invalid URI port"
+            port <- p
+    else
+        colon = local USize 0
+        found_c = local false
+        j = local USize 0
+        while j < hostport.len.
+            when hostport[j] == ':'.
+                colon <- j
+                found_c <- true
+                break
+            j <- j + 1
+        when found_c.
+            host <- hostport[0 ..< colon]
+            p = parsePortStr hostport[colon + 1 ..< hostport.len] orelse /ctrl/fail 'InvalidUri "invalid URI port"
+            port <- p
+    when host.len == 0.
+        /ctrl/fail 'InvalidUri "empty URI host"
+
+    ;; Path, query, fragment.
+    path_start : USize = pos
+    while pos < raw.len and raw[pos] != '?' and raw[pos] != '#'. pos <- pos + 1
+    path = raw[path_start ..< pos]
+
+    query = local raw[0 ..< 0]
+    when pos < raw.len and raw[pos] == '?'.
+        pos <- pos + 1
+        q_start : USize = pos
+        while pos < raw.len and raw[pos] != '#'. pos <- pos + 1
+        query <- raw[q_start ..< pos]
+
+    frag = local raw[0 ..< 0]
+    when pos < raw.len and raw[pos] == '#'.
+        pos <- pos + 1
+        frag <- raw[pos ..< raw.len]
+
+    (Uri R){
+        .scheme = scheme
+        .host = host
+        .is_ipv6_literal = is_v6
+        .port = port
+        .path = path
+        .query = query
+        .fragment = frag
+    }
+
+;;; Resolve a `Location:` redirect reference `ref` relative to `base`, returning an absolute URL in `R`.
+public resolveRelative = fun
+    R: Region
+    base: ptr $Rb (Uri $Rbase)
+    ref: str $Rref
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rb
+    /mem/Read Rbase
+    /mem/Read Rref
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    ;; Absolute URI (`http://...` or `https://...`).
+    when /str/contains ref "://".
+        out.appendSlice ref
+        return out
+
+    ;; Scheme-relative (`//host/path`).
+    when /str/startsWith ref "//".
+        out.appendSlice base.scheme
+        out.append ':'
+        out.appendSlice ref
+        return out
+
+    ;; Reconstruct `scheme://host[:port]`.
+    out.appendSlice base.scheme
+    out.appendSlice "://"
+    if base.is_ipv6_literal.
+        out.append '['
+        out.appendSlice base.host
+        out.append ']'
+    else
+        out.appendSlice base.host
+    when base.port is val p.
+        out.append ':'
+        pbuf = local [U8 0] ** 8
+        ps = /str/formatUInt pbuf[..] (U64 p) catch unreachable
+        out.appendSlice ps
+
+    if ref.len == 0.
+        if base.path.len > 0. out.appendSlice base.path else out.append '/'
+        when base.query.len > 0.
+            out.append '?'
+            out.appendSlice base.query
+    else if ref[0] == '/'.
+        out.appendSlice ref
+    else if ref[0] == '?'.
+        if base.path.len > 0. out.appendSlice base.path else out.append '/'
+        out.appendSlice ref
+    else
+        ;; Merge relative path against directory prefix of `base.path`.
+        if base.path.len > 0.
+            last_slash = local USize 0
+            found_sl = local false
+            i = local USize 0
+            while i < base.path.len.
+                when base.path[i] == '/'.
+                    last_slash <- i
+                    found_sl <- true
+                i <- i + 1
+            if found_sl.
+                out.appendSlice base.path[0 ..< last_slash + 1]
+            else
+                out.append '/'
+        else
+            out.append '/'
+        out.appendSlice ref
+    out
+
+private hexUpper = fun nib: U8 -> U8.
+    if nib < 10. U8 '0' + nib else U8 'A' + (nib - 10)
+
+private fromHex = fun b: U8 -> opt U8.
+    if b >= '0' and b <= '9'. b - '0'
+    else if b >= 'a' and b <= 'f'. 10 + b - 'a'
+    else if b >= 'A' and b <= 'F'. 10 + b - 'A'
+    else null
+
+private isUnreserved = fun c: U8 -> Bool.
+    (c >= 'A' and c <= 'Z')
+        or (c >= 'a' and c <= 'z')
+        or (c >= '0' and c <= '9')
+        or c == '-'
+        or c == '_'
+        or c == '.'
+        or c == '~'
+
+;;; Percent-encode `src` per RFC 3986 (leaving unreserved characters untouched).
+public percentEncode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i < src.len.
+        c = src[i]
+        if isUnreserved c.
+            out.append c
+        else
+            out.append '%'
+            out.append (hexUpper (c bshr 4))
+            out.append (hexUpper (c band 0x0F))
+        i <- i + 1
+    out
+
+;;; Percent-decode `src` per RFC 3986 (fails with `'InvalidUri` on malformed `%XX` escapes).
+public percentDecode = fun R: Region, src: str $Rs -> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i < src.len.
+        if src[i] == '%'.
+            when i + 2 >= src.len. /ctrl/fail 'InvalidUri "truncated percent escape"
+            hi = fromHex src[i + 1] orelse /ctrl/fail 'InvalidUri "invalid hex in percent escape"
+            lo = fromHex src[i + 2] orelse /ctrl/fail 'InvalidUri "invalid hex in percent escape"
+            out.append ((hi bshl 4) bor lo)
+            i <- i + 3
+        else
+            out.append src[i]
+            i <- i + 1
+    out

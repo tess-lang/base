@@ -1,0 +1,68 @@
+;;; Constant-time primitives and key-material wiping for `/crypto` and `/tls`.
+;;;
+;;; Every function in this module avoids secret-dependent branches and secret-indexed memory accesses.
+
+;;; Return `0xFFFFFFFF` if `x == 0`, else `0` (branch-free).
+public ctIsZeroU32 = fun x: U32 -> U32.
+    nz = (x bor /instr/subWrap U32 0 x) bshr 31
+    /instr/subWrap U32 nz 1
+
+;;; Return `0xFF` if `a == b`, else `0` (branch-free).
+public ctEqU8Mask = fun a: U8, b: U8 -> U8.
+    diff = U32 (a bxor b)
+    /instr/castWrap U8 (ctIsZeroU32 diff)
+
+;;; Return `a` if `mask == 0xFF`, `b` if `mask == 0` (branch-free).
+public ctSelectU8 = fun mask: U8, a: U8, b: U8 -> U8.
+    b bxor (mask band (a bxor b))
+
+;;; Return `a` if `mask == 0xFFFFFFFF`, `b` if `mask == 0` (branch-free).
+public ctSelectU32 = fun mask: U32, a: U32, b: U32 -> U32.
+    b bxor (mask band (a bxor b))
+
+;;; Return `a` if `mask == 0xFFFFFFFFFFFFFFFF`, `b` if `mask == 0` (branch-free).
+public ctSelectU64 = fun mask: U64, a: U64, b: U64 -> U64.
+    b bxor (mask band (a bxor b))
+
+;;; Return `0xFFFFFFFFFFFFFFFF` if `flag != 0`, else `0` (branch-free).
+public ctMaskFromBitU64 = fun bit: U64 -> U64.
+    /instr/subWrap U64 0 (bit band 1)
+
+;;; Constant-time byte-slice equality (returns `false` immediately only when lengths differ).
+public ctEq = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    acc = local U32 0
+    i = local USize 0
+    while i < a.len.
+        acc <- acc bor U32 (a[i] bxor b[i])
+        i <- i + 1
+    acc == 0
+
+;;; Conditionally swap `a[0 ..< len]` and `b[0 ..< len]` when `swap_bit == 1` (branch-free).
+public ctSwapBytes = fun
+    swap_bit: U8
+    a: str $Ra
+    b: str $Rb
+-> () with [/mem/ReadWrite Ra, /mem/ReadWrite Rb].
+    n = /math/min a.len b.len
+    mask : U8 = /instr/subWrap U8 0 (swap_bit band 1)
+    i = local USize 0
+    while i < n.
+        t = mask band (a[i] bxor b[i])
+        a[i] <- a[i] bxor t
+        b[i] <- b[i] bxor t
+        i <- i + 1
+
+;;; Securely zero sensitive key material (using atomic stores on native targets so dead-store elimination cannot elide the wipe).
+public secureZero = fun buf: str $R -> () with [/mem/Write R].
+    if /comptime/targetArch == .wasm32.
+        i = local USize 0
+        while i < buf.len.
+            buf[i] <- 0
+            i <- i + 1
+    else
+        i = local USize 0
+        while i < buf.len.
+            /instr/atomicStore U8 (@buf[i]) 0 0
+            i <- i + 1
+        /instr/atomicFence 4

@@ -1,0 +1,569 @@
+;;; Freestanding in-memory virtual network (`MemoryNet R`) for deterministic native and `wasm32` testing.
+;;;
+;;; Supports virtual TCP loopback listeners/streams (with half-close `shutdown`), virtual UDP
+;;; sockets with configurable deterministic packet loss/duplication/reordering simulation,
+;;; and a mock DNS host table — with zero `/host/Interop`.
+
+addr = /net/addr
+nt = /net/types
+
+;;; Deterministic network impairment configuration for virtual UDP delivery in `MemoryNet`.
+public NetSimConfig = struct {
+    ;;; Drop probability in permille (`0..=1000`, e.g. `150` = 15% packet loss).
+    .drop_permille: U32 = 0
+    ;;; Duplicate probability in permille (`0..=1000`, e.g. `50` = 5% duplication).
+    .duplicate_permille: U32 = 0
+    ;;; Reorder probability in permille (`0..=1000`, swaps adjacent queued datagrams).
+    .reorder_permille: U32 = 0
+    ;;; Deterministic PRNG seed used for impairment rolls.
+    .seed: U64 = 0x9E37_79B9_7F4A_7C15
+}
+
+private MemDatagram = fun R: Region -> Type.
+    struct {
+        .peer: addr/SocketAddr = {}
+        .data: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+    }
+
+private MemSocket = fun R: Region -> Type.
+    struct {
+        .in_use: Bool = false
+        .family: U8 = 4
+        .kind: U8 = 1
+        .bound: Bool = false
+        .listening: Bool = false
+        .connected: Bool = false
+        .shut_read: Bool = false
+        .shut_write: Bool = false
+        .local_addr: addr/SocketAddr = {}
+        .peer_addr: addr/SocketAddr = {}
+        .peer_idx: I32 = -1
+        .rx_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .rx_head: USize = 0
+        .accept_queue: /mem/ArrayList R I32 = (/mem/ArrayList R I32).empty
+        .udp_queue: /mem/ArrayList R (MemDatagram R) = (/mem/ArrayList R (MemDatagram R)).empty
+    }
+
+private MemDnsEntry = fun R: Region -> Type.
+    struct {
+        .host: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .ip: addr/IpAddr = .v4 addr/IpV4.localhost
+    }
+
+private xorshift64 = fun st: ptr $Rs U64 -> U64 with [/mem/ReadWrite Rs].
+    x = local st.*
+    when x == 0. x <- 0x9E37_79B9_7F4A_7C15
+    x <- x bxor (x bshl 13)
+    x <- x bxor (x bshr 7)
+    x <- x bxor (x bshl 17)
+    st.* <- x
+    x
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqIgnoreCase = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+        i <- i + 1
+    true
+
+;;; Freestanding virtual TCP/UDP/DNS network backed by memory in region `R`.
+public MemoryNet = fun R: Region -> Type.
+    newtype struct {
+        ;;; Virtual socket slot table.
+        .sockets: /mem/ArrayList R (MemSocket R) = (/mem/ArrayList R (MemSocket R)).empty
+        ;;; Mock DNS host-to-IP records.
+        .dns_entries: /mem/ArrayList R (MemDnsEntry R) = (/mem/ArrayList R (MemDnsEntry R)).empty
+        ;;; Next ephemeral port number assigned on port-0 binds.
+        .next_ephemeral_port: U16 = 40000
+        ;;; Optional UDP packet impairment simulation settings.
+        .sim: NetSimConfig = {}
+        ;;; Internal PRNG state for deterministic impairment simulation.
+        .rng_state: U64 = 0x9E37_79B9_7F4A_7C15
+    } with
+        ;;; Create an empty `MemoryNet R` with no packet impairments.
+        empty = Self{}
+
+        ;;; Create a `MemoryNet R` with the given deterministic UDP impairment `sim` configuration.
+        withSim = fun sim: NetSimConfig -> Self.
+            Self{ .sim = sim, .rng_state = if sim.seed == 0. U64 1 else sim.seed }
+
+        ;;; Update the UDP packet impairment simulation settings.
+        setSim = fun self: ptr $Rs Self, sim: NetSimConfig -> () with [/mem/ReadWrite Rs].
+            self.sim <- sim
+            self.rng_state <- if sim.seed == 0. U64 1 else sim.seed
+
+        ;;; Register a mock DNS record mapping `host` to `ip`.
+        addHost = fun self: ptr $Rs Self, host: str $Rh, ip: addr/IpAddr -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rh
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            name = local (/mem/ArrayList R U8).empty
+            unwind defer name.deinit ()
+            name.appendSlice host
+            self.dns_entries.append (MemDnsEntry R){ .host = name, .ip = ip }
+
+        ;;; Release all virtual sockets, queued buffers, and DNS records.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.sockets.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].rx_buf.deinit ()
+                sl[i].accept_queue.deinit ()
+                uq = sl[i].udp_queue.slice ()
+                j = local USize 0
+                while j < uq.len.
+                    uq[j].data.deinit ()
+                    j <- j + 1
+                sl[i].udp_queue.deinit ()
+                i <- i + 1
+            self.sockets.deinit ()
+            ds = self.dns_entries.slice ()
+            k = local USize 0
+            while k < ds.len.
+                ds[k].host.deinit ()
+                k <- k + 1
+            self.dns_entries.deinit ()
+
+        private allocPort = fun self: ptr $Rs Self, family: U8, kind: U8 -> U16 with [
+            /mem/ReadWrite Rs
+            /mem/Read R
+        ].
+            tries = local U32 0
+            while tries < 20000.
+                p = self.next_ephemeral_port
+                self.next_ephemeral_port <- if p >= 60000. U16 40000 else p + 1
+                used = local false
+                sl = self.sockets.slice ()
+                i = local USize 0
+                while i < sl.len.
+                    when
+                        sl[i].in_use
+                        sl[i].bound
+                        sl[i].kind == kind
+                        sl[i].family == family
+                        sl[i].local_addr.port == p
+                    .
+                        used <- true
+                        break
+                    i <- i + 1
+                unless used. return p
+                tries <- tries + 1
+            self.next_ephemeral_port
+
+        private allocSlot = fun self: ptr $Rs Self, family: U8, kind: U8 -> nt/NetOpenResult with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            when (family != 4 and family != 6) or (kind != 1 and kind != 2).
+                return nt/NetOpenResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            i = local USize 0
+            while i < sl.len.
+                unless sl[i].in_use.
+                    sl[i].in_use <- true
+                    sl[i].family <- family
+                    sl[i].kind <- kind
+                    sl[i].bound <- false
+                    sl[i].listening <- false
+                    sl[i].connected <- false
+                    sl[i].shut_read <- false
+                    sl[i].shut_write <- false
+                    sl[i].local_addr <- addr/SocketAddr{}
+                    sl[i].peer_addr <- addr/SocketAddr{}
+                    sl[i].peer_idx <- -1
+                    sl[i].rx_buf.clear ()
+                    sl[i].rx_head <- 0
+                    sl[i].accept_queue.clear ()
+                    uq = sl[i].udp_queue.slice ()
+                    j = local USize 0
+                    while j < uq.len.
+                        uq[j].data.deinit ()
+                        j <- j + 1
+                    sl[i].udp_queue.clear ()
+                    return nt/NetOpenResult{ .status = .ok, .handle = nt/SocketHandle (/instr/castWrap I32 i) }
+                i <- i + 1
+            idx = self.sockets.len ()
+            self.sockets.append (MemSocket R){ .in_use = true, .family = family, .kind = kind }
+            nt/NetOpenResult{ .status = .ok, .handle = nt/SocketHandle (/instr/castWrap I32 idx) }
+
+        private validIdx = fun self: ptr $Rs Self, h: nt/SocketHandle -> opt USize with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            raw = I32 h
+            when raw < 0. return null
+            idx = /instr/castWrap USize raw
+            when idx >= self.sockets.len (). return null
+            unless (self.sockets.slice ())[idx].in_use. return null
+            idx
+
+        private matchesBind = fun bound_ip: addr/IpAddr, target_ip: addr/IpAddr -> Bool.
+            when bound_ip.isUnspecified (). return bound_ip.isV4 () == target_ip.isV4 ()
+            bound_ip == target_ip
+
+        private opClose = fun self: ptr $Rs Self, h: nt/SocketHandle -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            idx = self.validIdx h orelse return
+            sl = self.sockets.slice ()
+            pidx = sl[idx].peer_idx
+            when pidx >= 0 and /instr/castWrap USize pidx < sl.len.
+                pu = /instr/castWrap USize pidx
+                when sl[pu].in_use and sl[pu].peer_idx == /instr/castWrap I32 idx.
+                    sl[pu].peer_idx <- -1
+            sl[idx].in_use <- false
+            sl[idx].bound <- false
+            sl[idx].listening <- false
+            sl[idx].connected <- false
+            sl[idx].peer_idx <- -1
+            sl[idx].rx_buf.clear ()
+            sl[idx].rx_head <- 0
+            sl[idx].accept_queue.clear ()
+            uq = sl[idx].udp_queue.slice ()
+            j = local USize 0
+            while j < uq.len.
+                uq[j].data.deinit ()
+                j <- j + 1
+            sl[idx].udp_queue.clear ()
+
+        private opBind = fun self: ptr $Rs Self, h: nt/SocketHandle, target: addr/SocketAddr -> nt/NetStatus with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+        ].
+            idx = self.validIdx h orelse return .invalid_arg
+            sl = self.sockets.slice ()
+            fam_ok = (sl[idx].family == 4 and target.ip.isV4 ()) or (sl[idx].family == 6 and target.ip.isV6 ())
+            unless fam_ok. return .invalid_arg
+            port = if target.port == 0. self.allocPort sl[idx].family sl[idx].kind else target.port
+            i = local USize 0
+            while i < sl.len.
+                when
+                    i != idx
+                    sl[i].in_use
+                    sl[i].bound
+                    sl[i].kind == sl[idx].kind
+                    sl[i].local_addr.port == port
+                .
+                    when matchesBind sl[i].local_addr.ip target.ip or matchesBind target.ip sl[i].local_addr.ip.
+                        return .addr_in_use
+                i <- i + 1
+            sl[idx].local_addr <- addr/SocketAddr{ .ip = target.ip, .port = port, .scope_id = target.scope_id }
+            sl[idx].bound <- true
+            .ok
+
+        private opListen = fun self: ptr $Rs Self, h: nt/SocketHandle -> nt/NetStatus with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+        ].
+            idx = self.validIdx h orelse return .invalid_arg
+            sl = self.sockets.slice ()
+            when sl[idx].kind != 1 or not sl[idx].bound. return .invalid_arg
+            sl[idx].listening <- true
+            .ok
+
+        private opAccept = fun self: ptr $Rs Self, h: nt/SocketHandle -> nt/NetAcceptResult with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+        ].
+            idx = self.validIdx h orelse return nt/NetAcceptResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            unless sl[idx].listening. return nt/NetAcceptResult{ .status = .invalid_arg }
+            q = sl[idx].accept_queue.slice ()
+            when q.len == 0. return nt/NetAcceptResult{ .status = .would_block }
+            accepted = q[0]
+            k = local USize 1
+            while k < q.len.
+                q[k - 1] <- q[k]
+                k <- k + 1
+            _ = sl[idx].accept_queue.pop ()
+            au = /instr/castWrap USize accepted
+            nt/NetAcceptResult{
+                .status = .ok
+                .handle = nt/SocketHandle accepted
+                .peer = sl[au].peer_addr
+            }
+
+        private opConnect = fun self: ptr $Rs Self, h: nt/SocketHandle, target: addr/SocketAddr -> nt/NetStatus with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            idx = self.validIdx h orelse return .invalid_arg
+            sl0 = self.sockets.slice ()
+            kind = sl0[idx].kind
+            fam = sl0[idx].family
+            unless sl0[idx].bound.
+                p = self.allocPort fam kind
+                lip : addr/IpAddr = if fam == 4. .v4 addr/IpV4.localhost else .v6 addr/IpV6.localhost
+                sl0[idx].local_addr <- addr/SocketAddr{ .ip = lip, .port = p }
+                sl0[idx].bound <- true
+            when kind == 2.
+                sl0[idx].peer_addr <- target
+                sl0[idx].connected <- true
+                return .ok
+            ;; Find matching TCP listener.
+            listener_idx = local I32 (-1)
+            i = local USize 0
+            while i < sl0.len.
+                when
+                    sl0[i].in_use
+                    sl0[i].listening
+                    sl0[i].local_addr.port == target.port
+                    matchesBind sl0[i].local_addr.ip target.ip
+                .
+                    listener_idx <- /instr/castWrap I32 i
+                    break
+                i <- i + 1
+            when listener_idx < 0. return .conn_refused
+
+            srv_res = self.allocSlot fam 1
+            when srv_res.status != .ok. return srv_res.status
+            srv_idx = /instr/castWrap USize (I32 srv_res.handle)
+            sl = self.sockets.slice ()
+            li = /instr/castWrap USize listener_idx
+            sl[idx].peer_addr <- target
+            sl[idx].connected <- true
+            sl[idx].peer_idx <- /instr/castWrap I32 srv_idx
+
+            sl[srv_idx].local_addr <- target
+            sl[srv_idx].peer_addr <- sl[idx].local_addr
+            sl[srv_idx].bound <- true
+            sl[srv_idx].connected <- true
+            sl[srv_idx].peer_idx <- /instr/castWrap I32 idx
+            sl[li].accept_queue.append (/instr/castWrap I32 srv_idx)
+            .ok
+
+        private deliverUdp = fun
+            self: ptr $Rs Self
+            from_addr: addr/SocketAddr
+            dst_addr: addr/SocketAddr
+            payload: str $Rp
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            ;; Apply deterministic loss / duplication / reorder simulation.
+            when self.sim.drop_permille > 0.
+                r = /instr/castWrap U32 (xorshift64 (@self.rng_state) % 1000)
+                when r < self.sim.drop_permille. return
+            copies = local USize 1
+            when self.sim.duplicate_permille > 0.
+                r = /instr/castWrap U32 (xorshift64 (@self.rng_state) % 1000)
+                when r < self.sim.duplicate_permille. copies <- 2
+
+            sl = self.sockets.slice ()
+            i = local USize 0
+            while i < sl.len.
+                when
+                    sl[i].in_use
+                    sl[i].kind == 2
+                    sl[i].bound
+                    sl[i].local_addr.port == dst_addr.port
+                    matchesBind sl[i].local_addr.ip dst_addr.ip
+                .
+                    c = local USize 0
+                    while c < copies.
+                        buf = local (/mem/ArrayList R U8).empty
+                        unwind defer buf.deinit ()
+                        buf.appendSlice payload
+                        sl[i].udp_queue.append (MemDatagram R){ .peer = from_addr, .data = buf }
+                        when self.sim.reorder_permille > 0 and sl[i].udp_queue.len () >= 2.
+                            r = /instr/castWrap U32 (xorshift64 (@self.rng_state) % 1000)
+                            when r < self.sim.reorder_permille.
+                                uq = sl[i].udp_queue.slice ()
+                                last = uq.len - 1
+                                tmp = uq[last]
+                                uq[last] <- uq[last - 1]
+                                uq[last - 1] <- tmp
+                        c <- c + 1
+                    break
+                i <- i + 1
+
+        private opSend = fun self: ptr $Rs Self, h: nt/SocketHandle, src: str $Rp -> nt/NetTransferResult with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            idx = self.validIdx h orelse return nt/NetTransferResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            when sl[idx].kind == 2.
+                unless sl[idx].connected. return nt/NetTransferResult{ .status = .invalid_arg }
+                self.deliverUdp sl[idx].local_addr sl[idx].peer_addr src
+                return nt/NetTransferResult{ .status = .ok, .count = src.len }
+            when sl[idx].shut_write. return nt/NetTransferResult{ .status = .conn_reset }
+            pidx = sl[idx].peer_idx
+            when pidx < 0. return nt/NetTransferResult{ .status = .conn_reset }
+            pu = /instr/castWrap USize pidx
+            when not sl[pu].in_use or sl[pu].shut_read.
+                return nt/NetTransferResult{ .status = .conn_reset }
+            sl[pu].rx_buf.appendSlice src
+            nt/NetTransferResult{ .status = .ok, .count = src.len }
+
+        private opRecv = fun self: ptr $Rs Self, h: nt/SocketHandle, dst: str $Rp -> nt/NetTransferResult with [
+            /mem/Read Rs
+            /mem/Write Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            idx = self.validIdx h orelse return nt/NetTransferResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            when sl[idx].kind == 2.
+                r = self.opRecvFrom h dst
+                return nt/NetTransferResult{ .status = r.status, .count = r.count }
+            when sl[idx].shut_read. return nt/NetTransferResult{ .status = .ok, .count = 0 }
+            avail = sl[idx].rx_buf.len () - sl[idx].rx_head
+            when avail == 0.
+                pidx = sl[idx].peer_idx
+                peer_eof = pidx < 0 or not sl[/instr/castWrap USize pidx].in_use or sl[/instr/castWrap USize pidx].shut_write
+                when peer_eof. return nt/NetTransferResult{ .status = .ok, .count = 0 }
+                return nt/NetTransferResult{ .status = .would_block }
+            take = /math/min avail dst.len
+            raw = sl[idx].rx_buf.slice ()
+            when take > 0.
+                /mem/move dst[0 ..< take] raw[sl[idx].rx_head ..< sl[idx].rx_head + take]
+            sl[idx].rx_head <- sl[idx].rx_head + take
+            when sl[idx].rx_head == sl[idx].rx_buf.len ().
+                sl[idx].rx_buf.clear ()
+                sl[idx].rx_head <- 0
+            nt/NetTransferResult{ .status = .ok, .count = take }
+
+        private opSendTo = fun self: ptr $Rs Self, h: nt/SocketHandle, src: str $Rp, target: addr/SocketAddr -> nt/NetTransferResult with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            idx = self.validIdx h orelse return nt/NetTransferResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            when sl[idx].kind != 2. return nt/NetTransferResult{ .status = .invalid_arg }
+            unless sl[idx].bound.
+                p = self.allocPort sl[idx].family 2
+                lip : addr/IpAddr = if sl[idx].family == 4. .v4 addr/IpV4.localhost else .v6 addr/IpV6.localhost
+                sl[idx].local_addr <- addr/SocketAddr{ .ip = lip, .port = p }
+                sl[idx].bound <- true
+            self.deliverUdp sl[idx].local_addr target src
+            nt/NetTransferResult{ .status = .ok, .count = src.len }
+
+        private opRecvFrom = fun self: ptr $Rs Self, h: nt/SocketHandle, dst: str $Rp -> nt/NetRecvFromResult with [
+            /mem/Read Rs
+            /mem/Write Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            idx = self.validIdx h orelse return nt/NetRecvFromResult{ .status = .invalid_arg }
+            sl = self.sockets.slice ()
+            when sl[idx].kind != 2. return nt/NetRecvFromResult{ .status = .invalid_arg }
+            uq = sl[idx].udp_queue.slice ()
+            when uq.len == 0. return nt/NetRecvFromResult{ .status = .would_block }
+            dg = local uq[0]
+            k = local USize 1
+            while k < uq.len.
+                uq[k - 1] <- uq[k]
+                k <- k + 1
+            _ = sl[idx].udp_queue.pop ()
+            defer dg.data.deinit ()
+            payload = dg.data.slice ()
+            take = /math/min payload.len dst.len
+            when take > 0.
+                /mem/move dst[0 ..< take] payload[0 ..< take]
+            nt/NetRecvFromResult{ .status = .ok, .count = take, .peer = dg.peer }
+
+        private opShutdown = fun self: ptr $Rs Self, h: nt/SocketHandle, how: nt/ShutdownHow -> nt/NetStatus with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+        ].
+            idx = self.validIdx h orelse return .invalid_arg
+            sl = self.sockets.slice ()
+            match how.
+                .read => sl[idx].shut_read <- true
+                .write => sl[idx].shut_write <- true
+                .both => do
+                    sl[idx].shut_read <- true
+                    sl[idx].shut_write <- true
+            .ok
+
+        private opResolve = fun self: ptr $Rs Self, host: nt/HostBuf -> nt/DnsResolveResult with [
+            /mem/Read Rs
+            /mem/Read R
+        ].
+            hl = local host
+            hs = hl.slice ()
+            res = local nt/DnsResolveResult{ .status = .ok }
+            when addr/IpAddr.parse hs is val ip.
+                res.addrs[0] <- ip
+                res.count <- 1
+                return res
+            when eqIgnoreCase hs "localhost".
+                res.addrs[0] <- .v4 addr/IpV4.localhost
+                res.addrs[1] <- .v6 addr/IpV6.localhost
+                res.count <- 2
+                return res
+            ds = self.dns_entries.slice ()
+            i = local USize 0
+            while i < ds.len and res.count < 16.
+                when eqIgnoreCase (ds[i].host.slice ()) hs.
+                    res.addrs[USize res.count] <- ds[i].ip
+                    res.count <- res.count + 1
+                i <- i + 1
+            when res.count == 0. res.status <- .io_error
+            res
+
+        ;;; Run `body` discharging both `Net Rb` and `Dns` against this in-memory virtual network.
+        run = fun
+            self: ptr $Rs Self
+            Rb: Region
+            body: fun -> $O with [nt/Net Rb, nt/Dns, ...$Rest]
+        -> O with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /mem/ReadWrite Rb
+            /ctrl/Err
+            ...Rest
+        ].
+            do body () where
+                (nt/Net Rb).socketRaw family kind => self.allocSlot family kind
+                (nt/Net Rb).closeRaw h => self.opClose h
+                (nt/Net Rb).bindRaw h a => self.opBind h a
+                (nt/Net Rb).listenRaw h _ => self.opListen h
+                (nt/Net Rb).acceptRaw h => self.opAccept h
+                (nt/Net Rb).connectRaw h a => self.opConnect h a
+                (nt/Net Rb).connectStatusRaw _ => .ok
+                (nt/Net Rb).sendRaw h src => self.opSend h src
+                (nt/Net Rb).recvRaw h dst => self.opRecv h dst
+                (nt/Net Rb).sendToRaw h src a => self.opSendTo h src a
+                (nt/Net Rb).recvFromRaw h dst => self.opRecvFrom h dst
+                (nt/Net Rb).shutdownRaw h how => self.opShutdown h how
+                (nt/Net Rb).localAddrRaw h => do
+                    match self.validIdx h.
+                        val idx => nt/NetAddrResult{ .status = .ok, .addr = (self.sockets.slice ())[idx].local_addr }
+                        null => nt/NetAddrResult{ .status = .invalid_arg }
+                (nt/Net Rb).peerAddrRaw h => do
+                    match self.validIdx h.
+                        val idx => nt/NetAddrResult{ .status = .ok, .addr = (self.sockets.slice ())[idx].peer_addr }
+                        null => nt/NetAddrResult{ .status = .invalid_arg }
+                (nt/Net Rb).setOptRaw h _ _ => if self.validIdx h != null. .ok else .invalid_arg
+                (nt/Net Rb).pollFdRaw _ => null
+                nt/Dns.resolveRaw host => self.opResolve host

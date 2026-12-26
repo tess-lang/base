@@ -1,0 +1,690 @@
+;;; Constant-time Curve25519 field arithmetic (GF(2^255 - 19)), RFC 7748 X25519 key exchange,
+;;; and RFC 8032 Ed25519 digital signatures (key derivation, signing, and strict verification).
+
+ct = /crypto/ct
+sha = /crypto/sha
+
+private Fe = array 5 U64
+private MASK51 : U64 = 0x0007_FFFF_FFFF_FFFF
+
+private feZero = fun -> Fe. [U64 0, 0, 0, 0, 0]
+private feOne = fun -> Fe. [U64 1, 0, 0, 0, 0]
+
+private feFromBytes = fun b: str $Rb -> Fe with [/mem/Read Rb].
+    t0 = /bits/readLeU64 b 0
+    t1 = /bits/readLeU64 b 8
+    t2 = /bits/readLeU64 b 16
+    t3 = /bits/readLeU64 b 24
+    [
+        t0 band MASK51
+        ((t0 bshr 51) bor (t1 bshl 13)) band MASK51
+        ((t1 bshr 38) bor (t2 bshl 26)) band MASK51
+        ((t2 bshr 25) bor (t3 bshl 39)) band MASK51
+        (t3 bshr 12) band MASK51
+    ]
+
+private feCarry = fun f: Fe -> Fe.
+    h0 = local f[0]
+    h1 = local f[1]
+    h2 = local f[2]
+    h3 = local f[3]
+    h4 = local f[4]
+    c = local h0 bshr 51
+    h0 <- h0 band MASK51
+    h1 <- h1 + c
+    c <- h1 bshr 51
+    h1 <- h1 band MASK51
+    h2 <- h2 + c
+    c <- h2 bshr 51
+    h2 <- h2 band MASK51
+    h3 <- h3 + c
+    c <- h3 bshr 51
+    h3 <- h3 band MASK51
+    h4 <- h4 + c
+    c <- h4 bshr 51
+    h4 <- h4 band MASK51
+    h0 <- h0 + c * 19
+    c <- h0 bshr 51
+    h0 <- h0 band MASK51
+    h1 <- h1 + c
+    [h0, h1, h2, h3, h4]
+
+private feAdd = fun a: Fe, b: Fe -> Fe.
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]]
+
+private feSub = fun a: Fe, b: Fe -> Fe.
+    ;; Add `2 * p` to avoid underflow before carry reduction (`2p` in 5x51-bit limbs).
+    p0 : U64 = 0x000F_FFFF_FFFF_FFDA
+    p14 : U64 = 0x000F_FFFF_FFFF_FFFE
+    feCarry [
+        (a[0] + p0) - b[0]
+        (a[1] + p14) - b[1]
+        (a[2] + p14) - b[2]
+        (a[3] + p14) - b[3]
+        (a[4] + p14) - b[4]
+    ]
+
+private feNeg = fun a: Fe -> Fe. feSub (feZero ()) a
+
+private feMul = fun a: Fe, b: Fe -> Fe.
+    a0 = U128 a[0]
+    a1 = U128 a[1]
+    a2 = U128 a[2]
+    a3 = U128 a[3]
+    a4 = U128 a[4]
+    b0 = U128 b[0]
+    b1 = U128 b[1]
+    b2 = U128 b[2]
+    b3 = U128 b[3]
+    b4 = U128 b[4]
+    b1_19 = b1 * 19
+    b2_19 = b2 * 19
+    b3_19 = b3 * 19
+    b4_19 = b4 * 19
+
+    t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19
+    t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19
+    t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19
+    t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19
+    t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0
+
+    c = local t0 bshr 51
+    h0 = local /instr/castWrap U64 (t0 band U128 MASK51)
+    nt1 = t1 + c
+    c <- nt1 bshr 51
+    h1 = local /instr/castWrap U64 (nt1 band U128 MASK51)
+    nt2 = t2 + c
+    c <- nt2 bshr 51
+    h2 = /instr/castWrap U64 (nt2 band U128 MASK51)
+    nt3 = t3 + c
+    c <- nt3 bshr 51
+    h3 = /instr/castWrap U64 (nt3 band U128 MASK51)
+    nt4 = t4 + c
+    c <- nt4 bshr 51
+    h4 = /instr/castWrap U64 (nt4 band U128 MASK51)
+    h0 <- h0 + /instr/castWrap U64 (c * 19)
+    c2 = h0 bshr 51
+    h0 <- h0 band MASK51
+    h1 <- h1 + c2
+    [h0, h1, h2, h3, h4]
+
+private feSq = fun a: Fe -> Fe. feMul a a
+
+private feMulA24 = fun a: Fe -> Fe.
+    ;; Multiply by `a24 = 121665` for Montgomery ladder.
+    a24 = U128 121665
+    t0 = U128 a[0] * a24
+    t1 = U128 a[1] * a24
+    t2 = U128 a[2] * a24
+    t3 = U128 a[3] * a24
+    t4 = U128 a[4] * a24
+    c = local t0 bshr 51
+    h0 = local /instr/castWrap U64 (t0 band U128 MASK51)
+    nt1 = t1 + c
+    c <- nt1 bshr 51
+    h1 = local /instr/castWrap U64 (nt1 band U128 MASK51)
+    nt2 = t2 + c
+    c <- nt2 bshr 51
+    h2 = /instr/castWrap U64 (nt2 band U128 MASK51)
+    nt3 = t3 + c
+    c <- nt3 bshr 51
+    h3 = /instr/castWrap U64 (nt3 band U128 MASK51)
+    nt4 = t4 + c
+    c <- nt4 bshr 51
+    h4 = /instr/castWrap U64 (nt4 band U128 MASK51)
+    h0 <- h0 + /instr/castWrap U64 (c * 19)
+    c2 = h0 bshr 51
+    h0 <- h0 band MASK51
+    h1 <- h1 + c2
+    [h0, h1, h2, h3, h4]
+
+private feToBytes = fun f_in: Fe -> array 32 U8.
+    f = feCarry (feCarry f_in)
+    h0 = local f[0]
+    h1 = local f[1]
+    h2 = local f[2]
+    h3 = local f[3]
+    h4 = local f[4]
+
+    ;; Subtract `p = 2^255 - 19` conditionally in constant time if `h >= p`.
+    q = local (h0 + 19) bshr 51
+    q <- (h1 + q) bshr 51
+    q <- (h2 + q) bshr 51
+    q <- (h3 + q) bshr 51
+    q <- (h4 + q) bshr 51
+
+    h0 <- h0 + 19 * q
+    c = local h0 bshr 51
+    h0 <- h0 band MASK51
+    h1 <- h1 + c
+    c <- h1 bshr 51
+    h1 <- h1 band MASK51
+    h2 <- h2 + c
+    c <- h2 bshr 51
+    h2 <- h2 band MASK51
+    h3 <- h3 + c
+    c <- h3 bshr 51
+    h3 <- h3 band MASK51
+    h4 <- (h4 + c) band MASK51
+
+    out = local [U8 0] ** 32
+    w0 = h0 bor (h1 bshl 51)
+    w1 = (h1 bshr 13) bor (h2 bshl 38)
+    w2 = (h2 bshr 26) bor (h3 bshl 25)
+    w3 = (h3 bshr 39) bor (h4 bshl 12)
+    /bits/writeLeU64 out[..] 0 w0
+    /bits/writeLeU64 out[..] 8 w1
+    /bits/writeLeU64 out[..] 16 w2
+    /bits/writeLeU64 out[..] 24 w3
+    out
+
+private fePow22523 = fun z: Fe -> Fe.
+    t0 = feSq z
+    t1 = feSq (feSq t0)
+    t1b = feMul z t1
+    t0b = feMul t0 t1b
+    t1c = feSq t0b
+    t1d = feMul t1b t1c
+    t0c = local feSq t1d
+    i = local USize 1
+    while i < 5.
+        t0c <- feSq t0c
+        i <- i + 1
+    t1e = feMul t0c t1d
+    t0d = local feSq t1e
+    i <- 1
+    while i < 10.
+        t0d <- feSq t0d
+        i <- i + 1
+    t2 = feMul t0d t1e
+    t0e = local feSq t2
+    i <- 1
+    while i < 20.
+        t0e <- feSq t0e
+        i <- i + 1
+    t0f = local feMul t0e t2
+    i <- 0
+    while i < 10.
+        t0f <- feSq t0f
+        i <- i + 1
+    t1f = feMul t0f t1e
+    t0g = local feSq t1f
+    i <- 1
+    while i < 50.
+        t0g <- feSq t0g
+        i <- i + 1
+    t2b = feMul t0g t1f
+    t0h = local feSq t2b
+    i <- 1
+    while i < 100.
+        t0h <- feSq t0h
+        i <- i + 1
+    t0i = local feMul t0h t2b
+    i <- 0
+    while i < 50.
+        t0i <- feSq t0i
+        i <- i + 1
+    t0j = feMul t0i t1f
+    t0k = feSq (feSq t0j)
+    feMul t0k z
+
+private feInv = fun z: Fe -> Fe.
+    ;; `z^(p-2) = z^(2^255 - 21)` via standard addition chain.
+    t0 = feSq z
+    t1 = feSq (feSq t0)
+    t1b = feMul z t1
+    t0b = feMul t0 t1b
+    t2 = feSq t0b
+    t1c = feMul t1b t2
+    t2b = local feSq t1c
+    i = local USize 1
+    while i < 5.
+        t2b <- feSq t2b
+        i <- i + 1
+    t1d = feMul t2b t1c
+    t2c = local feSq t1d
+    i <- 1
+    while i < 10.
+        t2c <- feSq t2c
+        i <- i + 1
+    t2d = feMul t2c t1d
+    t3 = local feSq t2d
+    i <- 1
+    while i < 20.
+        t3 <- feSq t3
+        i <- i + 1
+    t2e = local feMul t3 t2d
+    i <- 0
+    while i < 10.
+        t2e <- feSq t2e
+        i <- i + 1
+    t1e = feMul t2e t1d
+    t2f = local feSq t1e
+    i <- 1
+    while i < 50.
+        t2f <- feSq t2f
+        i <- i + 1
+    t2g = feMul t2f t1e
+    t3b = local feSq t2g
+    i <- 1
+    while i < 100.
+        t3b <- feSq t3b
+        i <- i + 1
+    t2h = local feMul t3b t2g
+    i <- 0
+    while i < 50.
+        t2h <- feSq t2h
+        i <- i + 1
+    t1f = local feMul t2h t1e
+    i <- 0
+    while i < 5.
+        t1f <- feSq t1f
+        i <- i + 1
+    feMul t1f t0b
+
+private feCswap = fun swap: U64, a: ptr $Ra Fe, b: ptr $Rb Fe -> () with [
+    /mem/ReadWrite Ra
+    /mem/ReadWrite Rb
+].
+    mask = ct/ctMaskFromBitU64 swap
+    i = local USize 0
+    while i < 5.
+        t = mask band (a[i] bxor b[i])
+        a[i] <- a[i] bxor t
+        b[i] <- b[i] bxor t
+        i <- i + 1
+
+;;; RFC 7748 X25519 raw scalar multiplication `scalar * u_coord` (constant-time Montgomery ladder).
+public x25519Raw = fun
+    scalar: ptr $Rs array 32 U8
+    u_coord: ptr $Ru array 32 U8
+-> array 32 U8 with [/mem/Read Rs, /mem/Read Ru].
+    k = local scalar.*
+    k[0] <- k[0] band 248
+    k[31] <- (k[31] band 127) bor 64
+
+    u_bytes = local u_coord.*
+    u_bytes[31] <- u_bytes[31] band 127
+    x1 = feFromBytes u_bytes[..]
+
+    x2 = local feOne ()
+    z2 = local feZero ()
+    x3 = local x1
+    z3 = local feOne ()
+    swap = local U64 0
+
+    t = local I32 254
+    while t >= 0.
+        tu = /instr/castWrap USize t
+        kt = U64 ((k[tu / 8] bshr /instr/castWrap U32 (tu % 8)) band 1)
+        swap <- swap bxor kt
+        feCswap swap @x2 @x3
+        feCswap swap @z2 @z3
+        swap <- kt
+
+        a = feAdd x2 z2
+        aa = feSq a
+        b = feSub x2 z2
+        bb = feSq b
+        e = feSub aa bb
+        c = feAdd x3 z3
+        d = feSub x3 z3
+        da = feMul d a
+        cb = feMul c b
+        x3 <- feSq (feAdd da cb)
+        z3 <- feMul x1 (feSq (feSub da cb))
+        x2 <- feMul aa bb
+        z2 <- feMul e (feAdd aa (feMulA24 e))
+        t <- t - 1
+
+    feCswap swap @x2 @x3
+    feCswap swap @z2 @z3
+    ct/secureZero k[..]
+    feToBytes (feMul x2 (feInv z2))
+
+;;; Derive the 32-byte X25519 public key from a 32-byte private scalar.
+public x25519PublicKey = fun secret: ptr $Rs array 32 U8 -> array 32 U8 with [/mem/Read Rs].
+    base = local [U8 0] ** 32
+    base[0] <- 9
+    x25519Raw secret @base
+
+;;; Compute a validated X25519 Diffie-Hellman shared secret (fails with `'InvalidKeyShare` if all-zero low-order point).
+public x25519 = fun
+    secret: ptr $Rs array 32 U8
+    peer_pub: ptr $Rp array 32 U8
+-> array 32 U8 with [/mem/Read Rs, /mem/Read Rp, /ctrl/Err].
+    out = x25519Raw secret peer_pub
+    zeros = local [U8 0] ** 32
+    when ct/ctEq out[..] zeros[..].
+        /ctrl/fail 'InvalidKeyShare "X25519 shared secret is all-zero (low-order peer public key)"
+    out
+
+;; Ed25519 constants and extended twisted Edwards point arithmetic `(X:Y:Z:T)`.
+private fe_d : Fe = [
+    0x0003_4DCA_1359_78A3
+    0x0001_A828_3B15_6EBD
+    0x0005_E7A2_6001_C029
+    0x0007_39C6_63A0_3CBB
+    0x0005_2036_CEE2_B6FF
+]
+
+private fe_2d : Fe = [
+    0x0006_9B94_26B2_F159
+    0x0003_5050_762A_DD7A
+    0x0003_CF44_C003_8052
+    0x0006_738C_C740_7977
+    0x0002_406D_9DC5_6DFF
+]
+
+private fe_sqrtm1 : Fe = [
+    0x0006_1B27_4A0E_A0B0
+    0x0000_D5A5_FC8F_189D
+    0x0007_EF5E_9CBD_0C60
+    0x0007_8595_A680_4C9E
+    0x0002_B832_4804_FC1D
+]
+
+;; Ed25519 base point `B = (Bx, By)` in 5x51-bit limbs.
+private ed_bx : Fe = [
+    0x0006_2D60_8F25_D51A
+    0x0004_12A4_B4F6_592A
+    0x0007_5B71_71A4_B31D
+    0x0001_FF60_5271_18FE
+    0x0002_1693_6D3C_D6E5
+]
+
+private ed_by : Fe = [
+    0x0006_6666_6666_6658
+    0x0004_CCCC_CCCC_CCCC
+    0x0001_9999_9999_9999
+    0x0003_3333_3333_3333
+    0x0006_6666_6666_6666
+]
+
+private EdPoint = struct {
+    .x: Fe = [U64 0] ** 5
+    .y: Fe = [U64 1, 0, 0, 0, 0]
+    .z: Fe = [U64 1, 0, 0, 0, 0]
+    .t: Fe = [U64 0] ** 5
+}
+
+private edIdentity = fun -> EdPoint. EdPoint{}
+
+private edBase = fun -> EdPoint.
+    EdPoint{ .x = ed_bx, .y = ed_by, .z = feOne (), .t = feMul ed_bx ed_by }
+
+private edAdd = fun p: EdPoint, q: EdPoint -> EdPoint.
+    a = feMul (feSub p.y p.x) (feSub q.y q.x)
+    b = feMul (feAdd p.y p.x) (feAdd q.y q.x)
+    c = feMul (feMul p.t q.t) fe_2d
+    zz = feMul p.z q.z
+    d = feAdd zz zz
+    e = feSub b a
+    f = feSub d c
+    g = feAdd d c
+    h = feAdd b a
+    EdPoint{
+        .x = feMul e f
+        .y = feMul g h
+        .z = feMul f g
+        .t = feMul e h
+    }
+
+private edDouble = fun p: EdPoint -> EdPoint.
+    a = feSq p.x
+    b = feSq p.y
+    c0 = feSq p.z
+    c = feAdd c0 c0
+    h = feAdd a b
+    e = feSub h (feSq (feAdd p.x p.y))
+    g = feSub a b
+    f = feAdd c g
+    EdPoint{
+        .x = feMul e f
+        .y = feMul g h
+        .z = feMul f g
+        .t = feMul e h
+    }
+
+private edScalarMul = fun s: ptr $Rs array 32 U8, base: EdPoint -> EdPoint with [/mem/Read Rs].
+    ;; Constant-time double-and-add (Montgomery/conditional-select over 256 bits).
+    acc = local edIdentity ()
+    cur = local base
+    i = local USize 0
+    while i < 256.
+        bit = U64 ((s[i / 8] bshr /instr/castWrap U32 (i % 8)) band 1)
+        sum = edAdd acc cur
+        m = ct/ctMaskFromBitU64 bit
+        k = local USize 0
+        while k < 5.
+            acc.x[k] <- ct/ctSelectU64 m sum.x[k] acc.x[k]
+            acc.y[k] <- ct/ctSelectU64 m sum.y[k] acc.y[k]
+            acc.z[k] <- ct/ctSelectU64 m sum.z[k] acc.z[k]
+            acc.t[k] <- ct/ctSelectU64 m sum.t[k] acc.t[k]
+            k <- k + 1
+        cur <- edDouble cur
+        i <- i + 1
+    acc
+
+private edEncode = fun p: EdPoint -> array 32 U8.
+    zi = feInv p.z
+    x = feMul p.x zi
+    y = feMul p.y zi
+    out = local feToBytes y
+    xb = feToBytes x
+    out[31] <- out[31] bor ((xb[0] band 1) bshl 7)
+    out
+
+private edDecode = fun enc: str $Re -> opt EdPoint with [/mem/Read Re].
+    when enc.len != 32. return null
+    sign = (enc[31] bshr 7) band 1
+    y_bytes = local [U8 0] ** 32
+    /mem/move y_bytes[..] enc
+    y_bytes[31] <- y_bytes[31] band 0x7F
+    y = feFromBytes y_bytes[..]
+    ;; Reject non-canonical `y >= p`.
+    y_canon = feToBytes y
+    unless ct/ctEq y_canon[..] y_bytes[..]. return null
+
+    y2 = feSq y
+    u = feSub y2 (feOne ())
+    v = feAdd (feMul y2 fe_d) (feOne ())
+    v3 = feMul (feSq v) v
+    v7 = feMul (feSq v3) v
+    x = local feMul (feMul u v3) (fePow22523 (feMul u v7))
+    vx2 = feMul v (feSq x)
+    vx2_b = feToBytes vx2
+    u_b = feToBytes u
+    unless ct/ctEq vx2_b[..] u_b[..].
+        nu_b = feToBytes (feNeg u)
+        unless ct/ctEq vx2_b[..] nu_b[..]. return null
+        x <- feMul x fe_sqrtm1
+
+    xb = feToBytes x
+    ;; Reject `x == 0` with `sign == 1` per RFC 8032 §5.1.3.
+    zeros = local [U8 0] ** 32
+    when sign == 1 and ct/ctEq xb[..] zeros[..]. return null
+    when xb[0] band 1 != sign.
+        x <- feNeg x
+    EdPoint{ .x = x, .y = y, .z = feOne (), .t = feMul x y }
+
+;; Ed25519 group order `L = 2^252 + 27742317777372353535851937790883648493` in 4x64-bit little-endian limbs.
+private ed_l : array 4 U64 = [
+    0x5812_631A_5CF5_D3ED
+    0x14DE_F9DE_A2F7_9CD6
+    0x0000_0000_0000_0000
+    0x1000_0000_0000_0000
+]
+
+private scLessThanL = fun s: str $Rs -> Bool with [/mem/Read Rs].
+    w3 = /bits/readLeU64 s 24
+    when w3 != ed_l[3]. return w3 < ed_l[3]
+    w2 = /bits/readLeU64 s 16
+    when w2 != ed_l[2]. return w2 < ed_l[2]
+    w1 = /bits/readLeU64 s 8
+    when w1 != ed_l[1]. return w1 < ed_l[1]
+    /bits/readLeU64 s 0 < ed_l[0]
+
+;;; Reduce a 64-byte little-endian integer modulo `L` into a 32-byte canonical Ed25519 scalar.
+private scReduce64 = fun inp: str $Ri -> array 32 U8 with [/mem/Read Ri].
+    ;; Simple exact schoolbook reduction bit-by-bit from bit 511 down to 0 (256-bit remainder < L).
+    rem = local [U64 0] ** 4
+    bit = local I32 511
+    while bit >= 0.
+        bu = /instr/castWrap USize bit
+        b = U64 ((inp[bu / 8] bshr /instr/castWrap U32 (bu % 8)) band 1)
+        ;; `rem = (rem << 1) | b`, tracking top overflow bit `ov`.
+        ov = rem[3] bshr 63
+        rem[3] <- (rem[3] bshl 1) bor (rem[2] bshr 63)
+        rem[2] <- (rem[2] bshl 1) bor (rem[1] bshr 63)
+        rem[1] <- (rem[1] bshl 1) bor (rem[0] bshr 63)
+        rem[0] <- (rem[0] bshl 1) bor b
+
+        ;; Subtract `L` if `ov != 0` or `rem >= L`.
+        d0 = /instr/subWrap U64 rem[0] ed_l[0]
+        bw0 : U64 = if rem[0] < ed_l[0]. 1 else 0
+        t1 = /instr/subWrap U64 rem[1] bw0
+        bw1a : U64 = if rem[1] < bw0. 1 else 0
+        d1 = /instr/subWrap U64 t1 ed_l[1]
+        bw1 = bw1a + (if t1 < ed_l[1]. U64 1 else 0)
+        d2 = /instr/subWrap U64 rem[2] bw1
+        bw2 : U64 = if rem[2] < bw1. 1 else 0
+        t3 = /instr/subWrap U64 rem[3] bw2
+        bw3a : U64 = if rem[3] < bw2. 1 else 0
+        d3 = /instr/subWrap U64 t3 ed_l[3]
+        bw3 = bw3a + (if t3 < ed_l[3]. U64 1 else 0)
+
+        ge = ov bor (1 - bw3)
+        m = ct/ctMaskFromBitU64 ge
+        rem[0] <- ct/ctSelectU64 m d0 rem[0]
+        rem[1] <- ct/ctSelectU64 m d1 rem[1]
+        rem[2] <- ct/ctSelectU64 m d2 rem[2]
+        rem[3] <- ct/ctSelectU64 m d3 rem[3]
+        bit <- bit - 1
+
+    out = local [U8 0] ** 32
+    /bits/writeLeU64 out[..] 0 rem[0]
+    /bits/writeLeU64 out[..] 8 rem[1]
+    /bits/writeLeU64 out[..] 16 rem[2]
+    /bits/writeLeU64 out[..] 24 rem[3]
+    out
+
+private scMulAdd = fun a: ptr $Ra array 32 U8, b: ptr $Rb array 32 U8, c: ptr $Rc array 32 U8 -> array 32 U8 with [
+    /mem/Read Ra
+    /mem/Read Rb
+    /mem/Read Rc
+].
+    ;; Compute 64-byte product `a * b + c`, then reduce modulo `L`.
+    al = local [U64 0] ** 4
+    bl = local [U64 0] ** 4
+    cl = local [U64 0] ** 4
+    i = local USize 0
+    while i < 4.
+        al[i] <- /bits/readLeU64 a[..] (i * 8)
+        bl[i] <- /bits/readLeU64 b[..] (i * 8)
+        cl[i] <- /bits/readLeU64 c[..] (i * 8)
+        i <- i + 1
+
+    prod = local [U64 0] ** 8
+    i <- 0
+    while i < 4.
+        carry = local U128 0
+        j = local USize 0
+        while j < 4.
+            v = U128 prod[i + j] + U128 al[i] * U128 bl[j] + carry
+            prod[i + j] <- /instr/castWrap U64 v
+            carry <- v bshr 64
+            j <- j + 1
+        prod[i + 4] <- /instr/castWrap U64 (U128 prod[i + 4] + carry)
+        i <- i + 1
+
+    carry2 = local U128 0
+    k = local USize 0
+    while k < 4.
+        v = U128 prod[k] + U128 cl[k] + carry2
+        prod[k] <- /instr/castWrap U64 v
+        carry2 <- v bshr 64
+        k <- k + 1
+    while k < 8 and carry2 != 0.
+        v = U128 prod[k] + carry2
+        prod[k] <- /instr/castWrap U64 v
+        carry2 <- v bshr 64
+        k <- k + 1
+
+    buf = local [U8 0] ** 64
+    m = local USize 0
+    while m < 8.
+        /bits/writeLeU64 buf[..] (m * 8) prod[m]
+        m <- m + 1
+    scReduce64 buf[..]
+
+;;; Derive the 32-byte Ed25519 public key from a 32-byte private seed (RFC 8032).
+public ed25519PublicKey = fun seed: ptr $Rs array 32 U8 -> array 32 U8 with [/mem/Read Rs].
+    h = local sha/Sha512.hash seed[..]
+    a = local [U8 0] ** 32
+    /mem/move a[..] h[0 ..< 32]
+    a[0] <- a[0] band 248
+    a[31] <- (a[31] band 127) bor 64
+    pub_k = edEncode (edScalarMul @a (edBase ()))
+    ct/secureZero h[..]
+    ct/secureZero a[..]
+    pub_k
+
+;;; Sign `msg` with a 32-byte Ed25519 private `seed`, returning the 64-byte RFC 8032 signature `R || S`.
+public ed25519Sign = fun seed: ptr $Rs array 32 U8, msg: str $Rm -> array 64 U8 with [
+    /mem/Read Rs
+    /mem/Read Rm
+].
+    h = local sha/Sha512.hash seed[..]
+    a = local [U8 0] ** 32
+    /mem/move a[..] h[0 ..< 32]
+    a[0] <- a[0] band 248
+    a[31] <- (a[31] band 127) bor 64
+    pub_k = edEncode (edScalarMul @a (edBase ()))
+
+    hr = local sha/Sha512{}
+    hr.update h[32 ..< 64]
+    hr.update msg
+    r_full = hr.finalize ()
+    r = local scReduce64 r_full[..]
+    r_enc = edEncode (edScalarMul @r (edBase ()))
+
+    hk = local sha/Sha512{}
+    hk.update r_enc[..]
+    hk.update pub_k[..]
+    hk.update msg
+    k_full = hk.finalize ()
+    k = local scReduce64 k_full[..]
+
+    s = scMulAdd @k @a @r
+    sig = local [U8 0] ** 64
+    /mem/move sig[0 ..< 32] r_enc[..]
+    /mem/move sig[32 ..< 64] s[..]
+    ct/secureZero h[..]
+    ct/secureZero a[..]
+    ct/secureZero r[..]
+    sig
+
+;;; Verify an RFC 8032 Ed25519 `sig` (64 bytes) over `msg` against 32-byte `pub_key` (rejects malleable `S >= L`).
+public ed25519Verify = fun pub_key: str $Rp, msg: str $Rm, sig: str $Rs -> Bool with [
+    /mem/Read Rp
+    /mem/Read Rm
+    /mem/Read Rs
+].
+    when pub_key.len != 32 or sig.len != 64. return false
+    unless scLessThanL sig[32 ..< 64]. return false
+    a_pt = edDecode pub_key orelse return false
+    r_pt = edDecode sig[0 ..< 32] orelse return false
+
+    hk = local sha/Sha512{}
+    hk.update sig[0 ..< 32]
+    hk.update pub_key
+    hk.update msg
+    k_full = hk.finalize ()
+    k = local scReduce64 k_full[..]
+    s_arr = local [U8 0] ** 32
+    /mem/move s_arr[..] sig[32 ..< 64]
+
+    lhs = edEncode (edScalarMul @s_arr (edBase ()))
+    rhs = edEncode (edAdd r_pt (edScalarMul @k a_pt))
+    ct/ctEq lhs[..] rhs[..]

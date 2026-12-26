@@ -1,0 +1,371 @@
+;;; Constant-time pure-Tess AES-128 / AES-256 block encryption, constant-time GHASH,
+;;; and NIST SP 800-38D AES-128-GCM / AES-256-GCM AEAD (zero secret-indexed table lookups).
+
+ct = /crypto/ct
+
+private rotl8 = fun x: U8, n: U32 -> U8.
+    (x bshl n) bor (x bshr (8 - n))
+
+;;; Constant-time GF(2^8) multiplication modulo `x^8 + x^4 + x^3 + x + 1` (`0x11B`).
+private gfMul = fun a: U8, b: U8 -> U8.
+    p = local U8 0
+    aa = local a
+    bb = local b
+    i = local USize 0
+    while i < 8.
+        m = /instr/subWrap U8 0 (bb band 1)
+        p <- p bxor (aa band m)
+        hi = /instr/subWrap U8 0 (aa bshr 7)
+        aa <- (aa bshl 1) bxor (0x1B band hi)
+        bb <- bb bshr 1
+        i <- i + 1
+    p
+
+private gfSq = fun a: U8 -> U8. gfMul a a
+
+;;; Branch-free, lookup-table-free AES S-box via `inv(x) = x^254` in GF(2^8) + affine transform.
+private sbox = fun x: U8 -> U8.
+    x2 = gfSq x
+    x3 = gfMul x2 x
+    x6 = gfSq x3
+    x12 = gfSq x6
+    x15 = gfMul x12 x3
+    x30 = gfSq x15
+    x60 = gfSq x30
+    x120 = gfSq x60
+    x240 = gfSq x120
+    x252 = gfMul x240 x12
+    inv = gfMul x252 x2
+    inv bxor rotl8 inv 1 bxor rotl8 inv 2 bxor rotl8 inv 3 bxor rotl8 inv 4 bxor 0x63
+
+private subWord = fun w: U32 -> U32.
+    b0 = U32 (sbox (/instr/castWrap U8 (w bshr 24)))
+    b1 = U32 (sbox (/instr/castWrap U8 (w bshr 16)))
+    b2 = U32 (sbox (/instr/castWrap U8 (w bshr 8)))
+    b3 = U32 (sbox (/instr/castWrap U8 w))
+    (b0 bshl 24) bor (b1 bshl 16) bor (b2 bshl 8) bor b3
+
+private rotWord = fun w: U32 -> U32.
+    (w bshl 8) bor (w bshr 24)
+
+private xtime = fun b: U8 -> U8.
+    hi = /instr/subWrap U8 0 (b bshr 7)
+    (b bshl 1) bxor (0x1B band hi)
+
+private rcon : array 10 U32 = [
+    0x01000000, 0x02000000, 0x04000000, 0x08000000, 0x10000000
+    0x20000000, 0x40000000, 0x80000000, 0x1B000000, 0x36000000
+]
+
+;;; Expanded AES-128 or AES-256 round key schedule (`rounds` is `10` for AES-128, `14` for AES-256).
+public AesKey = newtype struct {
+    .rk: array 60 U32 = [U32 0] ** 60
+    .rounds: USize = 10
+} with
+    ;;; Expand a 16-byte AES-128 key.
+    init128 = fun key: ptr $Rk array 16 U8 -> Self with [/mem/Read Rk].
+        out = local Self{ .rounds = 10 }
+        i = local USize 0
+        while i < 4.
+            out.rk[i] <- /bits/readBeU32 key[..] (i * 4)
+            i <- i + 1
+        while i < 44.
+            tmp = local out.rk[i - 1]
+            when i % 4 == 0.
+                tmp <- subWord (rotWord tmp) bxor rcon[i / 4 - 1]
+            out.rk[i] <- out.rk[i - 4] bxor tmp
+            i <- i + 1
+        out
+
+    ;;; Expand a 32-byte AES-256 key.
+    init256 = fun key: ptr $Rk array 32 U8 -> Self with [/mem/Read Rk].
+        out = local Self{ .rounds = 14 }
+        i = local USize 0
+        while i < 8.
+            out.rk[i] <- /bits/readBeU32 key[..] (i * 4)
+            i <- i + 1
+        while i < 60.
+            tmp = local out.rk[i - 1]
+            if i % 8 == 0.
+                tmp <- subWord (rotWord tmp) bxor rcon[i / 8 - 1]
+            else when i % 8 == 4.
+                tmp <- subWord tmp
+            out.rk[i] <- out.rk[i - 8] bxor tmp
+            i <- i + 1
+        out
+
+    ;;; Encrypt a single 16-byte block in constant time.
+    encryptBlock = fun self: ptr $Rk Self, inp: ptr $Ri array 16 U8 -> array 16 U8 with [
+        /mem/Read Rk
+        /mem/Read Ri
+    ].
+        s = local inp.*
+        ;; Initial AddRoundKey.
+        c = local USize 0
+        while c < 4.
+            w = self.rk[c]
+            s[c * 4] <- s[c * 4] bxor /instr/castWrap U8 (w bshr 24)
+            s[c * 4 + 1] <- s[c * 4 + 1] bxor /instr/castWrap U8 (w bshr 16)
+            s[c * 4 + 2] <- s[c * 4 + 2] bxor /instr/castWrap U8 (w bshr 8)
+            s[c * 4 + 3] <- s[c * 4 + 3] bxor /instr/castWrap U8 w
+            c <- c + 1
+
+        r = local USize 1
+        while r <= self.rounds.
+            ;; SubBytes.
+            bi = local USize 0
+            while bi < 16.
+                s[bi] <- sbox s[bi]
+                bi <- bi + 1
+            ;; ShiftRows.
+            t1 = s[1]
+            s[1] <- s[5]
+            s[5] <- s[9]
+            s[9] <- s[13]
+            s[13] <- t1
+
+            t2 = s[2]
+            t6 = s[6]
+            s[2] <- s[10]
+            s[6] <- s[14]
+            s[10] <- t2
+            s[14] <- t6
+
+            t15 = s[15]
+            s[15] <- s[11]
+            s[11] <- s[7]
+            s[7] <- s[3]
+            s[3] <- t15
+
+            ;; MixColumns (skipped on final round).
+            when r < self.rounds.
+                col = local USize 0
+                while col < 4.
+                    base = col * 4
+                    a0 = s[base]
+                    a1 = s[base + 1]
+                    a2 = s[base + 2]
+                    a3 = s[base + 3]
+                    all = a0 bxor a1 bxor a2 bxor a3
+                    s[base] <- a0 bxor all bxor xtime (a0 bxor a1)
+                    s[base + 1] <- a1 bxor all bxor xtime (a1 bxor a2)
+                    s[base + 2] <- a2 bxor all bxor xtime (a2 bxor a3)
+                    s[base + 3] <- a3 bxor all bxor xtime (a3 bxor a0)
+                    col <- col + 1
+
+            ;; AddRoundKey.
+            rk_base = r * 4
+            col2 = local USize 0
+            while col2 < 4.
+                w = self.rk[rk_base + col2]
+                s[col2 * 4] <- s[col2 * 4] bxor /instr/castWrap U8 (w bshr 24)
+                s[col2 * 4 + 1] <- s[col2 * 4 + 1] bxor /instr/castWrap U8 (w bshr 16)
+                s[col2 * 4 + 2] <- s[col2 * 4 + 2] bxor /instr/castWrap U8 (w bshr 8)
+                s[col2 * 4 + 3] <- s[col2 * 4 + 3] bxor /instr/castWrap U8 w
+                col2 <- col2 + 1
+            r <- r + 1
+        s
+
+;;; Constant-time GF(2^128) multiplication `X * Y` in GCM bit reflection convention (`x^128 + x^7 + x^2 + x + 1`).
+private ghashMul = fun x_hi: U64, x_lo: U64, y_hi: U64, y_lo: U64, out_hi: ptr $Rh U64, out_lo: ptr $Rl U64 -> () with [
+    /mem/Write Rh
+    /mem/Write Rl
+].
+    z_hi = local U64 0
+    z_lo = local U64 0
+    v_hi = local y_hi
+    v_lo = local y_lo
+
+    ;; Process high 64 bits of X (MSB first) then low 64 bits.
+    bit = local USize 0
+    while bit < 128.
+        xb = if bit < 64. (x_hi bshr /instr/castWrap U32 (63 - bit)) band 1 else (x_lo bshr /instr/castWrap U32 (127 - bit)) band 1
+        m = ct/ctMaskFromBitU64 xb
+        z_hi <- z_hi bxor (v_hi band m)
+        z_lo <- z_lo bxor (v_lo band m)
+
+        lsb = v_lo band 1
+        rm = ct/ctMaskFromBitU64 lsb
+        new_lo = (v_lo bshr 1) bor (v_hi bshl 63)
+        new_hi = (v_hi bshr 1) bxor (0xE100_0000_0000_0000 band rm)
+        v_hi <- new_hi
+        v_lo <- new_lo
+        bit <- bit + 1
+    out_hi.* <- z_hi
+    out_lo.* <- z_lo
+
+private Ghash = newtype struct {
+    .h_hi: U64 = 0
+    .h_lo: U64 = 0
+    .y_hi: U64 = 0
+    .y_lo: U64 = 0
+} with
+    init = fun h_bytes: ptr $Rh array 16 U8 -> Self with [/mem/Read Rh].
+        Self{
+            .h_hi = /bits/readBeU64 h_bytes[..] 0
+            .h_lo = /bits/readBeU64 h_bytes[..] 8
+        }
+
+    updateBlock = fun self: ptr $Rs Self, blk: str $Rb -> () with [/mem/ReadWrite Rs, /mem/Read Rb].
+        b_hi = /bits/readBeU64 blk 0
+        b_lo = /bits/readBeU64 blk 8
+        nh = local U64 0
+        nl = local U64 0
+        ghashMul (self.y_hi bxor b_hi) (self.y_lo bxor b_lo) self.h_hi self.h_lo @nh @nl
+        self.y_hi <- nh
+        self.y_lo <- nl
+
+    updatePadded = fun self: ptr $Rs Self, data: str $Rd -> () with [
+        /mem/ReadWrite Rs
+        /mem/Read Rd
+    ].
+        pos = local USize 0
+        while pos + 16 <= data.len.
+            self.updateBlock data[pos ..< pos + 16]
+            pos <- pos + 16
+        when pos < data.len.
+            rem = data.len - pos
+            tmp = local [U8 0] ** 16
+            /mem/move tmp[0 ..< rem] data[pos ..< data.len]
+            self.updateBlock tmp[..]
+
+private gcmCtrXor = fun
+    aes: ptr $Rk AesKey
+    nonce: ptr $Rn array 12 U8
+    src: str $Rs
+    dst: str $Rd
+-> () with [/mem/Read Rk, /mem/Read Rn, /mem/Read Rs, /mem/Write Rd].
+    cb = local [U8 0] ** 16
+    /mem/move cb[0 ..< 12] nonce[..]
+    ctr = local U32 2
+    pos = local USize 0
+    while pos < src.len.
+        /bits/writeBeU32 cb[..] 12 ctr
+        ks = aes.encryptBlock @cb
+        take = /math/min (src.len - pos) 16
+        i = local USize 0
+        while i < take.
+            dst[pos + i] <- src[pos + i] bxor ks[i]
+            i <- i + 1
+        pos <- pos + take
+        ctr <- /instr/addWrap U32 ctr 1
+
+private gcmTag = fun
+    aes: ptr $Rk AesKey
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    ciphertext: str $Rc
+-> array 16 U8 with [/mem/Read Rk, /mem/Read Rn, /mem/Read Ra, /mem/Read Rc].
+    zero_blk = local [U8 0] ** 16
+    h_key = local aes.encryptBlock @zero_blk
+    gh = local Ghash.init @h_key
+    gh.updatePadded aad
+    gh.updatePadded ciphertext
+    lens = local [U8 0] ** 16
+    /bits/writeBeU64 lens[..] 0 (U64 aad.len * 8)
+    /bits/writeBeU64 lens[..] 8 (U64 ciphertext.len * 8)
+    gh.updateBlock lens[..]
+
+    j0 = local [U8 0] ** 16
+    /mem/move j0[0 ..< 12] nonce[..]
+    /bits/writeBeU32 j0[..] 12 1
+    s_blk = aes.encryptBlock @j0
+
+    tag = local [U8 0] ** 16
+    /bits/writeBeU64 tag[..] 0 (gh.y_hi bxor /bits/readBeU64 s_blk[..] 0)
+    /bits/writeBeU64 tag[..] 8 (gh.y_lo bxor /bits/readBeU64 s_blk[..] 8)
+    tag
+
+;;; Encrypt `plaintext` into `dst` with AES-128-GCM (12-byte `nonce`) and return the 16-byte tag.
+public aes128GcmSeal = fun
+    key: ptr $Rk array 16 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    plaintext: str $Rp
+    dst: str $Rd
+-> array 16 U8 with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rp
+    /mem/ReadWrite Rd
+    /ctrl/Err
+].
+    when plaintext.len != dst.len.
+        /ctrl/fail 'InvalidLength "AES-128-GCM plaintext and destination lengths must match"
+    aes = local AesKey.init128 key
+    gcmCtrXor @aes nonce plaintext dst
+    gcmTag @aes nonce aad dst
+
+;;; Verify `tag` in constant time and decrypt `ciphertext` into `dst` with AES-128-GCM.
+public aes128GcmOpen = fun
+    key: ptr $Rk array 16 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    ciphertext: str $Rc
+    tag: ptr $Rt array 16 U8
+    dst: str $Rd
+-> () with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rc
+    /mem/Read Rt
+    /mem/Write Rd
+    /ctrl/Err
+].
+    when ciphertext.len != dst.len.
+        /ctrl/fail 'InvalidLength "AES-128-GCM ciphertext and destination lengths must match"
+    aes = local AesKey.init128 key
+    expected = gcmTag @aes nonce aad ciphertext
+    unless ct/ctEq expected[..] tag[..].
+        ct/secureZero dst
+        /ctrl/fail 'AuthFailed "AES-128-GCM authentication tag mismatch"
+    gcmCtrXor @aes nonce ciphertext dst
+
+;;; Encrypt `plaintext` into `dst` with AES-256-GCM (12-byte `nonce`) and return the 16-byte tag.
+public aes256GcmSeal = fun
+    key: ptr $Rk array 32 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    plaintext: str $Rp
+    dst: str $Rd
+-> array 16 U8 with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rp
+    /mem/ReadWrite Rd
+    /ctrl/Err
+].
+    when plaintext.len != dst.len.
+        /ctrl/fail 'InvalidLength "AES-256-GCM plaintext and destination lengths must match"
+    aes = local AesKey.init256 key
+    gcmCtrXor @aes nonce plaintext dst
+    gcmTag @aes nonce aad dst
+
+;;; Verify `tag` in constant time and decrypt `ciphertext` into `dst` with AES-256-GCM.
+public aes256GcmOpen = fun
+    key: ptr $Rk array 32 U8
+    nonce: ptr $Rn array 12 U8
+    aad: str $Ra
+    ciphertext: str $Rc
+    tag: ptr $Rt array 16 U8
+    dst: str $Rd
+-> () with [
+    /mem/Read Rk
+    /mem/Read Rn
+    /mem/Read Ra
+    /mem/Read Rc
+    /mem/Read Rt
+    /mem/Write Rd
+    /ctrl/Err
+].
+    when ciphertext.len != dst.len.
+        /ctrl/fail 'InvalidLength "AES-256-GCM ciphertext and destination lengths must match"
+    aes = local AesKey.init256 key
+    expected = gcmTag @aes nonce aad ciphertext
+    unless ct/ctEq expected[..] tag[..].
+        ct/secureZero dst
+        /ctrl/fail 'AuthFailed "AES-256-GCM authentication tag mismatch"
+    gcmCtrXor @aes nonce ciphertext dst

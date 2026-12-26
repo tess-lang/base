@@ -1,0 +1,636 @@
+;;; IPv4, IPv6, CIDR network, and socket address types, parsers, formatters, and classification helpers.
+
+;;; Target-invariant 28-byte socket address wire layout shared with `tess_rt/net_*`.
+public RawSockAddr = struct {
+    ;;; Address family (`4` for IPv4, `6` for IPv6, `0` for unspecified).
+    .family: U8 = 0
+    ;;; Padding byte reserved for alignment.
+    .pad: U8 = 0
+    ;;; Transport port number in host byte order.
+    .port: U16 = 0
+    ;;; Address octets (first 4 bytes for IPv4, all 16 bytes for IPv6).
+    .addr: array 16 U8 = [U8 0] ** 16
+    ;;; IPv6 interface scope identifier.
+    .scope_id: U32 = 0
+    ;;; IPv6 flow label in host byte order.
+    .flowinfo: U32 = 0
+}
+
+;;; 32-bit IPv4 address stored in network byte order (`a.b.c.d`).
+public IpV4 = newtype struct {
+    ;;; Four network-order octets.
+    .octets: array 4 U8 = [0, 0, 0, 0]
+} with
+    ;;; Construct an IPv4 address from four octets.
+    init = fun a: U8, b: U8, c: U8, d: U8 -> Self.
+        Self{ .octets = [a, b, c, d] }
+
+    ;;; Loopback IPv4 address (`127.0.0.1`).
+    localhost = Self{ .octets = [127, 0, 0, 1] }
+
+    ;;; Unspecified IPv4 address (`0.0.0.0`).
+    unspecified = Self{ .octets = [0, 0, 0, 0] }
+
+    ;;; Limited broadcast IPv4 address (`255.255.255.255`).
+    broadcast = Self{ .octets = [255, 255, 255, 255] }
+
+    ;;; Convert to a big-endian 32-bit integer value.
+    toU32 = fun self: Self -> U32.
+        (U32 self.octets[0] bshl 24)
+            bor (U32 self.octets[1] bshl 16)
+            bor (U32 self.octets[2] bshl 8)
+            bor U32 self.octets[3]
+
+    ;;; Construct from a big-endian 32-bit integer value.
+    fromU32 = fun v: U32 -> Self.
+        Self{
+            .octets = [
+                /instr/castWrap U8 (v bshr 24)
+                /instr/castWrap U8 (v bshr 16)
+                /instr/castWrap U8 (v bshr 8)
+                /instr/castWrap U8 v
+            ]
+        }
+
+    ;;; Return `true` if this address is in `127.0.0.0/8`.
+    isLoopback = fun self: Self -> Bool. self.octets[0] == 127
+
+    ;;; Return `true` if this address is `0.0.0.0` (or in `0.0.0.0/8`).
+    isUnspecified = fun self: Self -> Bool. self.octets[0] == 0
+
+    ;;; Return `true` if this address is `255.255.255.255`.
+    isBroadcast = fun self: Self -> Bool.
+        self.octets[0] == 255 and self.octets[1] == 255 and self.octets[2] == 255 and self.octets[3] == 255
+
+    ;;; Return `true` if this address is in RFC 1918 private ranges (`10/8`, `172.16/12`, `192.168/16`).
+    isPrivate = fun self: Self -> Bool.
+        a = self.octets[0]
+        b = self.octets[1]
+        a == 10 or (a == 172 and b >= 16 and b <= 31) or (a == 192 and b == 168)
+
+    ;;; Return `true` if this address is in `169.254.0.0/16` (link-local / cloud metadata).
+    isLinkLocal = fun self: Self -> Bool.
+        self.octets[0] == 169 and self.octets[1] == 254
+
+    ;;; Return `true` if this address is in `100.64.0.0/10` (RFC 6598 CGNAT).
+    isCgnat = fun self: Self -> Bool.
+        self.octets[0] == 100 and self.octets[1] band 0xC0 == 64
+
+    ;;; Return `true` if this address is in `224.0.0.0/4` (multicast).
+    isMulticast = fun self: Self -> Bool.
+        self.octets[0] band 0xF0 == 224
+
+    ;;; Return `true` if this address is globally routable unicast (safe against SSRF to internal networks).
+    isGlobalUnicast = fun self: Self -> Bool.
+        a = self.octets[0]
+        b = self.octets[1]
+        c = self.octets[2]
+        not self.isUnspecified ()
+            and not self.isLoopback ()
+            and not self.isPrivate ()
+            and not self.isLinkLocal ()
+            and not self.isCgnat ()
+            and not self.isMulticast ()
+            and not self.isBroadcast ()
+            and a < 240
+            and not (a == 192 and b == 0 and c == 0)
+            and not (a == 192 and b == 0 and c == 2)
+            and not (a == 198 and (b == 18 or b == 19))
+            and not (a == 198 and b == 51 and c == 100)
+            and not (a == 203 and b == 0 and c == 113)
+
+    ;;; Parse a strict dotted-quad IPv4 literal (rejecting leading zeros and trailing bytes).
+    parse = fun s: str $R -> opt Self with [/mem/Read R].
+        when s.len < 7 or s.len > 15. return null
+        oct = local [U8 0] ** 4
+        part = local USize 0
+        pos = local USize 0
+        while part < 4.
+            when pos >= s.len. return null
+            start : USize = pos
+            val_u = local U32 0
+            while pos < s.len and s[pos] >= '0' and s[pos] <= '9'.
+                d = U32 (s[pos] - '0')
+                val_u <- val_u * 10 + d
+                when val_u > 255. return null
+                pos <- pos + 1
+            digits = pos - start
+            when digits == 0 or digits > 3. return null
+            ;; Reject leading zeros (e.g. `01` or `00`) to prevent octal ambiguity.
+            when digits > 1 and s[start] == '0'. return null
+            oct[part] <- /instr/castWrap U8 val_u
+            when part < 3.
+                when pos >= s.len or s[pos] != '.'. return null
+                pos <- pos + 1
+            part <- part + 1
+        when pos != s.len. return null
+        Self{ .octets = oct }
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.toU32 () == b.toU32 ()
+
+    instance /hash/Hash Self.
+        hash = fun self. /hash/fnvMixU32 /hash/fnv_offset (self.toU32 ())
+
+    instance /io/Format Self.
+        format = fun self.
+            /io/writeUInt 'Fmt (U64 self.octets[0])
+            /io/writeByte 'Fmt '.'
+            /io/writeUInt 'Fmt (U64 self.octets[1])
+            /io/writeByte 'Fmt '.'
+            /io/writeUInt 'Fmt (U64 self.octets[2])
+            /io/writeByte 'Fmt '.'
+            /io/writeUInt 'Fmt (U64 self.octets[3])
+
+private parseHexDigit = fun b: U8 -> opt U16.
+    if b >= '0' and b <= '9'. U16 (b - '0')
+    else if b >= 'a' and b <= 'f'. U16 (10 + b - 'a')
+    else if b >= 'A' and b <= 'F'. U16 (10 + b - 'A')
+    else null
+
+;;; 128-bit IPv6 address stored in network byte order.
+public IpV6 = newtype struct {
+    ;;; Sixteen network-order octets.
+    .octets: array 16 U8 = [U8 0] ** 16
+} with
+    ;;; Loopback IPv6 address (`::1`).
+    localhost = Self{ .octets = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] }
+
+    ;;; Unspecified IPv6 address (`::`).
+    unspecified = Self{}
+
+    ;;; Construct an IPv6 address from eight 16-bit big-endian segments.
+    fromSegments = fun segs: array 8 U16 -> Self.
+        o = local [U8 0] ** 16
+        i = local USize 0
+        while i < 8.
+            o[i * 2] <- /instr/castWrap U8 (segs[i] bshr 8)
+            o[i * 2 + 1] <- /instr/castWrap U8 segs[i]
+            i <- i + 1
+        Self{ .octets = o }
+
+    ;;; Extract the eight 16-bit big-endian segments.
+    segments = fun self: Self -> array 8 U16.
+        segs = local [U16 0] ** 8
+        i = local USize 0
+        while i < 8.
+            segs[i] <- (U16 self.octets[i * 2] bshl 8) bor U16 self.octets[i * 2 + 1]
+            i <- i + 1
+        segs
+
+    ;;; Return `true` if this address is `::1`.
+    isLoopback = fun self: Self -> Bool.
+        i = local USize 0
+        while i < 15.
+            when self.octets[i] != 0. return false
+            i <- i + 1
+        self.octets[15] == 1
+
+    ;;; Return `true` if this address is `::`.
+    isUnspecified = fun self: Self -> Bool.
+        i = local USize 0
+        while i < 16.
+            when self.octets[i] != 0. return false
+            i <- i + 1
+        true
+
+    ;;; Return `true` if this address is in `ff00::/8` (multicast).
+    isMulticast = fun self: Self -> Bool. self.octets[0] == 0xFF
+
+    ;;; Return `true` if this address is in `fc00::/7` (unique local).
+    isUniqueLocal = fun self: Self -> Bool. self.octets[0] band 0xFE == 0xFC
+
+    ;;; Return `true` if this address is in `fe80::/10` (link-local).
+    isLinkLocal = fun self: Self -> Bool.
+        self.octets[0] == 0xFE and self.octets[1] band 0xC0 == 0x80
+
+    ;;; If this address is IPv4-mapped (`::ffff:a.b.c.d`), return the embedded `IpV4`.
+    toIpv4Mapped = fun self: Self -> opt IpV4.
+        i = local USize 0
+        while i < 10.
+            when self.octets[i] != 0. return null
+            i <- i + 1
+        when self.octets[10] != 0xFF or self.octets[11] != 0xFF. return null
+        IpV4.init self.octets[12] self.octets[13] self.octets[14] self.octets[15]
+
+    ;;; Return `true` if this address is private (ULA or private IPv4-mapped).
+    isPrivate = fun self: Self -> Bool.
+        when self.toIpv4Mapped () is val v4. return v4.isPrivate ()
+        self.isUniqueLocal ()
+
+    ;;; Return `true` if this address is globally routable unicast (safe against SSRF).
+    isGlobalUnicast = fun self: Self -> Bool.
+        when self.toIpv4Mapped () is val v4. return v4.isGlobalUnicast ()
+        when self.isUnspecified () or self.isLoopback () or self.isMulticast (). return false
+        when self.isUniqueLocal () or self.isLinkLocal (). return false
+        ;; Documentation range `2001:db8::/32`.
+        when
+            self.octets[0] == 0x20
+            self.octets[1] == 0x01
+            self.octets[2] == 0x0D
+            self.octets[3] == 0xB8
+        .
+            return false
+        ;; Global unicast prefix `2000::/3`.
+        self.octets[0] band 0xE0 == 0x20
+
+    ;;; Parse an RFC 4291 / 5952 IPv6 address literal (supporting `::` compression and trailing IPv4).
+    parse = fun s: str $R -> opt Self with [/mem/Read R].
+        when s.len < 2 or s.len > 45. return null
+        head = local [U16 0] ** 8
+        tail = local [U16 0] ** 8
+        head_n = local USize 0
+        tail_n = local USize 0
+        has_compress = local false
+        pos = local USize 0
+
+        when s[0] == ':'.
+            when s.len < 2 or s[1] != ':'. return null
+            has_compress <- true
+            pos <- 2
+            when pos == s.len. return unspecified
+
+        while pos < s.len.
+            ;; Check for embedded trailing IPv4 literal (e.g. `::ffff:127.0.0.1`).
+            has_dot = local false
+            scan = local pos
+            while scan < s.len and s[scan] != ':'.
+                when s[scan] == '.'. has_dot <- true
+                scan <- scan + 1
+            when has_dot.
+                v4 = IpV4.parse s[pos ..< s.len] orelse return null
+                hi = (U16 v4.octets[0] bshl 8) bor U16 v4.octets[1]
+                lo = (U16 v4.octets[2] bshl 8) bor U16 v4.octets[3]
+                if has_compress.
+                    when tail_n + 2 > 8. return null
+                    tail[tail_n] <- hi
+                    tail[tail_n + 1] <- lo
+                    tail_n <- tail_n + 2
+                else
+                    when head_n + 2 > 8. return null
+                    head[head_n] <- hi
+                    head[head_n + 1] <- lo
+                    head_n <- head_n + 2
+                pos <- s.len
+                break
+
+            ;; Parse 1..4 hex digits.
+            start : USize = pos
+            seg = local U16 0
+            while pos < s.len.
+                d = parseHexDigit s[pos] orelse break
+                seg <- (seg bshl 4) bor d
+                pos <- pos + 1
+                when pos - start > 4. return null
+            when pos == start. return null
+            if has_compress.
+                when tail_n >= 8. return null
+                tail[tail_n] <- seg
+                tail_n <- tail_n + 1
+            else
+                when head_n >= 8. return null
+                head[head_n] <- seg
+                head_n <- head_n + 1
+
+            when pos == s.len. break
+            when s[pos] != ':'. return null
+            pos <- pos + 1
+            when pos == s.len. return null
+            when s[pos] == ':'.
+                when has_compress. return null
+                has_compress <- true
+                pos <- pos + 1
+                when pos == s.len. break
+
+        segs = local [U16 0] ** 8
+        if has_compress.
+            when head_n + tail_n >= 8. return null
+            i = local USize 0
+            while i < head_n.
+                segs[i] <- head[i]
+                i <- i + 1
+            j = local USize 0
+            while j < tail_n.
+                segs[8 - tail_n + j] <- tail[j]
+                j <- j + 1
+        else
+            when head_n != 8. return null
+            i = local USize 0
+            while i < 8.
+                segs[i] <- head[i]
+                i <- i + 1
+        fromSegments segs
+
+    instance /ops/Eq Self.
+        eq = fun a, b.
+            i = local USize 0
+            while i < 16.
+                when a.octets[i] != b.octets[i]. return false
+                i <- i + 1
+            true
+
+    instance /hash/Hash Self.
+        hash = fun self.
+            h = local /hash/fnv_offset
+            i = local USize 0
+            while i < 16.
+                h <- /hash/fnvMixByte h self.octets[i]
+                i <- i + 1
+            h
+
+    instance /io/Format Self.
+        format = fun self.
+            when self.toIpv4Mapped () is val v4.
+                /io/write 'Fmt "::ffff:"
+                (/io/Format IpV4).format v4
+                return
+            segs = self.segments ()
+            ;; Find longest run of >= 2 consecutive zero segments (RFC 5952).
+            best_start = local USize 8
+            best_len = local USize 0
+            cur_start = local USize 0
+            cur_len = local USize 0
+            i = local USize 0
+            while i < 8.
+                if segs[i] == 0.
+                    when cur_len == 0. cur_start <- i
+                    cur_len <- cur_len + 1
+                    when cur_len > best_len and cur_len >= 2.
+                        best_start <- cur_start
+                        best_len <- cur_len
+                else
+                    cur_len <- 0
+                i <- i + 1
+
+            idx = local USize 0
+            while idx < 8.
+                if idx == best_start and best_len >= 2.
+                    /io/write 'Fmt "::"
+                    idx <- idx + best_len
+                else
+                    when idx > 0 and not (idx == best_start + best_len and best_len >= 2).
+                        /io/writeByte 'Fmt ':'
+                    /io/writeHex 'Fmt (U64 segs[idx])
+                    idx <- idx + 1
+
+;;; Version-agnostic IP address (`IpV4` or `IpV6`).
+public IpAddr = newtype union [/attr/tagged] {
+    ;;; IPv4 address variant.
+    .v4: IpV4
+    ;;; IPv6 address variant.
+    .v6: IpV6
+} with
+    ;;; Parse either an IPv4 or IPv6 address literal.
+    parse = fun s: str $R -> opt Self with [/mem/Read R].
+        when IpV4.parse s is val v4. return .v4 v4
+        when IpV6.parse s is val v6. return .v6 v6
+        null
+
+    ;;; Return `true` if this address is IPv4.
+    isV4 = fun self: Self -> Bool. self is .v4 _
+
+    ;;; Return `true` if this address is IPv6.
+    isV6 = fun self: Self -> Bool. self is .v6 _
+
+    ;;; Return `true` if this address is loopback (`127.0.0.0/8` or `::1`).
+    isLoopback = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isLoopback ()
+            .v6 a => a.isLoopback ()
+
+    ;;; Return `true` if this address is private (RFC 1918 / RFC 4193).
+    isPrivate = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isPrivate ()
+            .v6 a => a.isPrivate ()
+
+    ;;; Return `true` if this address is link-local (`169.254.0.0/16` or `fe80::/10`).
+    isLinkLocal = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isLinkLocal ()
+            .v6 a => a.isLinkLocal ()
+
+    ;;; Return `true` if this address is unspecified (`0.0.0.0` or `::`).
+    isUnspecified = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isUnspecified ()
+            .v6 a => a.isUnspecified ()
+
+    ;;; Return `true` if this address is multicast.
+    isMulticast = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isMulticast ()
+            .v6 a => a.isMulticast ()
+
+    ;;; Return `true` if this address is globally routable unicast (safe against SSRF).
+    isGlobalUnicast = fun self: Self -> Bool.
+        match self.
+            .v4 a => a.isGlobalUnicast ()
+            .v6 a => a.isGlobalUnicast ()
+
+    instance /ops/Eq Self.
+        eq = fun a, b.
+            match a.
+                .v4 x => match b.
+                    .v4 y => x == y
+                    .v6 _ => false
+                .v6 x => match b.
+                    .v4 _ => false
+                    .v6 y => x == y
+
+    instance /hash/Hash Self.
+        hash = fun self.
+            match self.
+                .v4 x => /hash/fnvMixByte ((/hash/Hash IpV4).hash x) 4
+                .v6 x => /hash/fnvMixByte ((/hash/Hash IpV6).hash x) 6
+
+    instance /io/Format Self.
+        format = fun self.
+            match self.
+                .v4 x => (/io/Format IpV4).format x
+                .v6 x => (/io/Format IpV6).format x
+
+private parsePort = fun s: str $R -> opt U16 with [/mem/Read R].
+    when s.len == 0 or s.len > 5. return null
+    v = local U32 0
+    i = local USize 0
+    while i < s.len.
+        c = s[i]
+        when c < '0' or c > '9'. return null
+        v <- v * 10 + U32 (c - '0')
+        when v > 65535. return null
+        i <- i + 1
+    /instr/castWrap U16 v
+
+;;; IP socket endpoint combining an `IpAddr`, TCP/UDP `port`, and optional IPv6 `scope_id`.
+public SocketAddr = newtype struct {
+    ;;; IP address component.
+    .ip: IpAddr = .v4 IpV4.unspecified
+    ;;; Port number (`0` requests an ephemeral OS-assigned port on `bind`).
+    .port: U16 = 0
+    ;;; IPv6 interface scope identifier (`0` for IPv4 or global IPv6).
+    .scope_id: U32 = 0
+} with
+    ;;; Construct an IPv4 socket address.
+    v4 = fun a: U8, b: U8, c: U8, d: U8, port: U16 -> Self.
+        Self{ .ip = .v4 (IpV4.init a b c d), .port = port }
+
+    ;;; Construct an IPv6 socket address.
+    v6 = fun ip: IpV6, port: U16, scope_id: U32 = 0 -> Self.
+        Self{ .ip = .v6 ip, .port = port, .scope_id = scope_id }
+
+    ;;; Construct `127.0.0.1:port`.
+    localhostV4 = fun port: U16 -> Self.
+        Self{ .ip = .v4 IpV4.localhost, .port = port }
+
+    ;;; Construct `[::1]:port`.
+    localhostV6 = fun port: U16 -> Self.
+        Self{ .ip = .v6 IpV6.localhost, .port = port }
+
+    ;;; Parse `a.b.c.d:port` or `[ipv6]:port`.
+    parse = fun s: str $R -> opt Self with [/mem/Read R].
+        when s.len < 3. return null
+        if s[0] == '['.
+            close = local USize 0
+            found = local false
+            i = local USize 1
+            while i < s.len.
+                when s[i] == ']'.
+                    close <- i
+                    found <- true
+                    break
+                i <- i + 1
+            when not found or close + 2 > s.len or s[close + 1] != ':'. return null
+            ip6 = IpV6.parse s[1 ..< close] orelse return null
+            port = parsePort s[close + 2 ..< s.len] orelse return null
+            Self{ .ip = .v6 ip6, .port = port }
+        else
+            colon = local USize 0
+            found = local false
+            i = local USize 0
+            while i < s.len.
+                when s[i] == ':'.
+                    colon <- i
+                    found <- true
+                    break
+                i <- i + 1
+            unless found. return null
+            ip4 = IpV4.parse s[0 ..< colon] orelse return null
+            port = parsePort s[colon + 1 ..< s.len] orelse return null
+            Self{ .ip = .v4 ip4, .port = port }
+
+    ;;; Encode this socket address into the target-invariant 28-byte runtime `RawSockAddr`.
+    toRaw = fun self: Self -> RawSockAddr.
+        out = local RawSockAddr{ .port = self.port, .scope_id = self.scope_id }
+        match self.ip.
+            .v4 a => do
+                out.family <- 4
+                out.addr[0] <- a.octets[0]
+                out.addr[1] <- a.octets[1]
+                out.addr[2] <- a.octets[2]
+                out.addr[3] <- a.octets[3]
+            .v6 a => do
+                out.family <- 6
+                i = local USize 0
+                while i < 16.
+                    out.addr[i] <- a.octets[i]
+                    i <- i + 1
+        out
+
+    ;;; Decode a runtime `RawSockAddr` into a `SocketAddr`.
+    fromRaw = fun raw: RawSockAddr -> opt Self.
+        if raw.family == 4.
+            Self{
+                .ip = .v4 (IpV4.init raw.addr[0] raw.addr[1] raw.addr[2] raw.addr[3])
+                .port = raw.port
+            }
+        else if raw.family == 6.
+            Self{
+                .ip = .v6 IpV6{ .octets = raw.addr }
+                .port = raw.port
+                .scope_id = raw.scope_id
+            }
+        else
+            null
+
+    instance /ops/Eq Self.
+        eq = fun a, b. a.ip == b.ip and a.port == b.port and a.scope_id == b.scope_id
+
+    instance /hash/Hash Self.
+        hash = fun self.
+            h0 = (/hash/Hash IpAddr).hash self.ip
+            h1 = /hash/fnvMixU32 h0 (U32 self.port)
+            /hash/fnvMixU32 h1 self.scope_id
+
+    instance /io/Format Self.
+        format = fun self.
+            match self.ip.
+                .v4 a => do
+                    (/io/Format IpV4).format a
+                    /io/writeByte 'Fmt ':'
+                    /io/writeUInt 'Fmt (U64 self.port)
+                .v6 a => do
+                    /io/writeByte 'Fmt '['
+                    (/io/Format IpV6).format a
+                    /io/write 'Fmt "]:"
+                    /io/writeUInt 'Fmt (U64 self.port)
+
+;;; CIDR IP network range (`addr/prefix_len`) for allowlist and SSRF filtering.
+public IpNet = newtype struct {
+    ;;; Base network address.
+    .addr: IpAddr
+    ;;; Prefix length in bits (`0..=32` for IPv4, `0..=128` for IPv6).
+    .prefix_len: U8
+} with
+    ;;; Parse a CIDR prefix string (e.g. `10.0.0.0/8` or `fe80::/10`).
+    parse = fun s: str $R -> opt Self with [/mem/Read R].
+        slash = local USize 0
+        found = local false
+        i = local USize 0
+        while i < s.len.
+            when s[i] == '/'.
+                slash <- i
+                found <- true
+                break
+            i <- i + 1
+        unless found. return null
+        ip = IpAddr.parse s[0 ..< slash] orelse return null
+        pstr = s[slash + 1 ..< s.len]
+        when pstr.len == 0 or pstr.len > 3. return null
+        pv = local U32 0
+        j = local USize 0
+        while j < pstr.len.
+            c = pstr[j]
+            when c < '0' or c > '9'. return null
+            pv <- pv * 10 + U32 (c - '0')
+            j <- j + 1
+        max_bits : U32 = if ip.isV4 (). 32 else 128
+        when pv > max_bits. return null
+        Self{ .addr = ip, .prefix_len = /instr/castWrap U8 pv }
+
+    ;;; Return `true` if `ip` belongs to this CIDR range.
+    contains = fun self: Self, ip: IpAddr -> Bool.
+        match self.addr.
+            .v4 net4 => match ip.
+                .v4 tgt4 => do
+                    when self.prefix_len == 0. return true
+                    when self.prefix_len >= 32. return net4 == tgt4
+                    shift = U32 (32 - self.prefix_len)
+                    mask = (U32 0xFFFF_FFFF) bshl shift
+                    net4.toU32 () band mask == tgt4.toU32 () band mask
+                .v6 _ => false
+            .v6 net6 => match ip.
+                .v4 _ => false
+                .v6 tgt6 => do
+                    rem = local self.prefix_len
+                    i = local USize 0
+                    while i < 16 and rem > 0.
+                        if rem >= 8.
+                            when net6.octets[i] != tgt6.octets[i]. return false
+                            rem <- rem - 8
+                        else
+                            mask : U8 = /instr/castWrap U8 (U32 0xFF bshl U32 (8 - rem))
+                            when net6.octets[i] band mask != tgt6.octets[i] band mask. return false
+                            rem <- 0
+                        i <- i + 1
+                    true

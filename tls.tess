@@ -1,0 +1,592 @@
+;;; Freestanding pure-Tess RFC 8446 TLS 1.3 client & server, ASN.1 DER, and X.509 v3 verifier (`/tls/*`).
+
+public der = /tls/der
+public x509 = /tls/x509
+public record = /tls/record
+public handshake = /tls/handshake
+
+public DerElem = /tls/der/DerElem
+public DerReader = /tls/der/DerReader
+public PublicKey = /tls/x509/PublicKey
+public CertSigAlg = /tls/x509/CertSigAlg
+public Certificate = /tls/x509/Certificate
+public TrustStore = /tls/x509/TrustStore
+public PrivateKey = /tls/x509/PrivateKey
+public parseCertificate = /tls/x509/parseCertificate
+public parsePrivateKeyDer = /tls/x509/parsePrivateKeyDer
+public CipherSuite = /tls/record/CipherSuite
+
+crypto = /crypto
+net = /net
+
+;;; Configuration for initiating a TLS 1.3 client connection.
+public ClientConfig = fun Rp: Region, Rt: Region, Rn: Region -> Type.
+    struct {
+        ;;; Target DNS hostname or IP address for SNI and SAN verification.
+        .server_name: str Rn
+        ;;; Optional ALPN protocol identifier (e.g. `"http/1.1"`).
+        .alpn: str 'Constant = ""
+        ;;; Trusted root CA certificate store (`null` disables verification only if `.insecure_skip_verify = true`).
+        .trust_store: opt ptr Rp (TrustStore Rt) = null
+        ;;; Explicit opt-in to skip X.509 certificate verification (testing/dev only).
+        .insecure_skip_verify: Bool = false
+    }
+
+;;; Configuration for accepting TLS 1.3 connections as a server.
+public ServerConfig = fun Rc: Region, Rd: Region -> Type.
+    struct {
+        ;;; Server DER certificate chain (`[0]` is leaf certificate).
+        .certs_der: ptr Rc slice str Rd
+        ;;; Server private key matching `certs_der[0]` (`Ed25519` or `P-256`).
+        .private_key: PrivateKey
+    }
+
+;;; Encrypted RFC 8446 TLS 1.3 stream wrapping a `/net/TcpStream R`.
+public TlsStream = fun R: Region -> Type.
+    newtype struct {
+        .tcp: net/TcpStream R
+        .suite: CipherSuite = .aes_128_gcm_sha256
+        .tx: record/TrafficCipher = record/TrafficCipher.inactive
+        .rx: record/TrafficCipher = record/TrafficCipher.inactive
+        .hs_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .hs_pos: USize = 0
+        .app_buf: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        .app_pos: USize = 0
+        .eof: Bool = false
+        .closed: Bool = false
+    } with
+        ;;; Return the negotiated TLS 1.3 cipher suite.
+        cipherSuite = fun self: ptr $Rs Self -> CipherSuite with [/mem/Read Rs]. self.suite
+
+        private sendRecord = fun self: ptr $Rs Self, inner_type: U8, payload: str $Rp -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            rec_buf = /mem/alloc R U8 (5 + payload.len + 17)
+            defer /mem/free rec_buf
+            n = self.tx.sealRecord inner_type payload rec_buf
+            self.tcp.writeAll rec_buf[0 ..< n]
+
+        private sendHandshake = fun self: ptr $Rs Self, msg: str $Rm -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rm
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < msg.len.
+                take = /math/min (msg.len - pos) record/MAX_PLAINTEXT_LEN
+                self.sendRecord record/CT_HANDSHAKE msg[pos ..< pos + take]
+                pos <- pos + take
+
+        private readNextRecord = fun self: ptr $Rs Self, out_type: ptr $Rt U8 -> /mem/ArrayList R U8 with [
+            /mem/ReadWrite Rs
+            /mem/Write Rt
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            hdr = /mem/alloc R U8 5
+            defer /mem/free hdr
+            loop do
+                unless self.tcp.readExact hdr.
+                    out_type.* <- 0
+                    return (/mem/ArrayList R U8).empty
+                rtype = hdr[0]
+                rlen = USize (/bits/readBeU16 hdr 3)
+                when rlen > record/MAX_CIPHERTEXT_LEN.
+                    /ctrl/fail 'TlsRecordOverflow "TLS record exceeds maximum ciphertext length"
+                buf = /mem/alloc R U8 (if rlen == 0. USize 1 else rlen)
+                defer /mem/free buf
+                when rlen > 0.
+                    unless self.tcp.readExact buf[0 ..< rlen].
+                        /ctrl/fail 'TlsUnexpectedEof "truncated TLS record payload"
+                ;; Ignore legacy middlebox ChangeCipherSpec records (RFC 8446 §5).
+                when rtype == record/CT_CHANGE_CIPHER_SPEC. continue
+
+                unless self.rx.active.
+                    when rtype == record/CT_ALERT and rlen >= 2.
+                        when buf[1] == 0.
+                            self.eof <- true
+                            out_type.* <- 0
+                            return (/mem/ArrayList R U8).empty
+                        /ctrl/fail 'TlsAlert "received plaintext TLS alert from peer"
+                    out = local (/mem/ArrayList R U8).empty
+                    unwind defer out.deinit ()
+                    when rlen > 0. out.appendSlice buf[0 ..< rlen]
+                    out_type.* <- rtype
+                    return out
+
+                when rtype != record/CT_APPLICATION_DATA.
+                    /ctrl/fail 'TlsUnexpectedMessage "expected encrypted TLS application_data record"
+                inner_ty = local U8 0
+                pt_len = self.rx.openRecord hdr buf[0 ..< rlen] @inner_ty
+                when inner_ty == record/CT_ALERT.
+                    when pt_len >= 2 and buf[1] == 0.
+                        self.eof <- true
+                        out_type.* <- 0
+                        return (/mem/ArrayList R U8).empty
+                    /ctrl/fail 'TlsAlert "received fatal TLS alert from peer"
+                out = local (/mem/ArrayList R U8).empty
+                unwind defer out.deinit ()
+                when pt_len > 0. out.appendSlice buf[0 ..< pt_len]
+                out_type.* <- inner_ty
+                return out
+
+        private readHandshakeMsg = fun self: ptr $Rs Self, out_type: ptr $Rt U8 -> /mem/ArrayList R U8 with [
+            /mem/ReadWrite Rs
+            /mem/Write Rt
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                avail = self.hs_buf.len () - self.hs_pos
+                when avail >= 4.
+                    sl = self.hs_buf.slice ()
+                    p = self.hs_pos
+                    htype = sl[p]
+                    mlen = (USize sl[p + 1] bshl 16) bor (USize sl[p + 2] bshl 8) bor USize sl[p + 3]
+                    when mlen > 262144.
+                        /ctrl/fail 'TlsHandshakeError "TLS handshake message exceeds 256 KiB"
+                    when avail >= 4 + mlen.
+                        msg = local (/mem/ArrayList R U8).empty
+                        unwind defer msg.deinit ()
+                        msg.appendSlice sl[p ..< p + 4 + mlen]
+                        self.hs_pos <- p + 4 + mlen
+                        when self.hs_pos == self.hs_buf.len ().
+                            self.hs_buf.clear ()
+                            self.hs_pos <- 0
+                        out_type.* <- htype
+                        return msg
+                rty = local U8 0
+                rec_data = local self.readNextRecord @rty
+                defer rec_data.deinit ()
+                when rty != record/CT_HANDSHAKE.
+                    /ctrl/fail 'TlsUnexpectedMessage "expected TLS handshake record during handshake"
+                self.hs_buf.appendSlice (rec_data.slice ())
+
+        ;;; Perform a TLS 1.3 client handshake over an already-connected `TcpStream R`.
+        connect = fun
+            tcp: net/TcpStream R
+            cfg: ClientConfig $Rp $Rt $Rn
+        -> Self with [
+            /mem/Read Rp
+            /mem/Read Rt
+            /mem/Read Rn
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            st = local Self{ .tcp = tcp }
+            unwind defer st.deinit ()
+
+            client_random = local [U8 0] ** 32
+            session_id = local [U8 0] ** 32
+            x25519_sk = local [U8 0] ** 32
+            p256_sk = local [U8 0] ** 32
+            crypto/fillBytes client_random[..]
+            crypto/fillBytes session_id[..]
+            crypto/fillBytes x25519_sk[..]
+            crypto/fillBytes p256_sk[..]
+            ;; Ensure P-256 scalar is strictly in `[1, n-1]` by clearing top byte.
+            p256_sk[0] <- 0
+            p256_sk[31] <- p256_sk[31] bor 1
+            defer do
+                crypto/secureZero x25519_sk[..]
+                crypto/secureZero p256_sk[..]
+
+            x25519_pk = crypto/x25519PublicKey @x25519_sk
+            tr = local record/Transcript.init ()
+
+            ch1 = local handshake/buildClientHello R @client_random @session_id cfg.server_name cfg.alpn handshake/GROUP_X25519 x25519_pk[..]
+            defer ch1.deinit ()
+            tr.update (ch1.slice ())
+            st.sendHandshake (ch1.slice ())
+
+            ;; Read ServerHello (and handle at most one HelloRetryRequest).
+            sh_ty = local U8 0
+            sh_msg = local st.readHandshakeMsg @sh_ty
+            defer sh_msg.deinit ()
+            when sh_ty != handshake/HT_SERVER_HELLO.
+                /ctrl/fail 'TlsHandshakeError "expected ServerHello from server"
+            sh_sl = sh_msg.slice ()
+            psh = handshake/parseServerHello sh_sl[4 ..< sh_sl.len]
+
+            when psh.is_hrr.
+                tr.applyHelloRetry sh_sl
+                when
+                    psh.selected_group != handshake/GROUP_SECP256R1
+                    psh.selected_group != handshake/GROUP_X25519
+                .
+                    /ctrl/fail 'TlsHandshakeError "server HRR requested unsupported key group"
+                p256_pk = crypto/p256PublicKey p256_sk[..]
+                ch2 = local if psh.selected_group == handshake/GROUP_SECP256R1.
+                    handshake/buildClientHello R @client_random @session_id cfg.server_name cfg.alpn handshake/GROUP_SECP256R1 p256_pk[..]
+                else
+                    handshake/buildClientHello R @client_random @session_id cfg.server_name cfg.alpn handshake/GROUP_X25519 x25519_pk[..]
+                defer ch2.deinit ()
+                tr.update (ch2.slice ())
+                st.sendHandshake (ch2.slice ())
+
+                sh_msg2 = local st.readHandshakeMsg @sh_ty
+                defer sh_msg2.deinit ()
+                when sh_ty != handshake/HT_SERVER_HELLO.
+                    /ctrl/fail 'TlsHandshakeError "expected second ServerHello after HRR"
+                sh_sl2 = sh_msg2.slice ()
+                psh2 = handshake/parseServerHello sh_sl2[4 ..< sh_sl2.len]
+                when psh2.is_hrr.
+                    /ctrl/fail 'TlsHandshakeError "received second consecutive HelloRetryRequest"
+                tr.update sh_sl2
+                st.suite <- psh2.suite
+                tr.setSuite psh2.suite
+
+                shared_sec = local [U8 0] ** 32
+                if psh2.selected_group == handshake/GROUP_X25519 and psh2.peer_key_share.len == 32.
+                    peer32 = local [U8 0] ** 32
+                    /mem/move peer32[..] psh2.peer_key_share
+                    shared_sec <- crypto/x25519 @x25519_sk @peer32
+                else if psh2.selected_group == handshake/GROUP_SECP256R1 and psh2.peer_key_share.len == 65.
+                    shared_sec <- crypto/p256Ecdhe p256_sk[..] psh2.peer_key_share
+                else
+                    /ctrl/fail 'TlsHandshakeError "unsupported ServerHello key_share group or length"
+
+                sh_hash = local tr.currentHash ()
+                secs = local handshake/deriveHandshakeSecrets st.suite shared_sec[..] (sh_hash.slice ())
+                crypto/secureZero shared_sec[..]
+                st.rx <- record/TrafficCipher.init st.suite secs.server_hs
+                st.tx <- record/TrafficCipher.init st.suite secs.client_hs
+                st.finishClientHandshake @tr @secs cfg
+                return st
+
+            tr.update sh_sl
+            st.suite <- psh.suite
+            tr.setSuite psh.suite
+
+            shared_sec = local [U8 0] ** 32
+            if psh.selected_group == handshake/GROUP_X25519 and psh.peer_key_share.len == 32.
+                peer32 = local [U8 0] ** 32
+                /mem/move peer32[..] psh.peer_key_share
+                shared_sec <- crypto/x25519 @x25519_sk @peer32
+            else if psh.selected_group == handshake/GROUP_SECP256R1 and psh.peer_key_share.len == 65.
+                shared_sec <- crypto/p256Ecdhe p256_sk[..] psh.peer_key_share
+            else
+                /ctrl/fail 'TlsHandshakeError "unsupported ServerHello key_share group or length"
+
+            sh_hash = local tr.currentHash ()
+            secs = local handshake/deriveHandshakeSecrets st.suite shared_sec[..] (sh_hash.slice ())
+            crypto/secureZero shared_sec[..]
+            st.rx <- record/TrafficCipher.init st.suite secs.server_hs
+            st.tx <- record/TrafficCipher.init st.suite secs.client_hs
+            st.finishClientHandshake @tr @secs cfg
+            st
+
+        private finishClientHandshake = fun
+            self: ptr $Rs Self
+            tr: ptr $Rtr record/Transcript
+            secs: ptr $Rsec handshake/HandshakeSecrets
+            cfg: ClientConfig $Rp $Rt $Rn
+        -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite Rtr
+            /mem/ReadWrite Rsec
+            /mem/Read Rp
+            /mem/Read Rt
+            /mem/Read Rn
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /time/WallClock
+            /host/Interop
+            /ctrl/Err
+        ].
+            ;; EncryptedExtensions
+            ht = local U8 0
+            ee = local self.readHandshakeMsg @ht
+            defer ee.deinit ()
+            when ht != handshake/HT_ENCRYPTED_EXTENSIONS.
+                /ctrl/fail 'TlsHandshakeError "expected EncryptedExtensions"
+            tr.update (ee.slice ())
+
+            ;; Certificate (handle optional CertificateRequest if server asks, though we don't send client cert).
+            cert_msg = local self.readHandshakeMsg @ht
+            defer cert_msg.deinit ()
+            when ht == 13.
+                ;; Server sent CertificateRequest — record it and read Certificate next.
+                tr.update (cert_msg.slice ())
+                cert_msg.deinit ()
+                cert_msg <- self.readHandshakeMsg @ht
+            when ht != handshake/HT_CERTIFICATE.
+                /ctrl/fail 'TlsHandshakeError "expected server Certificate message"
+            tr.update (cert_msg.slice ())
+            csl = cert_msg.slice ()
+            certs = local handshake/parseCertificateMsg R csl[4 ..< csl.len]
+            defer certs.deinit ()
+            when certs.len () == 0.
+                /ctrl/fail 'InvalidCertChain "server sent empty certificate chain"
+
+            leaf = local if cfg.insecure_skip_verify.
+                x509/parseCertificate (certs.slice ())[0]
+            else
+                ts = cfg.trust_store orelse /ctrl/fail 'TlsConfigError "TrustStore required when certificate verification is enabled"
+                now_sec = /instr/castWrap I64 ((/time/WallClock.wallNowNs ()) / 1_000_000_000)
+                ts.verifyChain (certs.slice ()) cfg.server_name now_sec
+
+            ;; CertificateVerify (covers transcript up through Certificate).
+            cv_hash = local tr.currentHash ()
+            cv = local self.readHandshakeMsg @ht
+            defer cv.deinit ()
+            when ht != handshake/HT_CERTIFICATE_VERIFY.
+                /ctrl/fail 'TlsHandshakeError "expected CertificateVerify"
+            cv_sl = cv.slice ()
+            unless handshake/verifyCertVerify cv_sl[4 ..< cv_sl.len] (@leaf.pub_key) (cv_hash.slice ()).
+                /ctrl/fail 'TlsBadSignature "server CertificateVerify signature verification failed"
+            tr.update cv_sl
+
+            ;; 4. Server Finished (covers transcript up through CertificateVerify).
+            sf_hash = local tr.currentHash ()
+            sf = local self.readHandshakeMsg @ht
+            defer sf.deinit ()
+            when ht != handshake/HT_FINISHED.
+                /ctrl/fail 'TlsHandshakeError "expected server Finished"
+            sf_sl = sf.slice ()
+            expected_sf = local record/computeFinishedVerifyData self.suite (secs.server_hs.slice ()) (sf_hash.slice ())
+            unless crypto/ctEq sf_sl[4 ..< sf_sl.len] (expected_sf.slice ()).
+                /ctrl/fail 'TlsBadFinished "server Finished MAC mismatch"
+            tr.update sf_sl
+
+            ;; Derive application traffic keys from transcript including server Finished.
+            app_hash = local tr.currentHash ()
+            handshake/deriveAppSecrets self.suite secs (app_hash.slice ())
+
+            ;; Send client Finished encrypted with client handshake traffic keys.
+            cf_vd = local record/computeFinishedVerifyData self.suite (secs.client_hs.slice ()) (app_hash.slice ())
+            cf_msg = local handshake/buildFinishedMsg R (cf_vd.slice ())
+            defer cf_msg.deinit ()
+            self.sendHandshake (cf_msg.slice ())
+
+            ;; Switch both directions to application traffic keys.
+            self.rx <- record/TrafficCipher.init self.suite secs.server_app
+            self.tx <- record/TrafficCipher.init self.suite secs.client_app
+
+        ;;; Accept an incoming TLS 1.3 client handshake over an already-accepted `TcpStream R`.
+        accept = fun
+            tcp: net/TcpStream R
+            cfg: ServerConfig $Rc $Rd
+        -> Self with [
+            /mem/Read Rc
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+        ].
+            st = local Self{ .tcp = tcp }
+            unwind defer st.deinit ()
+
+            tr = local record/Transcript.init ()
+            ht = local U8 0
+            ch_msg = local st.readHandshakeMsg @ht
+            defer ch_msg.deinit ()
+            when ht != handshake/HT_CLIENT_HELLO.
+                /ctrl/fail 'TlsHandshakeError "expected ClientHello from client"
+            ch_sl = ch_msg.slice ()
+            pch = handshake/parseClientHello ch_sl[4 ..< ch_sl.len]
+            tr.update ch_sl
+            st.suite <- pch.suite
+            tr.setSuite pch.suite
+
+            server_random = local [U8 0] ** 32
+            crypto/fillBytes server_random[..]
+            shared_sec = local [U8 0] ** 32
+            defer crypto/secureZero shared_sec[..]
+
+            sh_msg = local if pch.key_group == handshake/GROUP_X25519.
+                sk = local [U8 0] ** 32
+                crypto/fillBytes sk[..]
+                defer crypto/secureZero sk[..]
+                pk = crypto/x25519PublicKey @sk
+                peer32 = local [U8 0] ** 32
+                /mem/move peer32[..] pch.peer_key_share
+                shared_sec <- crypto/x25519 @sk @peer32
+                handshake/buildServerHello R @server_random pch.session_id st.suite handshake/GROUP_X25519 pk[..]
+            else
+                sk = local [U8 0] ** 32
+                crypto/fillBytes sk[..]
+                sk[0] <- 0
+                sk[31] <- sk[31] bor 1
+                defer crypto/secureZero sk[..]
+                pk = crypto/p256PublicKey sk[..]
+                shared_sec <- crypto/p256Ecdhe sk[..] pch.peer_key_share
+                handshake/buildServerHello R @server_random pch.session_id st.suite handshake/GROUP_SECP256R1 pk[..]
+            defer sh_msg.deinit ()
+
+            tr.update (sh_msg.slice ())
+            st.sendHandshake (sh_msg.slice ())
+
+            sh_hash = local tr.currentHash ()
+            secs = local handshake/deriveHandshakeSecrets st.suite shared_sec[..] (sh_hash.slice ())
+            st.tx <- record/TrafficCipher.init st.suite secs.server_hs
+            st.rx <- record/TrafficCipher.init st.suite secs.client_hs
+
+            ee_msg = local handshake/buildEncryptedExtensions R
+            defer ee_msg.deinit ()
+            tr.update (ee_msg.slice ())
+            st.sendHandshake (ee_msg.slice ())
+
+            cert_msg = local handshake/buildCertificateMsg R cfg.certs_der
+            defer cert_msg.deinit ()
+            tr.update (cert_msg.slice ())
+            st.sendHandshake (cert_msg.slice ())
+
+            cv_hash = local tr.currentHash ()
+            cv_msg = local handshake/buildServerCertVerify R cfg.private_key (cv_hash.slice ())
+            defer cv_msg.deinit ()
+            tr.update (cv_msg.slice ())
+            st.sendHandshake (cv_msg.slice ())
+
+            sf_hash = local tr.currentHash ()
+            sf_vd = local record/computeFinishedVerifyData st.suite (secs.server_hs.slice ()) (sf_hash.slice ())
+            sf_msg = local handshake/buildFinishedMsg R (sf_vd.slice ())
+            defer sf_msg.deinit ()
+            tr.update (sf_msg.slice ())
+            st.sendHandshake (sf_msg.slice ())
+
+            app_hash = local tr.currentHash ()
+            handshake/deriveAppSecrets st.suite @secs (app_hash.slice ())
+
+            cf_msg = local st.readHandshakeMsg @ht
+            defer cf_msg.deinit ()
+            when ht != handshake/HT_FINISHED.
+                /ctrl/fail 'TlsHandshakeError "expected client Finished"
+            cf_sl = cf_msg.slice ()
+            expected_cf = local record/computeFinishedVerifyData st.suite (secs.client_hs.slice ()) (app_hash.slice ())
+            unless crypto/ctEq cf_sl[4 ..< cf_sl.len] (expected_cf.slice ()).
+                /ctrl/fail 'TlsBadFinished "client Finished MAC mismatch"
+
+            st.rx <- record/TrafficCipher.init st.suite secs.client_app
+            st.tx <- record/TrafficCipher.init st.suite secs.server_app
+            st
+
+        ;;; Read decrypted application data into `dst` (returns `0` on clean EOF / `close_notify`).
+        read = fun self: ptr $Rs Self, dst: str $Rd -> USize with [
+            /mem/ReadWrite Rs
+            /mem/Write Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when dst.len == 0. return 0
+            loop do
+                avail = self.app_buf.len () - self.app_pos
+                when avail > 0.
+                    take = /math/min avail dst.len
+                    sl = self.app_buf.slice ()
+                    /mem/move dst[0 ..< take] sl[self.app_pos ..< self.app_pos + take]
+                    self.app_pos <- self.app_pos + take
+                    when self.app_pos == self.app_buf.len ().
+                        self.app_buf.clear ()
+                        self.app_pos <- 0
+                    return take
+                when self.eof. return 0
+                rty = local U8 0
+                rec_data = local self.readNextRecord @rty
+                defer rec_data.deinit ()
+                when rty == 0.
+                    self.eof <- true
+                    return 0
+                if rty == record/CT_APPLICATION_DATA.
+                    when rec_data.len () > 0.
+                        self.app_buf.appendSlice (rec_data.slice ())
+                else when rty == record/CT_HANDSHAKE.
+                    ;; Handle post-handshake messages (`NewSessionTicket` ignored; `KeyUpdate` ratchets keys).
+                    rsl = rec_data.slice ()
+                    when rsl.len >= 5 and rsl[0] == handshake/HT_KEY_UPDATE.
+                        self.rx.updateKey ()
+                        when rsl[4] == 1.
+                            ku : array 5 U8 = [handshake/HT_KEY_UPDATE, 0, 0, 1, 0]
+                            self.sendRecord record/CT_HANDSHAKE ku[..]
+                            self.tx.updateKey ()
+
+        ;;; Read exact `dst.len` decrypted bytes; returns `false` on EOF.
+        readExact = fun self: ptr $Rs Self, dst: str $Rd -> Bool with [
+            /mem/ReadWrite Rs
+            /mem/Write Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < dst.len.
+                n = self.read dst[pos ..< dst.len]
+                when n == 0. return false
+                pos <- pos + n
+            true
+
+        ;;; Encrypt and send all bytes of `src` (fragmenting automatically into 16 KiB TLS records).
+        writeAll = fun self: ptr $Rs Self, src: str $Rp -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < src.len.
+                take = /math/min (src.len - pos) record/MAX_PLAINTEXT_LEN
+                self.sendRecord record/CT_APPLICATION_DATA src[pos ..< pos + take]
+                pos <- pos + take
+
+        ;;; Send a TLS `close_notify` alert, wipe traffic keys, and close the underlying TCP socket.
+        close = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+        ].
+            unless self.closed.
+                when self.tx.active.
+                    alert : array 2 U8 = [1, 0]
+                    (self.sendRecord record/CT_ALERT alert[..]) catch ()
+                self.tx.zeroize ()
+                self.rx.zeroize ()
+                self.tcp.close ()
+                self.closed <- true
+
+        ;;; Release all buffers, zero keys, and close the connection.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+            net/Net R
+        ].
+            self.tx.zeroize ()
+            self.rx.zeroize ()
+            self.tcp.close ()
+            self.hs_buf.deinit ()
+            self.app_buf.deinit ()
+            self.closed <- true

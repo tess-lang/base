@@ -1,0 +1,390 @@
+;;; Pure-Tess HTTP/1.1 & HTTPS (TLS 1.3) server with safe static-file serving and WebSocket upgrade hooks (`/http/server`).
+
+codec = /http/codec
+cli = /http/client
+net = /net
+tls = /tls
+crypto = /crypto
+
+;;; Incoming HTTP/1.1 request passed to a server handler.
+public Request = fun R: Region -> Type.
+    newtype struct {
+        ;;; HTTP method (`.get`, `.post`, ...).
+        .method: codec/Method = .get
+        ;;; Raw request target (e.g. `"/api/ping?x=1"`).
+        .target: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Request headers.
+        .headers: codec/Headers R = (codec/Headers R).empty
+        ;;; Request body bytes.
+        .body: /mem/ArrayList R U8 = (/mem/ArrayList R U8).empty
+        ;;; Remote client socket address.
+        .peer: net/SocketAddr = {}
+    } with
+        ;;; Free target, headers, and body buffers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.target.deinit ()
+            self.headers.deinit ()
+            self.body.deinit ()
+
+        ;;; Return the path portion of `.target` (stripping any `?query` suffix).
+        path = fun self: ptr $Rs Self -> str R with [/mem/Read Rs, /mem/Read R].
+            t = self.target.slice ()
+            i = local USize 0
+            while i < t.len.
+                when t[i] == '?'. return t[0 ..< i]
+                i <- i + 1
+            t
+
+        ;;; Return the query string portion of `.target` after `?` (empty if absent).
+        query = fun self: ptr $Rs Self -> str R with [/mem/Read Rs, /mem/Read R].
+            t = self.target.slice ()
+            i = local USize 0
+            while i < t.len.
+                when t[i] == '?'. return t[i + 1 ..< t.len]
+                i <- i + 1
+            t[0 ..< 0]
+
+;;; Server response builder writing onto an `HttpTransport R`.
+public ResponseWriter = fun R: Region -> Type.
+    newtype struct {
+        .transport: ptr R (cli/HttpTransport R)
+        .headers: codec/Headers R = (codec/Headers R).empty
+        .status: U16 = 200
+        .sent: Bool = false
+        .upgraded: Bool = false
+    } with
+        ;;; Free any queued response headers.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.headers.deinit ()
+
+        ;;; Set the HTTP response status code.
+        setStatus = fun self: ptr $Rs Self, code: U16 -> () with [/mem/ReadWrite Rs].
+            self.status <- code
+
+        ;;; Set or replace a response header.
+        setHeader = fun self: ptr $Rs Self, name: str $Rn, value: str $Rv -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rn
+            /mem/Read Rv
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            self.headers.set name value
+
+        ;;; Write the complete HTTP/1.1 response with `body` bytes and `Content-Length`.
+        sendBytes = fun self: ptr $Rs Self, status: U16, content_type: str $Rc, body: str $Rb -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rc
+            /mem/Read Rb
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when self.sent. return
+            self.status <- status
+            when content_type.len > 0 and self.headers.get "Content-Type" == null.
+                self.headers.set "Content-Type" content_type
+            out = local (/mem/ArrayList R U8).empty
+            defer out.deinit ()
+            out.appendSlice "HTTP/1.1 "
+            sbuf = local [U8 0] ** 16
+            out.appendSlice (/str/formatUInt sbuf[..] (U64 status) catch unreachable)
+            out.append ' '
+            out.appendSlice (codec/statusReason status)
+            out.appendSlice "\r\n"
+            hsl = self.headers.items.slice ()
+            i = local USize 0
+            while i < hsl.len.
+                out.appendSlice (hsl[i].name.slice ())
+                out.appendSlice ": "
+                out.appendSlice (hsl[i].value.slice ())
+                out.appendSlice "\r\n"
+                i <- i + 1
+            out.appendSlice "Content-Length: "
+            out.appendSlice (/str/formatUInt sbuf[..] (U64 body.len) catch unreachable)
+            out.appendSlice "\r\nConnection: close\r\n\r\n"
+            self.transport.writeAll (out.slice ())
+            when body.len > 0.
+                self.transport.writeAll body
+            self.sent <- true
+
+        ;;; Send a UTF-8 `text/plain` response.
+        sendText = fun self: ptr $Rs Self, status: U16, text: str $Rt -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rt
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.sendBytes status "text/plain; charset=utf-8" text
+
+        ;;; Send an `application/json` response.
+        sendJson = fun self: ptr $Rs Self, status: U16, json_text: str $Rj -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rj
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            self.sendBytes status "application/json; charset=utf-8" json_text
+
+        ;;; Return a mutable pointer to the raw underlying transport (used for `101 Switching Protocols` WebSocket upgrades).
+        hijackTransport = fun self: ptr $Rs Self -> ptr R (cli/HttpTransport R) with [/mem/ReadWrite Rs].
+            self.upgraded <- true
+            self.sent <- true
+            self.transport
+
+;;; Map a file extension to its standard MIME `Content-Type`.
+public mimeTypeForPath = fun path: str $Rp -> str 'Constant with [/mem/Read Rp].
+    if /str/endsWith path ".html" or /str/endsWith path ".htm". "text/html; charset=utf-8"
+    else if /str/endsWith path ".mjs" or /str/endsWith path ".js". "text/javascript; charset=utf-8"
+    else if /str/endsWith path ".css". "text/css; charset=utf-8"
+    else if /str/endsWith path ".json". "application/json; charset=utf-8"
+    else if /str/endsWith path ".wasm". "application/wasm"
+    else if /str/endsWith path ".ttf". "font/ttf"
+    else if /str/endsWith path ".otf". "font/otf"
+    else if /str/endsWith path ".woff2". "font/woff2"
+    else if /str/endsWith path ".svg". "image/svg+xml"
+    else if /str/endsWith path ".png". "image/png"
+    else if /str/endsWith path ".jpg" or /str/endsWith path ".jpeg". "image/jpeg"
+    else if /str/endsWith path ".webp". "image/webp"
+    else if /str/endsWith path ".txt" or /str/endsWith path ".md". "text/plain; charset=utf-8"
+    else "application/octet-stream"
+
+private hasUnsafePathSegment = fun rel: str $Rp -> Bool with [/mem/Read Rp].
+    i = local USize 0
+    while i < rel.len.
+        when rel[i] == 0 or rel[i] == '\\'. return true
+        when rel[i] == '.' and i + 1 < rel.len and rel[i + 1] == '.'. return true
+        i <- i + 1
+    false
+
+;;; Serve a static file from `root_dir` for request path `req_path` with path-traversal rejection.
+public serveStaticDir = fun
+    R: Region
+    root_dir: str $Rroot
+    req_path: str $Rp
+    res: ptr $Rw (ResponseWriter R)
+-> () with [
+    /mem/Read Rroot
+    /mem/Read Rp
+    /mem/ReadWrite Rw
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /fs/FsRead R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+].
+    full = if /str/eql req_path "/" or req_path.len == 0.
+        /fs/pathJoin R root_dir "index.html"
+    else
+        rel = if req_path[0] == '/'. req_path[1 ..< req_path.len] else req_path
+        when hasUnsafePathSegment rel.
+            res.sendText 403 "Forbidden"
+            return
+        /fs/pathJoin R root_dir rel
+    defer when full.len > 0. /mem/free full
+    data_opt : opt str R = (/fs/readFile R full) catch null
+    match data_opt.
+        val data => do
+            defer when data.len > 0. /mem/free data
+            res.setHeader "Cache-Control" "no-cache"
+            res.sendBytes 200 (mimeTypeForPath full) data
+        null => res.sendText 404 "Not Found"
+
+;;; Parse one HTTP/1.1 request from `tr` and invoke `handler`.
+public handleConnection = fun
+    R: Region
+    tr_ptr: ptr R (cli/HttpTransport R)
+    peer: net/SocketAddr
+    max_body_bytes: USize
+    handler: fun ptr $Rreq (Request R), ptr $Rres (ResponseWriter R) -> () with [
+        /mem/ReadWrite Rreq
+        /mem/ReadWrite Rres
+        /mem/ReadWrite R
+        /mem/Alloc R
+        net/Net R
+        /host/Interop
+        /ctrl/Err
+        ...$E
+    ]
+-> () with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+    ...E
+].
+    raw = local (/mem/ArrayList R U8).empty
+    defer raw.deinit ()
+    tmp = /mem/alloc R U8 4096
+    defer /mem/free tmp
+    hend = local USize 0
+    loop do
+        when codec/findHeaderEnd (raw.slice ()) is val pos.
+            hend <- pos
+            break
+        when raw.len () >= codec/default_max_header_bytes.
+            /ctrl/fail 'InvalidHttp "request headers exceed maximum size"
+        n = tr_ptr.read tmp
+        when n == 0. return
+        raw.appendSlice tmp[0 ..< n]
+
+    head = local codec/parseRequestHead R (raw.slice ())[0 ..< hend]
+    unwind defer head.deinit ()
+    framing = codec/determineFraming (@head.headers) true 200
+
+    body_buf = local (/mem/ArrayList R U8).empty
+    unwind defer body_buf.deinit ()
+    initial = (raw.slice ())[hend ..< raw.len ()]
+    match framing.
+        .content_length cl => do
+            when cl > U64 max_body_bytes. /ctrl/fail 'HttpBodyTooLarge "request body too large"
+            want = /instr/castWrap USize cl
+            take0 = /math/min initial.len want
+            when take0 > 0. body_buf.appendSlice initial[0 ..< take0]
+            while body_buf.len () < want.
+                rem = want - body_buf.len ()
+                n = tr_ptr.read tmp[0 ..< /math/min tmp.len rem]
+                when n == 0. /ctrl/fail 'UnexpectedEof "truncated request body"
+                body_buf.appendSlice tmp[0 ..< n]
+        .chunked _ => do
+            cbuf = local (/mem/ArrayList R U8).empty
+            defer cbuf.deinit ()
+            when initial.len > 0. cbuf.appendSlice initial
+            loop do
+                body_buf.clear ()
+                when codec/decodeChunkedFull (cbuf.slice ()) @body_buf max_body_bytes. break
+                when cbuf.len () > max_body_bytes + 4096.
+                    /ctrl/fail 'HttpBodyTooLarge "chunked request body too large"
+                n = tr_ptr.read tmp
+                when n == 0. /ctrl/fail 'UnexpectedEof "truncated chunked request body"
+                cbuf.appendSlice tmp[0 ..< n]
+        .none _ | .until_eof _ => ()
+
+    req = local (Request R){
+        .method = head.method
+        .target = head.target
+        .headers = head.headers
+        .body = body_buf
+        .peer = peer
+    }
+    defer req.deinit ()
+    res = local (ResponseWriter R){ .transport = tr_ptr }
+    defer res.deinit ()
+    handler @req @res
+    unless res.sent.
+        res.sendBytes res.status "" ""
+
+;;; HTTP/1.1 (and optional TLS 1.3 HTTPS) server bound to a `/net/TcpListener R`.
+public Server = fun R: Region -> Type.
+    newtype struct {
+        ;;; Listening TCP socket.
+        .listener: net/TcpListener R
+        ;;; Maximum request body bytes accepted per request (default 16 MiB).
+        .max_body_bytes: USize = 16777216
+    } with
+        ;;; Bind a new HTTP server on `bind_addr` (use port `0` for an ephemeral port).
+        bind = fun bind_addr: net/SocketAddr, max_body_bytes: USize = 16777216 -> Self with [
+            net/Net R
+            /ctrl/Err
+        ].
+            Self{ .listener = (net/TcpListener R).bind bind_addr, .max_body_bytes = max_body_bytes }
+
+        ;;; Return the bound local socket address.
+        localAddr = fun self: ptr $Rs Self -> net/SocketAddr with [
+            /mem/Read Rs
+            net/Net R
+            /ctrl/Err
+        ].
+            self.listener.localAddr ()
+
+        ;;; Accept and serve exactly one plaintext HTTP connection.
+        serveOne = fun
+            self: ptr $Rs Self
+            handler: fun ptr $Rreq (Request R), ptr $Rres (ResponseWriter R) -> () with [
+                /mem/ReadWrite Rreq
+                /mem/ReadWrite Rres
+                /mem/ReadWrite R
+                /mem/Alloc R
+                net/Net R
+                /host/Interop
+                /ctrl/Err
+                ...$E
+            ]
+        -> () with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            /host/Interop
+            /ctrl/Err
+            ...E
+        ].
+            acc = self.listener.accept ()
+            tr_ptr = /mem/create R (cli/HttpTransport R)
+            tr_ptr.* <- .plain acc.stream
+            defer do
+                tr_ptr.deinit ()
+                /mem/destroy tr_ptr
+            handleConnection R tr_ptr acc.peer self.max_body_bytes handler
+
+        ;;; Accept and serve exactly one TLS 1.3 HTTPS connection.
+        serveOneTls = fun
+            self: ptr $Rs Self
+            tls_cfg: tls/ServerConfig $Rc $Rd
+            handler: fun ptr $Rreq (Request R), ptr $Rres (ResponseWriter R) -> () with [
+                /mem/ReadWrite Rreq
+                /mem/ReadWrite Rres
+                /mem/ReadWrite R
+                /mem/Alloc R
+                net/Net R
+                /host/Interop
+                /ctrl/Err
+                ...$E
+            ]
+        -> () with [
+            /mem/Read Rs
+            /mem/Read Rc
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            net/Net R
+            crypto/Random
+            /host/Interop
+            /ctrl/Err
+            ...E
+        ].
+            acc = self.listener.accept ()
+            tstream = (tls/TlsStream R).accept acc.stream tls_cfg
+            tr_ptr = /mem/create R (cli/HttpTransport R)
+            tr_ptr.* <- .tls tstream
+            defer do
+                tr_ptr.deinit ()
+                /mem/destroy tr_ptr
+            handleConnection R tr_ptr acc.peer self.max_body_bytes handler
+
+        ;;; Close the listening socket.
+        close = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, net/Net R].
+            self.listener.close ()
+
+        ;;; Alias for `close`.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, net/Net R].
+            self.close ()

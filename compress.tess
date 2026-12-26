@@ -778,3 +778,122 @@ public deflateZlib = fun
     unwind defer out.deinit ()
     deflateZlibInto src @out level
     out
+
+;;; Decompress an RFC 1952 gzip stream `src`, appending decompressed bytes to `out` and verifying CRC-32 and ISIZE.
+public inflateGzipInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    max_output: USize = default_max_inflate_bytes
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    when src.len < 18.
+        /ctrl/fail 'InvalidGzip "gzip stream too short"
+    when src[0] != 0x1F or src[1] != 0x8B.
+        /ctrl/fail 'InvalidGzip "invalid gzip magic header"
+    when src[2] != 8.
+        /ctrl/fail 'InvalidGzip "unsupported gzip compression method"
+    flg = src[3]
+    when flg band 0xE0 != 0.
+        /ctrl/fail 'InvalidGzip "reserved gzip header flags set"
+    pos = local USize 10
+    ;; FEXTRA
+    when flg band 0x04 != 0.
+        when pos + 2 > src.len - 8.
+            /ctrl/fail 'InvalidGzip "truncated gzip FEXTRA length"
+        xlen = USize (/bits/readLeU16 src pos)
+        pos <- pos + 2
+        when pos + xlen > src.len - 8.
+            /ctrl/fail 'InvalidGzip "truncated gzip FEXTRA payload"
+        pos <- pos + xlen
+    ;; FNAME
+    when flg band 0x08 != 0.
+        while pos < src.len - 8 and src[pos] != 0.
+            pos <- pos + 1
+        when pos >= src.len - 8.
+            /ctrl/fail 'InvalidGzip "unterminated gzip FNAME"
+        pos <- pos + 1
+    ;; FCOMMENT
+    when flg band 0x10 != 0.
+        while pos < src.len - 8 and src[pos] != 0.
+            pos <- pos + 1
+        when pos >= src.len - 8.
+            /ctrl/fail 'InvalidGzip "unterminated gzip FCOMMENT"
+        pos <- pos + 1
+    ;; FHCRC
+    when flg band 0x02 != 0.
+        when pos + 2 > src.len - 8.
+            /ctrl/fail 'InvalidGzip "truncated gzip FHCRC"
+        want_hcrc = /bits/readLeU16 src pos
+        got_hcrc = /instr/castWrap U16 (crc32 src[0 ..< pos] band 0xFFFF)
+        when got_hcrc != want_hcrc.
+            /ctrl/fail 'InvalidGzip "gzip header CRC-16 mismatch"
+        pos <- pos + 2
+
+    start_len = out.len ()
+    deflate_payload = src[pos ..< src.len - 8]
+    inflateRawInto deflate_payload out max_output
+
+    trailer_pos = src.len - 8
+    want_crc = /bits/readLeU32 src trailer_pos
+    want_isize = /bits/readLeU32 src (trailer_pos + 4)
+    produced = (out.slice ())[start_len ..< out.len ()]
+    when crc32 produced != want_crc.
+        /ctrl/fail 'InvalidGzip "gzip CRC-32 mismatch"
+    when /instr/castWrap U32 produced.len != want_isize.
+        /ctrl/fail 'InvalidGzip "gzip ISIZE mismatch"
+
+;;; Decompress an RFC 1952 gzip stream into a newly allocated byte list in `R`.
+public inflateGzip = fun
+    R: Region
+    src: str $Rs
+    max_output: USize = default_max_inflate_bytes
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    inflateGzipInto src @out max_output
+    out
+
+;;; Compress `src` into an RFC 1952 gzip stream, appending bytes to `out`.
+public deflateGzipInto = fun
+    src: str $Rs
+    out: ptr $Ro (/mem/ArrayList $R U8)
+    level: U8 = 6
+-> () with [
+    /mem/Read Rs
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    ;; Standard 10-byte RFC 1952 header: ID1, ID2, CM=8, FLG=0, MTIME=0, XFL=0, OS=255 (unknown).
+    hdr : array 10 U8 = [0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF]
+    out.appendSlice hdr[..]
+    deflateRawInto src out level
+    /bits/appendLeU32 out (crc32 src)
+    /bits/appendLeU32 out (/instr/castWrap U32 src.len)
+
+;;; Compress `src` into a newly allocated RFC 1952 gzip byte list in `R`.
+public deflateGzip = fun
+    R: Region
+    src: str $Rs
+    level: U8 = 6
+-> /mem/ArrayList R U8 with [
+    /mem/Read Rs
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+    deflateGzipInto src @out level
+    out

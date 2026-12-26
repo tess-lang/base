@@ -1,0 +1,138 @@
+;;; Cryptographically secure random number generation (`Random` effect, OS CSPRNG, and deterministic ChaCha20 DRBG).
+
+private rt_random_bytes =
+    external "tess_rt"/"random_bytes"
+        fun dst: ptr $R buffer U8, len: USize -> I32
+        with [/mem/Write R, /host/Interop]
+
+;;; Fixed 64-byte entropy block returned by `Random.nextBlock` (allows region-agnostic callers).
+public EntropyBlock = struct {
+    ;;; 64 cryptographically random bytes.
+    .bytes: array 64 U8 = [U8 0] ** 64
+}
+
+;;; Ambient cryptographic randomness capability (discharged by `hostRandom` on OS targets or `ChaChaRng` in deterministic tests).
+public Random = effect.
+    ;;; Produce 64 cryptographically secure random bytes.
+    nextBlock : fun -> EntropyBlock
+
+;;; Fill `dst` in any region `R` with cryptographically secure random bytes from ambient `Random`.
+public fillBytes = fun dst: str $R -> () with [/mem/Write R, Random].
+    pos = local USize 0
+    while pos < dst.len.
+        blk = local Random.nextBlock ()
+        take = /math/min (dst.len - pos) 64
+        /mem/move dst[pos ..< pos + take] blk.bytes[0 ..< take]
+        pos <- pos + take
+
+;;; Generate a random `U64` from ambient `Random`.
+public nextU64 = fun -> U64 with [Random].
+    blk = local Random.nextBlock ()
+    /bits/readLeU64 blk.bytes[0 ..< 8] 0
+
+;;; Generate a random `U32` from ambient `Random`.
+public nextU32 = fun -> U32 with [Random].
+    /instr/castWrap U32 (nextU64 ())
+
+;;; Generate a random `U16` from ambient `Random`.
+public nextU16 = fun -> U16 with [Random].
+    /instr/castWrap U16 (nextU64 ())
+
+;;; Discharge ambient `Random` using the OS CSPRNG (`getrandom`, `arc4random_buf`, or `BCryptGenRandom`).
+public hostRandom = fun
+    body: fun -> $O with [Random, ...$Rest]
+-> O with [/host/Interop, /ctrl/Err, ...Rest].
+    do body () where
+        Random.nextBlock () => do
+            blk = local EntropyBlock{}
+            rc = rt_random_bytes blk.bytes[..].ptr 64
+            when rc != 0.
+                /ctrl/fail 'EntropyError "OS CSPRNG failed to generate random bytes"
+            blk
+
+private rotl32 = fun v: U32, n: U32 -> U32.
+    (v bshl n) bor (v bshr (32 - n))
+
+private qr = fun st: ptr $R array 16 U32, a: USize, b: USize, c: USize, d: USize -> () with [/mem/ReadWrite R].
+    st[a] <- /instr/addWrap U32 st[a] st[b]
+    st[d] <- rotl32 (st[d] bxor st[a]) 16
+    st[c] <- /instr/addWrap U32 st[c] st[d]
+    st[b] <- rotl32 (st[b] bxor st[c]) 12
+    st[a] <- /instr/addWrap U32 st[a] st[b]
+    st[d] <- rotl32 (st[d] bxor st[a]) 8
+    st[c] <- /instr/addWrap U32 st[c] st[d]
+    st[b] <- rotl32 (st[b] bxor st[c]) 7
+
+;;; Deterministic ChaCha20 DRBG implementing `Random` for reproducible tests and freestanding `wasm32`.
+public ChaChaRng = newtype struct {
+    ;;; 32-byte ChaCha20 seed key.
+    .key: array 32 U8 = [U8 0] ** 32
+    ;;; 64-bit monotonic block counter.
+    .counter: U64 = 0
+} with
+    ;;; Initialize a deterministic ChaCha20 DRBG from a 32-byte seed.
+    fromSeed = fun seed: array 32 U8 -> Self.
+        Self{ .key = seed, .counter = 0 }
+
+    ;;; Initialize a deterministic ChaCha20 DRBG from a single 64-bit test seed.
+    fromU64 = fun seed: U64 -> Self.
+        k = local [U8 0] ** 32
+        i = local USize 0
+        s = local seed
+        while i < 32.
+            s <- /hash/mixU64 s (U64 i + 1)
+            k[i] <- /instr/castWrap U8 s
+            i <- i + 1
+        Self{ .key = k, .counter = 0 }
+
+    ;;; Generate the next 64-byte ChaCha20 keystream block.
+    nextBlock = fun self: ptr $R Self -> EntropyBlock with [/mem/ReadWrite R].
+        st = local [U32 0] ** 16
+        st[0] <- 0x61707865
+        st[1] <- 0x3320646E
+        st[2] <- 0x79622D32
+        st[3] <- 0x6B206574
+        i = local USize 0
+        while i < 8.
+            st[4 + i] <- /bits/readLeU32 self.key[..] (i * 4)
+            i <- i + 1
+        st[12] <- /instr/castWrap U32 self.counter
+        st[13] <- /instr/castWrap U32 (self.counter bshr 32)
+        st[14] <- 0
+        st[15] <- 0
+        self.counter <- /instr/addWrap U64 self.counter 1
+
+        w = local st
+        r = local USize 0
+        while r < 10.
+            qr @w 0 4 8 12
+            qr @w 1 5 9 13
+            qr @w 2 6 10 14
+            qr @w 3 7 11 15
+            qr @w 0 5 10 15
+            qr @w 1 6 11 12
+            qr @w 2 7 8 13
+            qr @w 3 4 9 14
+            r <- r + 1
+
+        out = local EntropyBlock{}
+        j = local USize 0
+        while j < 16.
+            word = /instr/addWrap U32 w[j] st[j]
+            out.bytes[j * 4] <- /instr/castWrap U8 word
+            out.bytes[j * 4 + 1] <- /instr/castWrap U8 (word bshr 8)
+            out.bytes[j * 4 + 2] <- /instr/castWrap U8 (word bshr 16)
+            out.bytes[j * 4 + 3] <- /instr/castWrap U8 (word bshr 24)
+            j <- j + 1
+        out
+
+    ;;; Discharge ambient `Random` using this deterministic `ChaChaRng`.
+    run = fun self: ptr $R Self, body: fun -> $O with [
+        Random
+        ...$Rest
+    ] -> O with [
+        /mem/ReadWrite R
+        ...Rest
+    ].
+        do body () where
+            Random.nextBlock () => self.nextBlock ()

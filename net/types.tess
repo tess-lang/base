@@ -1,0 +1,213 @@
+;;; Core capability-effect definitions (`Net`, `Dns`), socket handle, options, and raw result structs for `/net`.
+
+addr = /net/addr
+
+;;; Opaque socket handle managed by an ambient `Net` handler.
+public SocketHandle = newtype I32 with
+    ;;; Sentinel invalid socket handle (`-1`).
+    invalid = Self (-1)
+
+    ;;; Return `true` if this handle refers to an open socket (`>= 0`).
+    isValid = fun self: Self -> Bool. I32 self >= 0
+
+    instance /ops/Eq Self.
+        eq = fun a, b. I32 a == I32 b
+
+;;; Normalized status code returned by low-level `Net` and `Dns` operations.
+public NetStatus = enum {
+    ;;; Operation completed successfully.
+    .ok
+    ;;; Non-blocking operation would block or connect is still in progress.
+    .would_block
+    ;;; Remote peer refused the connection.
+    .conn_refused
+    ;;; Connection was reset or broken by peer.
+    .conn_reset
+    ;;; Operation timed out.
+    .timed_out
+    ;;; Local address or port is already in use.
+    .addr_in_use
+    ;;; Requested local address is not available on this host.
+    .addr_not_avail
+    ;;; Network or host is unreachable.
+    .net_unreach
+    ;;; Invalid socket handle, address, or option argument.
+    .invalid_arg
+    ;;; Unclassified OS or transport I/O error.
+    .io_error
+    ;;; Operation is unsupported on the active target or handler.
+    .unsupported
+}
+
+;;; Direction argument for `TcpStream.shutdown`.
+public ShutdownHow = enum {
+    ;;; Shut down further reads (`SHUT_RD`).
+    .read
+    ;;; Shut down further writes (`SHUT_WR`).
+    .write
+    ;;; Shut down both reads and writes (`SHUT_RDWR`).
+    .both
+}
+
+;;; Socket configuration option passed to `Net.setOptRaw`.
+public SockOpt = enum {
+    ;;; Allow binding an address in `TIME_WAIT` (`SO_REUSEADDR`).
+    .reuse_addr
+    ;;; Disable Nagle's algorithm on TCP sockets (`TCP_NODELAY`).
+    .no_delay
+    ;;; Enable TCP keep-alive probes (`SO_KEEPALIVE`).
+    .keep_alive
+    ;;; Permit UDP broadcast datagrams (`SO_BROADCAST`).
+    .broadcast
+    ;;; Restrict IPv6 sockets to IPv6 traffic only (`IPV6_V6ONLY`).
+    .ipv6_only
+    ;;; OS receive buffer size hint in bytes (`SO_RCVBUF`).
+    .rcv_buf
+    ;;; OS send buffer size hint in bytes (`SO_SNDBUF`).
+    .snd_buf
+    ;;; IPv4 time-to-live hop limit (`IP_TTL`).
+    .ttl
+}
+
+;;; Stack-allocated hostname buffer for region-agnostic `Dns` queries.
+public HostBuf = newtype struct {
+    ;;; UTF-8 / ASCII hostname bytes (up to 255 bytes).
+    .data: array 256 U8 = [U8 0] ** 256
+    ;;; Active hostname length in bytes.
+    .len: U16 = 0
+} with
+    ;;; Copy hostname bytes from `s` into a `HostBuf`, failing with `'InvalidDnsName` if empty or `> 255` bytes.
+    fromSlice = fun s: str $Rh -> Self with [/mem/Read Rh, /ctrl/Err].
+        when s.len == 0 or s.len > 255.
+            /ctrl/fail 'InvalidDnsName "hostname must be 1..255 bytes"
+        out = local Self{}
+        /mem/move out.data[0 ..< s.len] s
+        out.len <- /instr/castWrap U16 s.len
+        out
+
+    ;;; Borrow the active hostname bytes in region `R`.
+    \slice = fun self: ptr $R Self -> str R with [/mem/Read R].
+        self.data[0 ..< USize self.len]
+
+;;; Raw result returned by `Net.socketRaw`.
+public NetOpenResult = struct {
+    ;;; Operation status code.
+    .status: NetStatus = .ok
+    ;;; Newly allocated socket handle (valid when `.status == .ok`).
+    .handle: SocketHandle = SocketHandle.invalid
+}
+
+;;; Raw result returned by `Net.acceptRaw`.
+public NetAcceptResult = struct {
+    ;;; Operation status code (`.would_block` when no peer is queued).
+    .status: NetStatus = .ok
+    ;;; Accepted peer socket handle.
+    .handle: SocketHandle = SocketHandle.invalid
+    ;;; Remote peer socket address.
+    .peer: addr/SocketAddr = {}
+}
+
+;;; Raw result returned by `Net.sendRaw`, `Net.recvRaw`, and `Net.sendToRaw`.
+public NetTransferResult = struct {
+    ;;; Operation status code (`.would_block` when no bytes can transfer immediately).
+    .status: NetStatus = .ok
+    ;;; Number of bytes transferred (`0` on `recvRaw` with `.ok` indicates orderly EOF).
+    .count: USize = 0
+}
+
+;;; Raw result returned by `Net.recvFromRaw`.
+public NetRecvFromResult = struct {
+    ;;; Operation status code.
+    .status: NetStatus = .ok
+    ;;; Number of datagram bytes copied into caller buffer.
+    .count: USize = 0
+    ;;; Sender's socket address.
+    .peer: addr/SocketAddr = {}
+}
+
+;;; Raw result returned by `Net.localAddrRaw` and `Net.peerAddrRaw`.
+public NetAddrResult = struct {
+    ;;; Operation status code.
+    .status: NetStatus = .ok
+    ;;; Socket endpoint address (valid when `.status == .ok`).
+    .addr: addr/SocketAddr = {}
+}
+
+;;; Fixed-capacity result returned by `Dns.resolveRaw` (up to 16 IP addresses).
+public DnsResolveResult = struct {
+    ;;; Operation status code.
+    .status: NetStatus = .ok
+    ;;; Resolved IPv4/IPv6 addresses (`[0 ..< .count]`).
+    .addrs: array 16 addr/IpAddr = [.v4 addr/IpV4.unspecified] ** 16
+    ;;; Number of valid addresses populated in `.addrs`.
+    .count: U8 = 0
+}
+
+;;; Convert a normalized `tess_rt/net_*` return code into a `NetStatus`.
+public statusFromCode = fun code: I32 -> NetStatus.
+    if code == 0. .ok
+    else if code == 1. .would_block
+    else if code == 2. .conn_refused
+    else if code == 3. .conn_reset
+    else if code == 4. .timed_out
+    else if code == 5. .addr_in_use
+    else if code == 6. .addr_not_avail
+    else if code == 7. .net_unreach
+    else if code == 8. .invalid_arg
+    else if code == -2. .unsupported
+    else .io_error
+
+;;; Unwind `/ctrl/Err` with an appropriate tag when `st != .ok`.
+public failNetStatus = fun st: NetStatus, msg: str 'Constant -> () with [/ctrl/Err].
+    match st.
+        .ok => ()
+        .would_block => /ctrl/fail 'WouldBlock msg
+        .conn_refused => /ctrl/fail 'ConnectionRefused msg
+        .conn_reset => /ctrl/fail 'ConnectionReset msg
+        .timed_out => /ctrl/fail 'TimedOut msg
+        .addr_in_use => /ctrl/fail 'AddrInUse msg
+        .addr_not_avail => /ctrl/fail 'AddrNotAvailable msg
+        .net_unreach => /ctrl/fail 'NetworkUnreachable msg
+        .invalid_arg => /ctrl/fail 'InvalidArg msg
+        .unsupported => /ctrl/fail 'Unsupported msg
+        .io_error => /ctrl/fail 'NetIoError msg
+
+;;; Ambient non-blocking socket capability targeting buffer region `R`.
+public Net = effect R: Region.
+    ;;; Open a new non-blocking socket (`family`: `4` or `6`, `kind`: `1` = TCP, `2` = UDP).
+    socketRaw : fun family: U8, kind: U8 -> NetOpenResult
+    ;;; Close a socket handle.
+    closeRaw : fun h: SocketHandle -> ()
+    ;;; Bind `h` to local socket address `addr`.
+    bindRaw : fun h: SocketHandle, addr: addr/SocketAddr -> NetStatus
+    ;;; Mark TCP socket `h` as passive listening with `backlog`.
+    listenRaw : fun h: SocketHandle, backlog: I32 -> NetStatus
+    ;;; Accept one queued incoming TCP connection without blocking.
+    acceptRaw : fun h: SocketHandle -> NetAcceptResult
+    ;;; Initiate a non-blocking connection to `addr`.
+    connectRaw : fun h: SocketHandle, addr: addr/SocketAddr -> NetStatus
+    ;;; Query asynchronous connect completion status (`SO_ERROR`).
+    connectStatusRaw : fun h: SocketHandle -> NetStatus
+    ;;; Send bytes from `src` over connected socket `h`.
+    sendRaw : fun h: SocketHandle, src: str R -> NetTransferResult
+    ;;; Receive bytes into `dst` from connected socket `h`.
+    recvRaw : fun h: SocketHandle, dst: str R -> NetTransferResult
+    ;;; Send a datagram from `src` to `addr` via UDP socket `h`.
+    sendToRaw : fun h: SocketHandle, src: str R, addr: addr/SocketAddr -> NetTransferResult
+    ;;; Receive a datagram into `dst` and capture sender address via UDP socket `h`.
+    recvFromRaw : fun h: SocketHandle, dst: str R -> NetRecvFromResult
+    ;;; Shut down read and/or write half of connected socket `h`.
+    shutdownRaw : fun h: SocketHandle, how: ShutdownHow -> NetStatus
+    ;;; Query the bound local address of `h`.
+    localAddrRaw : fun h: SocketHandle -> NetAddrResult
+    ;;; Query the connected peer address of `h`.
+    peerAddrRaw : fun h: SocketHandle -> NetAddrResult
+    ;;; Set a socket option on `h`.
+    setOptRaw : fun h: SocketHandle, option: SockOpt, val_in: I32 -> NetStatus
+    ;;; Return an OS pollable descriptor for `/async/waitReadable` & `/async/waitWritable`, or `null` for virtual handlers.
+    pollFdRaw : fun h: SocketHandle -> opt I32
+
+;;; Ambient DNS hostname resolution capability.
+public Dns = effect.
+    ;;; Resolve `host` into up to 16 IPv4/IPv6 addresses.
+    resolveRaw : fun host: HostBuf -> DnsResolveResult

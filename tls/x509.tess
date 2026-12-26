@@ -1,0 +1,603 @@
+;;; X.509 v3 certificate parser, OS root trust store loader, PKCS#8 private key parser,
+;;; and RFC 5280 / RFC 6125 certificate chain & hostname/IP verifier.
+
+der = /tls/der
+crypto = /crypto
+addr = /net/addr
+
+private rt_tls_system_roots =
+    external "tess_rt"/"tls_system_roots"
+        fun dst: ptr $R buffer U8, dst_cap: USize, out_len: ptr $R2 USize -> I32
+        with [/mem/Write R, /mem/Write R2, /host/Interop]
+
+;; Standard OID DER value bytes (without tag/length).
+private oid_rsa_enc : array _ U8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]
+private oid_ec_pub : array _ U8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]
+private oid_p256 : array _ U8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]
+private oid_p384 : array _ U8 = [0x2B, 0x81, 0x04, 0x00, 0x22]
+private oid_ed25519 : array _ U8 = [0x2B, 0x65, 0x70]
+
+;; Signature algorithm OIDs.
+private oid_rsa_sha256 : array _ U8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B]
+private oid_rsa_sha384 : array _ U8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C]
+private oid_rsa_sha512 : array _ U8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D]
+private oid_rsa_pss : array _ U8 = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A]
+private oid_ecdsa_sha256 : array _ U8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]
+private oid_ecdsa_sha384 : array _ U8 = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03]
+private oid_sha256 : array _ U8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
+private oid_sha384 : array _ U8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02]
+private oid_sha512 : array _ U8 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03]
+
+;; Extension OIDs.
+private oid_ext_san : array _ U8 = [0x55, 0x1D, 0x11]
+private oid_ext_basic : array _ U8 = [0x55, 0x1D, 0x13]
+private oid_ext_key_usage : array _ U8 = [0x55, 0x1D, 0x0F]
+private oid_ext_eku : array _ U8 = [0x55, 0x1D, 0x25]
+private oid_eku_server_auth : array _ U8 = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+
+private oidEql = fun a: str $Ra, b: str 'Constant -> Bool with [/mem/Read Ra].
+    /mem/eql a b
+
+;;; Parsed subject public key inside an X.509 certificate.
+public PublicKey = fun R: Region -> Type.
+    union [/attr/tagged] {
+        ;;; RSA public key (`modulus`, `exponent` big-endian unsigned bytes).
+        .rsa: struct { .n: str R, .e: str R }
+        ;;; NIST P-256 uncompressed SEC1 public key (65 bytes).
+        .ecdsa_p256: str R
+        ;;; NIST P-384 uncompressed SEC1 public key (97 bytes).
+        .ecdsa_p384: str R
+        ;;; Ed25519 32-byte public key.
+        .ed25519: str R
+    }
+
+;;; Signature algorithm parsed from an X.509 `AlgorithmIdentifier`.
+public CertSigAlg = enum {
+    .rsa_pkcs1_sha256
+    .rsa_pkcs1_sha384
+    .rsa_pkcs1_sha512
+    .rsa_pss_sha256
+    .rsa_pss_sha384
+    .rsa_pss_sha512
+    .ecdsa_p256_sha256
+    .ecdsa_p384_sha384
+    .ed25519
+    .unsupported
+}
+
+;;; Parsed zero-copy X.509 v3 certificate referencing DER bytes in region `R`.
+public Certificate = fun R: Region -> Type.
+    struct {
+        ;;; Raw TBSCertificate DER bytes covered by the issuer's signature.
+        .tbs_raw: str R
+        ;;; Raw DER `issuer` Name TLV bytes (used for parent matching).
+        .issuer_raw: str R
+        ;;; Raw DER `subject` Name TLV bytes.
+        .subject_raw: str R
+        ;;; Validity start timestamp in Unix epoch seconds.
+        .not_before: I64 = 0
+        ;;; Validity end timestamp in Unix epoch seconds.
+        .not_after: I64 = 0
+        ;;; Parsed subject public key.
+        .pub_key: PublicKey R
+        ;;; Outer certificate signature algorithm.
+        .sig_alg: CertSigAlg = .unsupported
+        ;;; Raw signature bytes (from outer BIT STRING).
+        .sig_bytes: str R
+        ;;; `true` if `BasicConstraints.cA == TRUE`.
+        .is_ca: Bool = false
+        ;;; Optional `BasicConstraints.pathLenConstraint`.
+        .path_len: opt U32 = null
+        ;;; `true` if `KeyUsage` extension was present.
+        .has_key_usage: Bool = false
+        ;;; `true` if `KeyUsage.keyCertSign` bit is set.
+        .key_cert_sign: Bool = false
+        ;;; `true` if `ExtendedKeyUsage` extension was present.
+        .has_eku: Bool = false
+        ;;; `true` if `id-kp-serverAuth` was present in `ExtendedKeyUsage`.
+        .eku_server_auth: Bool = false
+        ;;; Raw DER `SubjectAlternativeName` extension SEQUENCE body (empty if absent).
+        .san_der: str R
+    }
+
+private parseSigAlg = fun r: ptr $Rr (der/DerReader $R) -> CertSigAlg with [
+    /mem/ReadWrite Rr
+    /mem/Read R
+    /ctrl/Err
+].
+    seq = local r.readSeq ()
+    oid = (seq.expect der/TAG_OID).val_bytes
+    if oidEql oid oid_rsa_sha256[..]. .rsa_pkcs1_sha256
+    else if oidEql oid oid_rsa_sha384[..]. .rsa_pkcs1_sha384
+    else if oidEql oid oid_rsa_sha512[..]. .rsa_pkcs1_sha512
+    else if oidEql oid oid_ecdsa_sha256[..]. .ecdsa_p256_sha256
+    else if oidEql oid oid_ecdsa_sha384[..]. .ecdsa_p384_sha384
+    else if oidEql oid oid_ed25519[..]. .ed25519
+    else if oidEql oid oid_rsa_pss[..].
+        ;; Parse RSASSA-PSS-params `[0] hashAlgorithm` (defaults to SHA-1 -> unsupported; require SHA-256/384/512).
+        when seq.isEmpty (). return .unsupported
+        pseq = local seq.readSeq ()
+        when pseq.readOptTag 0xA0 is val h_ctx.
+            hr = local (der/DerReader R).init h_ctx.val_bytes
+            hseq = local hr.readSeq ()
+            hoid = (hseq.expect der/TAG_OID).val_bytes
+            when oidEql hoid oid_sha256[..]. return .rsa_pss_sha256
+            when oidEql hoid oid_sha384[..]. return .rsa_pss_sha384
+            when oidEql hoid oid_sha512[..]. return .rsa_pss_sha512
+        .unsupported
+    else
+        .unsupported
+
+private parseSpki = fun r: ptr $Rr (der/DerReader $R) -> PublicKey R with [
+    /mem/ReadWrite Rr
+    /mem/Read R
+    /ctrl/Err
+].
+    spki = local r.readSeq ()
+    alg = local spki.readSeq ()
+    oid = (alg.expect der/TAG_OID).val_bytes
+    key_bits = spki.readBitString ()
+    if oidEql oid oid_rsa_enc[..].
+        kr = local (der/DerReader R).init key_bits
+        kseq = local kr.readSeq ()
+        n_b = kseq.readUintBytes ()
+        e_b = kseq.readUintBytes ()
+        .rsa { .n = n_b, .e = e_b }
+    else if oidEql oid oid_ec_pub[..].
+        curve = (alg.expect der/TAG_OID).val_bytes
+        if oidEql curve oid_p256[..].
+            when key_bits.len != 65 or key_bits[0] != 0x04.
+                /ctrl/fail 'InvalidCert "unsupported compressed or malformed P-256 SPKI"
+            .ecdsa_p256 key_bits
+        else if oidEql curve oid_p384[..].
+            when key_bits.len != 97 or key_bits[0] != 0x04.
+                /ctrl/fail 'InvalidCert "unsupported compressed or malformed P-384 SPKI"
+            .ecdsa_p384 key_bits
+        else
+            /ctrl/fail 'UnsupportedCertKey "unsupported EC curve OID in X.509 SPKI"
+    else if oidEql oid oid_ed25519[..].
+        when key_bits.len != 32. /ctrl/fail 'InvalidCert "invalid Ed25519 SPKI length"
+        .ed25519 key_bits
+    else
+        /ctrl/fail 'UnsupportedCertKey "unsupported X.509 public key algorithm"
+
+;;; Parse a single DER-encoded X.509 v3 certificate in region `R`.
+public parseCertificate = fun der_bytes: str $R -> Certificate R with [/mem/Read R, /ctrl/Err].
+    root = local (der/DerReader R).init der_bytes
+    cert_seq = local root.readSeq ()
+    unless root.isEmpty ().
+        /ctrl/fail 'InvalidCert "trailing bytes after X.509 Certificate SEQUENCE"
+
+    tbs_el = cert_seq.expect der/TAG_SEQUENCE
+    sig_alg = parseSigAlg @cert_seq
+    sig_bytes = cert_seq.readBitString ()
+
+    tbs = local (der/DerReader R).init tbs_el.val_bytes
+    ;; Optional `[0] EXPLICIT version` (default v1=0; v3=2).
+    _ = tbs.readOptTag 0xA0
+    ;; serialNumber
+    _ = tbs.expect der/TAG_INT
+    ;; tbs.signature AlgorithmIdentifier
+    _ = tbs.expect der/TAG_SEQUENCE
+    ;; issuer
+    issuer_el = tbs.expect der/TAG_SEQUENCE
+    ;; validity
+    val_seq = local tbs.readSeq ()
+    nb = der/parseDerTime (val_seq.next ())
+    na = der/parseDerTime (val_seq.next ())
+    ;; subject
+    subject_el = tbs.expect der/TAG_SEQUENCE
+    ;; subjectPublicKeyInfo
+    pub_key = parseSpki @tbs
+
+    ;; Skip optional issuerUniqueID [1] and subjectUniqueID [2].
+    _ = tbs.readOptTag 0x81
+    _ = tbs.readOptTag 0x82
+
+    is_ca = local false
+    path_len = local (opt U32) null
+    has_ku = local false
+    ku_cert_sign = local false
+    has_eku = local false
+    eku_srv = local false
+    san_der = local der_bytes[0 ..< 0]
+
+    ;; Optional `[3] EXPLICIT extensions`.
+    when tbs.readOptTag 0xA3 is val ext_wrap.
+        ewr = local (der/DerReader R).init ext_wrap.val_bytes
+        exts = local ewr.readSeq ()
+        while not exts.isEmpty ().
+            ext = local exts.readSeq ()
+            eoid = (ext.expect der/TAG_OID).val_bytes
+            ;; Optional `critical BOOLEAN DEFAULT FALSE`.
+            _ = ext.readOptTag der/TAG_BOOL
+            eval = (ext.expect der/TAG_OCTET_STRING).val_bytes
+            if oidEql eoid oid_ext_basic[..].
+                br = local (der/DerReader R).init eval
+                bseq = local br.readSeq ()
+                when bseq.readOptTag der/TAG_BOOL is val ca_el.
+                    when ca_el.val_bytes.len == 1 and ca_el.val_bytes[0] != 0.
+                        is_ca <- true
+                when not bseq.isEmpty () and bseq.peekTag () == val der/TAG_INT.
+                    pl = bseq.readU64 ()
+                    path_len <- if pl > 100. U32 100 else /instr/castWrap U32 pl
+            else if oidEql eoid oid_ext_key_usage[..].
+                has_ku <- true
+                kr = local (der/DerReader R).init eval
+                kel = kr.expect der/TAG_BIT_STRING
+                ;; Bit 5 (MSB-first = `0x04` in first byte) is `keyCertSign`.
+                when kel.val_bytes.len >= 2 and kel.val_bytes[1] band 0x04 != 0.
+                    ku_cert_sign <- true
+            else if oidEql eoid oid_ext_eku[..].
+                has_eku <- true
+                er = local (der/DerReader R).init eval
+                eseq = local er.readSeq ()
+                while not eseq.isEmpty ().
+                    uoid = (eseq.expect der/TAG_OID).val_bytes
+                    when oidEql uoid oid_eku_server_auth[..].
+                        eku_srv <- true
+            else when oidEql eoid oid_ext_san[..].
+                sr = local (der/DerReader R).init eval
+                sseq = sr.expect der/TAG_SEQUENCE
+                san_der <- sseq.val_bytes
+
+    (Certificate R){
+        .tbs_raw = tbs_el.raw
+        .issuer_raw = issuer_el.raw
+        .subject_raw = subject_el.raw
+        .not_before = nb
+        .not_after = na
+        .pub_key = pub_key
+        .sig_alg = sig_alg
+        .sig_bytes = sig_bytes
+        .is_ca = is_ca
+        .path_len = path_len
+        .has_key_usage = has_ku
+        .key_cert_sign = ku_cert_sign
+        .has_eku = has_eku
+        .eku_server_auth = eku_srv
+        .san_der = san_der
+    }
+
+;;; Verify that `issuer_key` produced `cert`'s cryptographic signature over `cert.tbs_raw`.
+public verifyCertSignature = fun
+    cert: ptr $Rc (Certificate $R1)
+    issuer_key: ptr $Rk (PublicKey $R2)
+-> Bool with [/mem/Read Rc, /mem/Read Rk, /mem/Read R1, /mem/Read R2].
+    match issuer_key.*.
+        .rsa rk => match cert.sig_alg.
+            .rsa_pkcs1_sha256 => crypto/rsaVerifyPkcs1v15 .sha256 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            .rsa_pkcs1_sha384 => crypto/rsaVerifyPkcs1v15 .sha384 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            .rsa_pkcs1_sha512 => crypto/rsaVerifyPkcs1v15 .sha512 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            .rsa_pss_sha256 => crypto/rsaVerifyPss .sha256 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            .rsa_pss_sha384 => crypto/rsaVerifyPss .sha384 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            .rsa_pss_sha512 => crypto/rsaVerifyPss .sha512 rk.n rk.e cert.tbs_raw cert.sig_bytes
+            _ => false
+        .ecdsa_p256 pk =>
+            if cert.sig_alg == .ecdsa_p256_sha256.
+                crypto/p256VerifyDer pk cert.tbs_raw cert.sig_bytes
+            else false
+        .ecdsa_p384 pk =>
+            if cert.sig_alg == .ecdsa_p384_sha384.
+                crypto/p384VerifyDer pk cert.tbs_raw cert.sig_bytes
+            else false
+        .ed25519 pk =>
+            if cert.sig_alg == .ed25519.
+                crypto/ed25519Verify pk cert.tbs_raw cert.sig_bytes
+            else false
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private eqFoldAscii = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
+    when a.len != b.len. return false
+    i = local USize 0
+    while i < a.len.
+        when asciiLower a[i] != asciiLower b[i]. return false
+        i <- i + 1
+    true
+
+;;; RFC 6125 DNS name & single-leftmost-label wildcard matching (`*.example.com` matches `a.example.com` only).
+public matchDnsName = fun pattern: str $Rp, host: str $Rh -> Bool with [/mem/Read Rp, /mem/Read Rh].
+    p = if
+        pattern.len > 0
+        pattern[pattern.len - 1] == '.'
+    .
+        pattern[0 ..< pattern.len - 1] else pattern
+    h = if host.len > 0 and host[host.len - 1] == '.'. host[0 ..< host.len - 1] else host
+    when p.len == 0 or h.len == 0. return false
+    if /str/startsWith p "*.".
+        suffix = p[1 ..< p.len]
+        ;; Reject wildcards with fewer than two remaining labels (e.g. `*.com`) or extra `*`.
+        dots = local USize 0
+        k = local USize 1
+        while k < suffix.len.
+            when suffix[k] == '*'. return false
+            when suffix[k] == '.'. dots <- dots + 1
+            k <- k + 1
+        when dots == 0. return false
+        ;; Match exactly one non-empty leftmost label in `h`.
+        first_dot = local USize 0
+        found = local false
+        i = local USize 0
+        while i < h.len.
+            when h[i] == '.'.
+                first_dot <- i
+                found <- true
+                break
+            i <- i + 1
+        when not found or first_dot == 0. return false
+        eqFoldAscii suffix h[first_dot ..< h.len]
+    else
+        ;; Reject partial wildcards like `a*.example.com`.
+        i = local USize 0
+        while i < p.len.
+            when p[i] == '*'. return false
+            i <- i + 1
+        eqFoldAscii p h
+
+;;; Verify that `cert`'s `SubjectAlternativeName` extension matches `server_name` (IP literal or DNS hostname).
+public verifyHostname = fun cert: ptr $Rc (Certificate $R), server_name: str $Rs -> Bool with [
+    /mem/Read Rc
+    /mem/Read R
+    /mem/Read Rs
+].
+    when cert.san_der.len == 0. return false
+    ip_opt = addr/IpAddr.parse server_name
+    r = local (der/DerReader R).init cert.san_der
+    while not r.isEmpty ().
+        el = (r.next ()) catch return false
+        if ip_opt is val want_ip.
+            ;; SAN `iPAddress [7]` (`0x87`): 4 bytes for IPv4, 16 bytes for IPv6.
+            when el.tag == 0x87.
+                match want_ip.
+                    .v4 v4 => when
+                        el.val_bytes.len == 4
+                        /mem/eql el.val_bytes v4.octets[..]
+                    .
+                        return true
+                    .v6 v6 => when
+                        el.val_bytes.len == 16
+                        /mem/eql el.val_bytes v6.octets[..]
+                    .
+                        return true
+        else
+            ;; SAN `dNSName [2]` (`0x82`).
+            when el.tag == 0x82 and matchDnsName el.val_bytes server_name.
+                return true
+    false
+
+;;; Collection of trusted DER root CA certificates stored in region `R`.
+public TrustStore = fun R: Region -> Type.
+    newtype struct {
+        ;;; Owned DER-encoded trusted root certificates.
+        .roots: /mem/ArrayList R (/mem/ArrayList R U8) = (/mem/ArrayList R (/mem/ArrayList R U8)).empty
+    } with
+        ;;; Create an empty trust store.
+        empty = Self{}
+
+        ;;; Free all stored root certificates.
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            sl = self.roots.slice ()
+            i = local USize 0
+            while i < sl.len.
+                sl[i].deinit ()
+                i <- i + 1
+            self.roots.deinit ()
+
+        ;;; Return the number of loaded trusted root certificates.
+        len = fun self: ptr $Rs Self -> USize with [/mem/Read Rs]. self.roots.len ()
+
+        ;;; Add a single DER-encoded root CA certificate to this store.
+        addDer = fun self: ptr $Rs Self, der_bytes: str $Rd -> () with [
+            /mem/ReadWrite Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            buf = local (/mem/ArrayList R U8).empty
+            unwind defer buf.deinit ()
+            buf.appendSlice der_bytes
+            self.roots.append buf
+
+        ;;; Parse all `CERTIFICATE` blocks from a PEM bundle and add them to this store.
+        loadPem = fun self: ptr $Rs Self, pem_bytes: str $Rp -> USize with [
+            /mem/ReadWrite Rs
+            /mem/Read Rp
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ].
+            added = local USize 0
+            it = local (crypto/PemIter Rp).init pem_bytes
+            loop do
+                blk_opt = (it.next R) catch break
+                blk = local blk_opt orelse break
+                if /str/eql blk.label "CERTIFICATE".
+                    self.roots.append blk.der
+                    added <- added + 1
+                else
+                    blk.deinit ()
+            added
+
+        ;;; Load the host OS root CA trust store (`$SSL_CERT_FILE`, Linux/macOS PEM bundles, or Windows `crypt32.dll`).
+        loadSystemRoots = fun self: ptr $Rs Self -> USize with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /fs/FsRead R
+            /host/Interop
+            /ctrl/Err
+        ].
+            ;; Windows `crypt32.dll` binary root enumeration (`[u32_le len][der]...`).
+            need = local USize 0
+            probe_rc = rt_tls_system_roots (/mem/emptySlice R U8).ptr 0 @need
+            when (probe_rc == 0 or probe_rc == 3) and need > 0.
+                raw = /mem/alloc R U8 need
+                defer /mem/free raw
+                got = local USize 0
+                when rt_tls_system_roots raw.ptr raw.len @got == 0 and got > 0.
+                    added = local USize 0
+                    pos = local USize 0
+                    while pos + 4 <= got.
+                        clen = USize (/bits/readLeU32 raw[0 ..< got] pos)
+                        pos <- pos + 4
+                        when clen == 0 or pos + clen > got. break
+                        self.addDer raw[pos ..< pos + clen]
+                        added <- added + 1
+                        pos <- pos + clen
+                    when added > 0. return added
+
+            ;; Explicit `$SSL_CERT_FILE` override.
+            env_opt : opt str 'Constant = (/host/envGet "SSL_CERT_FILE") catch null
+            when env_opt is val ep, ep.len > 0.
+                data_opt : opt str R = (/fs/readFile R ep) catch null
+                when data_opt is val data.
+                    defer when data.len > 0. /mem/free data
+                    n = self.loadPem data
+                    when n > 0. return n
+
+            ;; Standard Linux & macOS system CA bundle paths.
+            paths : array _ str 'Constant = [
+                "/etc/ssl/certs/ca-certificates.crt"
+                "/etc/pki/tls/certs/ca-bundle.crt"
+                "/etc/ssl/ca-bundle.pem"
+                "/etc/ssl/cert.pem"
+                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+            ]
+            i = local USize 0
+            while i < paths.len.
+                data_opt : opt str R = (/fs/readFile R paths[i]) catch null
+                when data_opt is val data.
+                    defer when data.len > 0. /mem/free data
+                    n = self.loadPem data
+                    when n > 0. return n
+                i <- i + 1
+            0
+
+        ;;; Verify a server certificate chain (`chain_der[0]` is leaf, followed by intermediates)
+        ;;; against `server_name` and `now_unix_sec`, returning the validated leaf certificate.
+        verifyChain = fun
+            self: ptr $Rs Self
+            chain_der: ptr $Rc slice str $Rd
+            server_name: str $Rn
+            now_unix_sec: I64
+        -> Certificate Rd with [
+            /mem/Read Rs
+            /mem/Read Rc
+            /mem/Read Rd
+            /mem/Read Rn
+            /mem/Read R
+            /ctrl/Err
+        ].
+            when chain_der.len == 0 or chain_der.len > 16.
+                /ctrl/fail 'InvalidCertChain "certificate chain is empty or exceeds depth 16"
+            leaf = local parseCertificate chain_der[0]
+            when now_unix_sec < leaf.not_before or now_unix_sec > leaf.not_after.
+                /ctrl/fail 'CertExpired "server certificate is expired or not yet valid"
+            when leaf.has_eku and not leaf.eku_server_auth.
+                /ctrl/fail 'InvalidCert "server certificate lacks id-kp-serverAuth EKU"
+            unless verifyHostname @leaf server_name.
+                /ctrl/fail 'CertHostnameMismatch "server certificate SAN does not match hostname"
+
+            ;; Walk from leaf up through presented intermediates until anchored in `self.roots`.
+            cur = local leaf
+            depth = local USize 0
+            used_inter = local [false] ** 16
+            used_inter[0] <- true
+
+            loop do
+                ;; First check if any trusted root directly signs `cur`.
+                roots_sl = self.roots.slice ()
+                ri = local USize 0
+                while ri < roots_sl.len.
+                    r_opt : opt (Certificate R) = (parseCertificate (roots_sl[ri].slice ())) catch null
+                    when r_opt is val rc_val.
+                        rc = local rc_val
+                        when /mem/eql cur.issuer_raw rc.subject_raw.
+                            when now_unix_sec >= rc.not_before and now_unix_sec <= rc.not_after.
+                                when verifyCertSignature @cur (@rc.pub_key).
+                                    return leaf
+                    ri <- ri + 1
+
+                ;; Otherwise find an unused intermediate in `chain_der` matching `cur.issuer_raw`.
+                found_parent = local false
+                ci = local USize 1
+                while ci < chain_der.len.
+                    unless used_inter[ci].
+                        p_opt : opt (Certificate Rd) = (parseCertificate chain_der[ci]) catch null
+                        when p_opt is val pc_val.
+                            pc = local pc_val
+                            when /mem/eql cur.issuer_raw pc.subject_raw.
+                                when now_unix_sec < pc.not_before or now_unix_sec > pc.not_after.
+                                    /ctrl/fail 'CertExpired "intermediate CA certificate expired or not yet valid"
+                                unless pc.is_ca.
+                                    /ctrl/fail 'InvalidCertChain "intermediate certificate is not a CA"
+                                when pc.has_key_usage and not pc.key_cert_sign.
+                                    /ctrl/fail 'InvalidCertChain "intermediate CA lacks keyCertSign"
+                                when pc.path_len is val pl, depth > USize pl.
+                                    /ctrl/fail 'InvalidCertChain "intermediate CA pathLenConstraint exceeded"
+                                unless verifyCertSignature @cur (@pc.pub_key).
+                                    /ctrl/fail 'InvalidCertSignature "certificate chain signature verification failed"
+                                used_inter[ci] <- true
+                                cur <- pc
+                                depth <- depth + 1
+                                found_parent <- true
+                                break
+                    ci <- ci + 1
+                unless found_parent.
+                    /ctrl/fail 'CertUntrusted "certificate chain does not terminate at a trusted root CA"
+
+;;; Parsed PKCS#8 private key supported by the pure-Tess TLS 1.3 server (`Ed25519` or `P-256`).
+public PrivateKey = union [/attr/tagged] {
+    ;;; 32-byte Ed25519 private seed.
+    .ed25519: array 32 U8
+    ;;; 32-byte big-endian NIST P-256 private scalar.
+    .ecdsa_p256: array 32 U8
+}
+
+;;; Parse a DER PKCS#8 `PrivateKeyInfo` (or SEC1 `ECPrivateKey`) into a `PrivateKey`.
+public parsePrivateKeyDer = fun der_bytes: str $R -> PrivateKey with [/mem/Read R, /ctrl/Err].
+    r = local (der/DerReader R).init der_bytes
+    seq = local r.readSeq ()
+    ver = seq.readU64 ()
+    when ver == 0 and seq.peekTag () == val der/TAG_SEQUENCE.
+        ;; PKCS#8 PrivateKeyInfo: version(0), algorithm(AlgorithmIdentifier), privateKey(OCTET STRING).
+        alg = local seq.readSeq ()
+        oid = (alg.expect der/TAG_OID).val_bytes
+        pk_oct = (seq.expect der/TAG_OCTET_STRING).val_bytes
+        if oidEql oid oid_ed25519[..].
+            ir = local (der/DerReader R).init pk_oct
+            seed_bytes = (ir.expect der/TAG_OCTET_STRING).val_bytes
+            when seed_bytes.len != 32. /ctrl/fail 'InvalidKey "Ed25519 PKCS#8 seed must be 32 bytes"
+            seed = local [U8 0] ** 32
+            /mem/move seed[..] seed_bytes
+            return .ed25519 seed
+        else when oidEql oid oid_ec_pub[..].
+            curve = (alg.expect der/TAG_OID).val_bytes
+            unless oidEql curve oid_p256[..].
+                /ctrl/fail 'UnsupportedKey "only P-256 and Ed25519 server private keys are supported"
+            ir = local (der/DerReader R).init pk_oct
+            ec_seq = local ir.readSeq ()
+            _ = ec_seq.expect der/TAG_INT
+            d_bytes = (ec_seq.expect der/TAG_OCTET_STRING).val_bytes
+            when d_bytes.len > 32. /ctrl/fail 'InvalidKey "P-256 private key exceeds 32 bytes"
+            scalar = local [U8 0] ** 32
+            /mem/move scalar[32 - d_bytes.len ..< 32] d_bytes
+            return .ecdsa_p256 scalar
+        /ctrl/fail 'UnsupportedKey "unsupported PKCS#8 private key algorithm"
+
+    when ver == 1 and seq.peekTag () == val der/TAG_OCTET_STRING.
+        ;; Raw SEC1 ECPrivateKey (RFC 5915): version(1), privateKey(OCTET STRING).
+        d_bytes = (seq.expect der/TAG_OCTET_STRING).val_bytes
+        when d_bytes.len > 32. /ctrl/fail 'InvalidKey "SEC1 P-256 private key exceeds 32 bytes"
+        scalar = local [U8 0] ** 32
+        /mem/move scalar[32 - d_bytes.len ..< 32] d_bytes
+        return .ecdsa_p256 scalar
+
+    /ctrl/fail 'InvalidKey "unrecognized private key DER structure"

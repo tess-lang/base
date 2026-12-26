@@ -1,0 +1,967 @@
+;;; Cross-platform capability-based TCP/UDP sockets, IPv4/IPv6/CIDR addresses, pure-Tess RFC 1035 DNS,
+;;; colorless `/async/Async` readiness integration, and freestanding `MemoryNet` testing (`/net/*`).
+
+public addr = /net/addr
+public types = /net/types
+public dns = /net/dns
+public memory = /net/memory
+
+public RawSockAddr = /net/addr/RawSockAddr
+public IpV4 = /net/addr/IpV4
+public IpV6 = /net/addr/IpV6
+public IpAddr = /net/addr/IpAddr
+public SocketAddr = /net/addr/SocketAddr
+public IpNet = /net/addr/IpNet
+
+public SocketHandle = /net/types/SocketHandle
+public NetStatus = /net/types/NetStatus
+public ShutdownHow = /net/types/ShutdownHow
+public SockOpt = /net/types/SockOpt
+public HostBuf = /net/types/HostBuf
+public NetOpenResult = /net/types/NetOpenResult
+public NetAcceptResult = /net/types/NetAcceptResult
+public NetTransferResult = /net/types/NetTransferResult
+public NetRecvFromResult = /net/types/NetRecvFromResult
+public NetAddrResult = /net/types/NetAddrResult
+public DnsResolveResult = /net/types/DnsResolveResult
+public Net = /net/types/Net
+public Dns = /net/types/Dns
+
+public NetSimConfig = /net/memory/NetSimConfig
+public MemoryNet = /net/memory/MemoryNet
+
+private rt_net_socket =
+    external "tess_rt"/"net_socket"
+        fun family: U8, kind: U8 -> I32
+        with [/host/Interop]
+
+private rt_net_close =
+    external "tess_rt"/"net_close"
+        fun fd: I32 -> ()
+        with [/host/Interop]
+
+private rt_net_bind =
+    external "tess_rt"/"net_bind"
+        fun fd: I32, a: ptr $R RawSockAddr -> I32
+        with [/mem/Read R, /host/Interop]
+
+private rt_net_listen =
+    external "tess_rt"/"net_listen"
+        fun fd: I32, backlog: I32 -> I32
+        with [/host/Interop]
+
+private rt_net_accept =
+    external "tess_rt"/"net_accept"
+        fun fd: I32, out_peer: ptr $R1 RawSockAddr, out_fd: ptr $R2 I32 -> I32
+        with [/mem/Write R1, /mem/Write R2, /host/Interop]
+
+private rt_net_connect =
+    external "tess_rt"/"net_connect"
+        fun fd: I32, a: ptr $R RawSockAddr -> I32
+        with [/mem/Read R, /host/Interop]
+
+private rt_net_connect_status =
+    external "tess_rt"/"net_connect_status"
+        fun fd: I32 -> I32
+        with [/host/Interop]
+
+private rt_net_send =
+    external "tess_rt"/"net_send"
+        fun fd: I32, src: ptr $R buffer U8, len: USize, out_n: ptr $R2 USize -> I32
+        with [/mem/Read R, /mem/Write R2, /host/Interop]
+
+private rt_net_recv =
+    external "tess_rt"/"net_recv"
+        fun fd: I32, dst: ptr $R buffer U8, len: USize, out_n: ptr $R2 USize -> I32
+        with [/mem/Write R, /mem/Write R2, /host/Interop]
+
+private rt_net_sendto =
+    external "tess_rt"/"net_sendto"
+        fun fd: I32, src: ptr $R buffer U8, len: USize, a: ptr $Ra RawSockAddr, out_n: ptr $R2 USize -> I32
+        with [/mem/Read R, /mem/Read Ra, /mem/Write R2, /host/Interop]
+
+private rt_net_recvfrom =
+    external "tess_rt"/"net_recvfrom"
+        fun fd: I32, dst: ptr $R buffer U8, len: USize, out_peer: ptr $Rp RawSockAddr, out_n: ptr $R2 USize -> I32
+        with [/mem/Write R, /mem/Write Rp, /mem/Write R2, /host/Interop]
+
+private rt_net_shutdown =
+    external "tess_rt"/"net_shutdown"
+        fun fd: I32, how: U8 -> I32
+        with [/host/Interop]
+
+private rt_net_local_addr =
+    external "tess_rt"/"net_local_addr"
+        fun fd: I32, out_addr: ptr $R RawSockAddr -> I32
+        with [/mem/Write R, /host/Interop]
+
+private rt_net_peer_addr =
+    external "tess_rt"/"net_peer_addr"
+        fun fd: I32, out_addr: ptr $R RawSockAddr -> I32
+        with [/mem/Write R, /host/Interop]
+
+private rt_net_set_opt =
+    external "tess_rt"/"net_set_opt"
+        fun fd: I32, option: U32, val_in: I32 -> I32
+        with [/host/Interop]
+
+private rt_net_dns_resolve =
+    external "tess_rt"/"net_dns_resolve"
+        fun host_ptr: ptr $Rh buffer U8, host_len: USize, out_addrs: ptr $Ro RawSockAddr, max_addrs: U32, out_count: ptr $Rc U32 -> I32
+        with [/mem/Read Rh, /mem/Write Ro, /mem/Write Rc, /host/Interop]
+
+private rt_poll_fd2 =
+    external "tess_rt"/"poll_fd2"
+        fun fd: I32, events: U32, wake_fd: I32, timeout_ms: I64 -> I32
+        with [/host/Interop]
+
+private optCode = fun o: SockOpt -> U32.
+    match o.
+        .reuse_addr => 1
+        .no_delay => 2
+        .keep_alive => 3
+        .broadcast => 4
+        .ipv6_only => 5
+        .rcv_buf => 6
+        .snd_buf => 7
+        .ttl => 8
+
+private howCode = fun h: ShutdownHow -> U8.
+    match h.
+        .read => 0
+        .write => 1
+        .both => 2
+
+private blockPoll = fun R: Region, h: SocketHandle, is_write: Bool -> () with [
+    Net R
+    /host/Interop
+].
+    when (Net R).pollFdRaw h is val fd.
+        ev : U32 = if is_write. /async/POLL_WRITE else /async/POLL_READ
+        _ = rt_poll_fd2 fd ev -1 -1
+
+private waitSocket = fun R: Region, h: SocketHandle, is_write: Bool -> () with [
+    Net R
+    /async/Async
+].
+    match (Net R).pollFdRaw h.
+        val fd => if is_write. /async/waitWritable fd else /async/waitReadable fd
+        null => /async/yieldNow ()
+
+;;; Discharge ambient `Net R` against live host OS sockets via `tess_rt/net_*`.
+public hostNet = fun
+    R: Region
+    body: fun -> $O with [Net R, ...$Rest]
+-> O with [/mem/ReadWrite R, /host/Interop, ...Rest].
+    do body () where
+        (Net R).socketRaw family kind => do
+            fd = rt_net_socket family kind
+            if fd < 0. NetOpenResult{ .status = .io_error }
+            else NetOpenResult{ .status = .ok, .handle = SocketHandle fd }
+        (Net R).closeRaw h => rt_net_close (I32 h)
+        (Net R).bindRaw h a => do
+            raw = local a.toRaw ()
+            types/statusFromCode (rt_net_bind (I32 h) @raw)
+        (Net R).listenRaw h backlog => types/statusFromCode (rt_net_listen (I32 h) backlog)
+        (Net R).acceptRaw h => do
+            peer_raw = local RawSockAddr{}
+            cfd = local I32 (-1)
+            rc = rt_net_accept (I32 h) @peer_raw @cfd
+            st = types/statusFromCode rc
+            if st != .ok. NetAcceptResult{ .status = st }
+            else
+                peer = SocketAddr.fromRaw peer_raw orelse SocketAddr{}
+                NetAcceptResult{ .status = .ok, .handle = SocketHandle cfd, .peer = peer }
+        (Net R).connectRaw h a => do
+            raw = local a.toRaw ()
+            types/statusFromCode (rt_net_connect (I32 h) @raw)
+        (Net R).connectStatusRaw h => types/statusFromCode (rt_net_connect_status (I32 h))
+        (Net R).sendRaw h src => do
+            n = local USize 0
+            rc = rt_net_send (I32 h) src.ptr src.len @n
+            NetTransferResult{ .status = types/statusFromCode rc, .count = n }
+        (Net R).recvRaw h dst => do
+            n = local USize 0
+            rc = rt_net_recv (I32 h) dst.ptr dst.len @n
+            NetTransferResult{ .status = types/statusFromCode rc, .count = n }
+        (Net R).sendToRaw h src a => do
+            raw = local a.toRaw ()
+            n = local USize 0
+            rc = rt_net_sendto (I32 h) src.ptr src.len @raw @n
+            NetTransferResult{ .status = types/statusFromCode rc, .count = n }
+        (Net R).recvFromRaw h dst => do
+            peer_raw = local RawSockAddr{}
+            n = local USize 0
+            rc = rt_net_recvfrom (I32 h) dst.ptr dst.len @peer_raw @n
+            st = types/statusFromCode rc
+            if st != .ok. NetRecvFromResult{ .status = st }
+            else
+                peer = SocketAddr.fromRaw peer_raw orelse SocketAddr{}
+                NetRecvFromResult{ .status = .ok, .count = n, .peer = peer }
+        (Net R).shutdownRaw h how => types/statusFromCode (rt_net_shutdown (I32 h) (howCode how))
+        (Net R).localAddrRaw h => do
+            raw = local RawSockAddr{}
+            rc = rt_net_local_addr (I32 h) @raw
+            st = types/statusFromCode rc
+            if st != .ok. NetAddrResult{ .status = st }
+            else
+                a = SocketAddr.fromRaw raw orelse return NetAddrResult{ .status = .io_error }
+                NetAddrResult{ .status = .ok, .addr = a }
+        (Net R).peerAddrRaw h => do
+            raw = local RawSockAddr{}
+            rc = rt_net_peer_addr (I32 h) @raw
+            st = types/statusFromCode rc
+            if st != .ok. NetAddrResult{ .status = st }
+            else
+                a = SocketAddr.fromRaw raw orelse return NetAddrResult{ .status = .io_error }
+                NetAddrResult{ .status = .ok, .addr = a }
+        (Net R).setOptRaw h option v => types/statusFromCode (rt_net_set_opt (I32 h) (optCode option) v)
+        (Net R).pollFdRaw h => if h.isValid (). I32 h else null
+
+;;; Query a single DNS server over UDP (with TCP fallback on TC=1) using pure-Tess RFC 1035 framing.
+public queryDnsServer = fun
+    R: Region
+    server: SocketAddr
+    host: str $Rh
+    qtype: U16
+    tx_id: U16
+    timeout_ms: I64 = 2000
+-> dns/DnsReply R with [
+    /mem/Read Rh
+    /mem/ReadWrite R
+    /mem/Alloc R
+    Net R
+    /host/Interop
+    /ctrl/Err
+].
+    qbuf = /mem/alloc R U8 512
+    defer /mem/free qbuf
+    qlen = dns/encodeQuery tx_id host qtype qbuf
+
+    rbuf = /mem/alloc R U8 1500
+    defer /mem/free rbuf
+
+    fam : U8 = if server.ip.isV4 (). 4 else 6
+    ores = (Net R).socketRaw fam 2
+    types/failNetStatus ores.status "failed to open UDP DNS socket"
+    h = ores.handle
+    defer (Net R).closeRaw h
+
+    sres = (Net R).sendToRaw h qbuf[0 ..< qlen] server
+    types/failNetStatus sres.status "failed to send DNS query"
+
+    rlen = local USize 0
+    loop do
+        rr = (Net R).recvFromRaw h rbuf
+        when rr.status == .ok.
+            rlen <- rr.count
+            break
+        when rr.status == .would_block.
+            when (Net R).pollFdRaw h is val fd.
+                pr = rt_poll_fd2 fd /async/POLL_READ -1 timeout_ms
+                when pr <= 0. /ctrl/fail 'TimedOut "DNS UDP query timed out"
+                continue
+            /ctrl/fail 'TimedOut "DNS UDP query timed out"
+        types/failNetStatus rr.status "failed to receive DNS response"
+
+    reply = local dns/decodeResponse R rbuf[0 ..< rlen] tx_id
+    unless reply.truncated. return reply
+    reply.deinit ()
+
+    ;; Truncated UDP reply (`TC=1`): retry over TCP with 2-byte big-endian RFC 1035 length prefix.
+    tc_sock = local (TcpStream R).connect server
+    defer tc_sock.close ()
+    tcp_req = /mem/alloc R U8 (qlen + 2)
+    defer /mem/free tcp_req
+    tcp_req[0] <- /instr/castWrap U8 (qlen bshr 8)
+    tcp_req[1] <- /instr/castWrap U8 qlen
+    /mem/move tcp_req[2 ..< qlen + 2] qbuf[0 ..< qlen]
+    tc_sock.writeAll tcp_req
+
+    hdr = /mem/alloc R U8 2
+    defer /mem/free hdr
+    got_h = tc_sock.readExact hdr
+    unless got_h. /ctrl/fail 'InvalidDnsPacket "truncated DNS TCP length header"
+    resp_len = USize (/bits/readBeU16 hdr 0)
+    when resp_len < 12 or resp_len > 65535.
+        /ctrl/fail 'InvalidDnsPacket "invalid DNS TCP response length"
+    tbuf = /mem/alloc R U8 resp_len
+    defer /mem/free tbuf
+    unless tc_sock.readExact tbuf.
+        /ctrl/fail 'InvalidDnsPacket "truncated DNS TCP response payload"
+    dns/decodeResponse R tbuf tx_id
+
+private resolvePureTessHost = fun host: str $Rh -> DnsResolveResult with [
+    /mem/Read Rh
+    /host/Interop
+].
+    res = local DnsResolveResult{ .status = .io_error }
+    ;; Try literal IP and `localhost` first.
+    when IpAddr.parse host is val ip.
+        res.addrs[0] <- ip
+        res.count <- 1
+        res.status <- .ok
+        return res
+    when /str/eql host "localhost" or /str/eql host "LOCALHOST".
+        res.addrs[0] <- .v4 IpV4.localhost
+        res.addrs[1] <- .v6 IpV6.localhost
+        res.count <- 2
+        res.status <- .ok
+        return res
+
+    ;; Pure-Tess `/etc/hosts` + `/etc/resolv.conf` + UDP RFC 1035 resolver (works under Linux `--libc=none`).
+    :'Dns do
+        do
+            hostNet 'Dns fun.
+                ;; Check `/etc/hosts`.
+                hosts_opt : opt str 'Dns = (/fs/readFile 'Dns "/etc/hosts") catch null
+                when hosts_opt is val hbytes.
+                    defer when hbytes.len > 0. /mem/free hbytes
+                    found = local (/mem/ArrayList 'Dns IpAddr).empty
+                    defer found.deinit ()
+                    dns/parseEtcHosts hbytes host @found
+                    fsl = found.slice ()
+                    fi = local USize 0
+                    while fi < fsl.len and res.count < 16.
+                        res.addrs[USize res.count] <- fsl[fi]
+                        res.count <- res.count + 1
+                        fi <- fi + 1
+                    when res.count > 0.
+                        res.status <- .ok
+                        return ()
+
+                ;; Parse nameservers from `/etc/resolv.conf` (fallback to 1.1.1.1 / 8.8.8.8).
+                ns_list = local (/mem/ArrayList 'Dns IpAddr).empty
+                defer ns_list.deinit ()
+                rc_opt : opt str 'Dns = (/fs/readFile 'Dns "/etc/resolv.conf") catch null
+                when rc_opt is val rbytes.
+                    defer when rbytes.len > 0. /mem/free rbytes
+                    dns/parseResolvConf rbytes @ns_list
+                when ns_list.len () == 0.
+                    ns_list.append (.v4 (IpV4.init 1 1 1 1))
+                    ns_list.append (.v4 (IpV4.init 8 8 8 8))
+
+                nss = ns_list.slice ()
+                ni = local USize 0
+                while ni < nss.len and res.count == 0.
+                    srv = SocketAddr{ .ip = nss[ni], .port = 53 }
+                    tx_a : U16 = /instr/castWrap U16 (/hash/fnv1aBytes host bxor U64 (ni + 0x1337))
+                    rep_a_opt : opt (dns/DnsReply 'Dns) = (queryDnsServer 'Dns srv host dns/TYPE_A tx_a 2000) catch null
+                    when rep_a_opt is val rep_a.
+                        rl = local rep_a
+                        defer rl.deinit ()
+                        asl = rl.addrs.slice ()
+                        ai = local USize 0
+                        while ai < asl.len and res.count < 16.
+                            res.addrs[USize res.count] <- asl[ai]
+                            res.count <- res.count + 1
+                            ai <- ai + 1
+                    when res.count < 16.
+                        tx_aaaa : U16 = /instr/castWrap U16 (U32 tx_a + 1)
+                        rep_aaaa_opt : opt (dns/DnsReply 'Dns) = (queryDnsServer 'Dns srv host dns/TYPE_AAAA tx_aaaa 2000) catch null
+                        when rep_aaaa_opt is val rep_aaaa.
+                            rl6 = local rep_aaaa
+                            defer rl6.deinit ()
+                            asl6 = rl6.addrs.slice ()
+                            ai6 = local USize 0
+                            while ai6 < asl6.len and res.count < 16.
+                                res.addrs[USize res.count] <- asl6[ai6]
+                                res.count <- res.count + 1
+                                ai6 <- ai6 + 1
+                    ni <- ni + 1
+                when res.count > 0. res.status <- .ok
+        where
+            /mem/systemAllocator 'Dns
+            /fs/hostFsRead 'Dns
+            /ctrl/Unwind _ => ()
+    res
+
+;;; Discharge ambient `Dns` using OS `getaddrinfo` when available, falling back automatically to the
+;;; pure-Tess RFC 1035 + `/etc/hosts` + `/etc/resolv.conf` stub resolver (including Linux `--libc=none`).
+public hostDns = fun
+    body: fun -> $O with [Dns, ...$Rest]
+-> O with [/host/Interop, ...Rest].
+    do body () where
+        Dns.resolveRaw host => do
+            hl = local host
+            hs = hl.slice ()
+            ;; Fast path for literal IP addresses.
+            if IpAddr.parse hs is val ip.
+                r = local DnsResolveResult{ .status = .ok, .count = 1 }
+                r.addrs[0] <- ip
+                r
+            else
+                raw_addrs = local [RawSockAddr{}] ** 16
+                cnt = local U32 0
+                rc = rt_net_dns_resolve hs.ptr hs.len (@raw_addrs[0]) 16 @cnt
+                if rc == 0 and cnt > 0.
+                    out = local DnsResolveResult{ .status = .ok }
+                    i = local U32 0
+                    while i < cnt and out.count < 16.
+                        when SocketAddr.fromRaw raw_addrs[USize i] is val sa.
+                            out.addrs[USize out.count] <- sa.ip
+                            out.count <- out.count + 1
+                        i <- i + 1
+                    when out.count == 0. out.status <- .io_error
+                    out
+                else if rc == -2.
+                    resolvePureTessHost hs
+                else
+                    DnsResolveResult{ .status = types/statusFromCode rc }
+
+;;; Resolve `host` via ambient `Dns`, returning all resolved IP addresses in a newly allocated list in `R`.
+public resolveHost = fun R: Region, host: str $Rh -> /mem/ArrayList R IpAddr with [
+    /mem/Read Rh
+    /mem/ReadWrite R
+    /mem/Alloc R
+    Dns
+    /ctrl/Err
+].
+    res = Dns.resolveRaw (HostBuf.fromSlice host)
+    types/failNetStatus res.status "DNS resolution failed"
+    out = local (/mem/ArrayList R IpAddr).empty
+    unwind defer out.deinit ()
+    i = local USize 0
+    while i < USize res.count.
+        out.append res.addrs[i]
+        i <- i + 1
+    when out.len () == 0.
+        /ctrl/fail 'DnsNotFound "DNS resolution returned no addresses"
+    out
+
+;;; Connected TCP stream operating on buffers in region `R` via ambient `Net R`.
+public TcpStream = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying socket handle (`SocketHandle.invalid` after close).
+        .handle: SocketHandle = SocketHandle.invalid
+    } with
+        ;;; Wrap an already-connected socket handle.
+        fromHandle = fun h: SocketHandle -> Self. Self{ .handle = h }
+
+        ;;; Return the underlying socket handle.
+        handle = fun self: ptr $Rs Self -> SocketHandle with [/mem/Read Rs]. self.handle
+
+        ;;; Establish a TCP connection to `addr` (blocking until connected or error).
+        connect = fun target: SocketAddr -> Self with [Net R, /host/Interop, /ctrl/Err].
+            fam : U8 = if target.ip.isV4 (). 4 else 6
+            ores = (Net R).socketRaw fam 1
+            types/failNetStatus ores.status "failed to create TCP socket"
+            h = ores.handle
+            unwind defer (Net R).closeRaw h
+            st = (Net R).connectRaw h target
+            if st == .would_block.
+                blockPoll R h true
+                st2 = (Net R).connectStatusRaw h
+                types/failNetStatus st2 "TCP connect failed"
+            else
+                types/failNetStatus st "TCP connect failed"
+            Self{ .handle = h }
+
+        ;;; Establish a TCP connection to `addr` cooperatively under `/async/Async`.
+        connectAsync = fun target: SocketAddr -> Self with [Net R, /async/Async, /ctrl/Err].
+            fam : U8 = if target.ip.isV4 (). 4 else 6
+            ores = (Net R).socketRaw fam 1
+            types/failNetStatus ores.status "failed to create TCP socket"
+            h = ores.handle
+            unwind defer (Net R).closeRaw h
+            st = (Net R).connectRaw h target
+            if st == .would_block.
+                waitSocket R h true
+                st2 = (Net R).connectStatusRaw h
+                types/failNetStatus st2 "TCP async connect failed"
+            else
+                types/failNetStatus st "TCP async connect failed"
+            Self{ .handle = h }
+
+        ;;; Resolve `host` via ambient `Dns` and connect to the first reachable address on `port`.
+        connectHost = fun host: str $Rh, port: U16 -> Self with [
+            /mem/Read Rh
+            Net R
+            Dns
+            /host/Interop
+            /ctrl/Err
+        ].
+            res = Dns.resolveRaw (HostBuf.fromSlice host)
+            types/failNetStatus res.status "DNS resolution failed"
+            when res.count == 0.
+                /ctrl/fail 'DnsNotFound "DNS resolution returned no addresses"
+            i = local USize 0
+            while i < USize res.count.
+                sa = SocketAddr{ .ip = res.addrs[i], .port = port }
+                s_opt : opt Self = (connect sa) catch null
+                when s_opt is val s. return s
+                i <- i + 1
+            connect SocketAddr{ .ip = res.addrs[0], .port = port }
+
+        ;;; Non-blocking read into `dst`; returns `null` if no bytes are currently ready, `0` on EOF.
+        tryRead = fun self: ptr $Rs Self, dst: str R -> opt USize with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            r = (Net R).recvRaw self.handle dst
+            if r.status == .ok. r.count
+            else if r.status == .would_block. null
+            else
+                types/failNetStatus r.status "TCP read failed"
+                0
+
+        ;;; Non-blocking write from `src`; returns `null` if the send buffer is currently full.
+        tryWrite = fun self: ptr $Rs Self, src: str R -> opt USize with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            r = (Net R).sendRaw self.handle src
+            if r.status == .ok. r.count
+            else if r.status == .would_block. null
+            else
+                types/failNetStatus r.status "TCP write failed"
+                0
+
+        ;;; Blocking read into `dst` (returns `0` on orderly EOF).
+        read = fun self: ptr $Rs Self, dst: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when dst.len == 0. return 0
+            loop do
+                when self.tryRead dst is val n. return n
+                blockPoll R self.handle false
+
+        ;;; Cooperative `/async/Async` read into `dst` (returns `0` on orderly EOF).
+        readAsync = fun self: ptr $Rs Self, dst: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            when dst.len == 0. return 0
+            loop do
+                when self.tryRead dst is val n. return n
+                waitSocket R self.handle false
+
+        ;;; Blocking read until `dst` is completely filled; returns `false` on premature EOF.
+        readExact = fun self: ptr $Rs Self, dst: str R -> Bool with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < dst.len.
+                n = self.read dst[pos ..< dst.len]
+                when n == 0. return false
+                pos <- pos + n
+            true
+
+        ;;; Cooperative `/async/Async` read until `dst` is completely filled; returns `false` on premature EOF.
+        readExactAsync = fun self: ptr $Rs Self, dst: str R -> Bool with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < dst.len.
+                n = self.readAsync dst[pos ..< dst.len]
+                when n == 0. return false
+                pos <- pos + n
+            true
+
+        ;;; Blocking write of `src`, returning bytes written.
+        write = fun self: ptr $Rs Self, src: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when src.len == 0. return 0
+            loop do
+                when self.tryWrite src is val n. return n
+                blockPoll R self.handle true
+
+        ;;; Cooperative `/async/Async` write of `src`, returning bytes written.
+        writeAsync = fun self: ptr $Rs Self, src: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            when src.len == 0. return 0
+            loop do
+                when self.tryWrite src is val n. return n
+                waitSocket R self.handle true
+
+        ;;; Blocking write of every byte in `src`.
+        writeAll = fun self: ptr $Rs Self, src: str R -> () with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < src.len.
+                n = self.write src[pos ..< src.len]
+                when n == 0. /ctrl/fail 'ConnectionReset "TCP short zero write"
+                pos <- pos + n
+
+        ;;; Cooperative `/async/Async` write of every byte in `src`.
+        writeAllAsync = fun self: ptr $Rs Self, src: str R -> () with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            pos = local USize 0
+            while pos < src.len.
+                n = self.writeAsync src[pos ..< src.len]
+                when n == 0. /ctrl/fail 'ConnectionReset "TCP short zero write"
+                pos <- pos + n
+
+        ;;; Write bytes from any region `Rd` (such as `'Constant` string literals) using a temporary buffer in `R`.
+        writeBytes = fun self: ptr $Rs Self, data: str $Rd -> () with [
+            /mem/Read Rs
+            /mem/Read Rd
+            /mem/ReadWrite R
+            /mem/Alloc R
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            when data.len == 0. return
+            buf = /mem/alloc R U8 data.len
+            defer /mem/free buf
+            /mem/move buf data
+            self.writeAll buf
+
+        ;;; Shut down read and/or write halves of this TCP stream.
+        shutdown = fun self: ptr $Rs Self, how: ShutdownHow -> () with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            types/failNetStatus ((Net R).shutdownRaw self.handle how) "TCP shutdown failed"
+
+        ;;; Enable or disable `TCP_NODELAY`.
+        setNoDelay = fun self: ptr $Rs Self, enabled: Bool -> () with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            types/failNetStatus ((Net R).setOptRaw self.handle .no_delay (if enabled. 1 else 0)) "failed to set TCP_NODELAY"
+
+        ;;; Enable or disable `SO_KEEPALIVE`.
+        setKeepAlive = fun self: ptr $Rs Self, enabled: Bool -> () with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            types/failNetStatus ((Net R).setOptRaw self.handle .keep_alive (if enabled. 1 else 0)) "failed to set SO_KEEPALIVE"
+
+        ;;; Return the local bound socket address.
+        localAddr = fun self: ptr $Rs Self -> SocketAddr with [/mem/Read Rs, Net R, /ctrl/Err].
+            r = (Net R).localAddrRaw self.handle
+            types/failNetStatus r.status "failed to query local TCP address"
+            r.addr
+
+        ;;; Return the connected peer socket address.
+        peerAddr = fun self: ptr $Rs Self -> SocketAddr with [/mem/Read Rs, Net R, /ctrl/Err].
+            r = (Net R).peerAddrRaw self.handle
+            types/failNetStatus r.status "failed to query peer TCP address"
+            r.addr
+
+        ;;; Close the underlying TCP socket if still open.
+        close = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            when self.handle.isValid ().
+                (Net R).closeRaw self.handle
+                self.handle <- SocketHandle.invalid
+
+        ;;; Alias for `close`.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            self.close ()
+
+        ;;; Discharge ambient `/io/In Tag` by reading from this `TcpStream`.
+        runIn = fun
+            self: ptr $Rs Self
+            Tag: Symbol
+            body: fun -> $O with [/io/In Tag, ...$Rest]
+        -> O with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            Net R
+            /host/Interop
+            /ctrl/Err
+            ...Rest
+        ].
+            scratch = /mem/alloc R U8 64
+            defer /mem/free scratch
+            do body () where
+                (/io/In Tag).readChunk max_len => do
+                    want = /math/min (USize max_len) 64
+                    n = self.read scratch[0 ..< want]
+                    ch = local /io/Chunk{ .len = /instr/castWrap U8 n }
+                    when n > 0. /mem/move ch.data[0 ..< n] scratch[0 ..< n]
+                    ch
+
+        ;;; Discharge ambient `/io/Out Tag` by writing to this `TcpStream`.
+        runOut = fun
+            self: ptr $Rs Self
+            Tag: Symbol
+            body: fun -> $O with [/io/Out Tag, ...$Rest]
+        -> O with [
+            /mem/Read Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+            Net R
+            /host/Interop
+            /ctrl/Err
+            ...Rest
+        ].
+            scratch = /mem/alloc R U8 64
+            defer /mem/free scratch
+            do body () where
+                (/io/Out Tag).writeChunk ch => do
+                    n = USize ch.len
+                    when n > 0.
+                        /mem/move scratch[0 ..< n] ch.data[0 ..< n]
+                        self.writeAll scratch[0 ..< n]
+
+;;; Accepted TCP connection pair returned by `TcpListener.accept`.
+public AcceptedTcp = fun R: Region -> Type.
+    struct {
+        ;;; Connected client stream.
+        .stream: TcpStream R
+        ;;; Remote client socket address.
+        .peer: SocketAddr
+    }
+
+;;; Listening TCP server socket operating via ambient `Net R`.
+public TcpListener = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying listening socket handle.
+        .handle: SocketHandle = SocketHandle.invalid
+    } with
+        ;;; Bind and listen on `bind_addr` with `SO_REUSEADDR` enabled (use port `0` for an ephemeral port).
+        bind = fun bind_addr: SocketAddr, backlog: I32 = 128 -> Self with [Net R, /ctrl/Err].
+            fam : U8 = if bind_addr.ip.isV4 (). 4 else 6
+            ores = (Net R).socketRaw fam 1
+            types/failNetStatus ores.status "failed to create TCP listener socket"
+            h = ores.handle
+            unwind defer (Net R).closeRaw h
+            _ = (Net R).setOptRaw h .reuse_addr 1
+            types/failNetStatus ((Net R).bindRaw h bind_addr) "failed to bind TCP listener"
+            types/failNetStatus ((Net R).listenRaw h backlog) "failed to listen on TCP socket"
+            Self{ .handle = h }
+
+        ;;; Non-blocking accept; returns `null` if no client connection is waiting.
+        tryAccept = fun self: ptr $Rs Self -> opt (AcceptedTcp R) with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            r = (Net R).acceptRaw self.handle
+            if r.status == .ok.
+                (AcceptedTcp R){ .stream = (TcpStream R).fromHandle r.handle, .peer = r.peer }
+            else if r.status == .would_block.
+                null
+            else
+                types/failNetStatus r.status "TCP accept failed"
+                null
+
+        ;;; Blocking accept of the next incoming TCP client connection.
+        accept = fun self: ptr $Rs Self -> AcceptedTcp R with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                when self.tryAccept () is val acc. return acc
+                blockPoll R self.handle false
+
+        ;;; Cooperative `/async/Async` accept of the next incoming TCP client connection.
+        acceptAsync = fun self: ptr $Rs Self -> AcceptedTcp R with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            loop do
+                when self.tryAccept () is val acc. return acc
+                waitSocket R self.handle false
+
+        ;;; Return the bound local socket address (useful after binding to port `0`).
+        localAddr = fun self: ptr $Rs Self -> SocketAddr with [/mem/Read Rs, Net R, /ctrl/Err].
+            r = (Net R).localAddrRaw self.handle
+            types/failNetStatus r.status "failed to query TCP listener local address"
+            r.addr
+
+        ;;; Close the listening socket.
+        close = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            when self.handle.isValid ().
+                (Net R).closeRaw self.handle
+                self.handle <- SocketHandle.invalid
+
+        ;;; Alias for `close`.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            self.close ()
+
+;;; Datagram received from `UdpSocket.recvFrom`.
+public UdpPacket = struct {
+    ;;; Number of datagram payload bytes written to caller buffer.
+    .len: USize = 0
+    ;;; Remote sender's socket address.
+    .peer: SocketAddr = {}
+}
+
+;;; Non-blocking UDP datagram socket operating on buffers in region `R` via ambient `Net R`.
+public UdpSocket = fun R: Region -> Type.
+    newtype struct {
+        ;;; Underlying UDP socket handle.
+        .handle: SocketHandle = SocketHandle.invalid
+    } with
+        ;;; Open and bind a UDP socket on `bind_addr` (use port `0` for an ephemeral port).
+        bind = fun bind_addr: SocketAddr -> Self with [Net R, /ctrl/Err].
+            fam : U8 = if bind_addr.ip.isV4 (). 4 else 6
+            ores = (Net R).socketRaw fam 2
+            types/failNetStatus ores.status "failed to create UDP socket"
+            h = ores.handle
+            unwind defer (Net R).closeRaw h
+            types/failNetStatus ((Net R).bindRaw h bind_addr) "failed to bind UDP socket"
+            Self{ .handle = h }
+
+        ;;; Associate a default remote peer address with this UDP socket.
+        connect = fun self: ptr $Rs Self, peer: SocketAddr -> () with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            types/failNetStatus ((Net R).connectRaw self.handle peer) "failed to connect UDP socket"
+
+        ;;; Non-blocking datagram send to `target`; returns `null` if send buffer is full.
+        trySendTo = fun self: ptr $Rs Self, src: str R, target: SocketAddr -> opt USize with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            r = (Net R).sendToRaw self.handle src target
+            if r.status == .ok. r.count
+            else if r.status == .would_block. null
+            else
+                types/failNetStatus r.status "UDP sendTo failed"
+                0
+
+        ;;; Non-blocking datagram receive into `dst`; returns `null` if no datagram is queued.
+        tryRecvFrom = fun self: ptr $Rs Self, dst: str R -> opt UdpPacket with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            r = (Net R).recvFromRaw self.handle dst
+            if r.status == .ok. UdpPacket{ .len = r.count, .peer = r.peer }
+            else if r.status == .would_block. null
+            else
+                types/failNetStatus r.status "UDP recvFrom failed"
+                null
+
+        ;;; Blocking datagram send to `target`.
+        sendTo = fun self: ptr $Rs Self, src: str R, target: SocketAddr -> USize with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                when self.trySendTo src target is val n. return n
+                blockPoll R self.handle true
+
+        ;;; Cooperative `/async/Async` datagram send to `target`.
+        sendToAsync = fun self: ptr $Rs Self, src: str R, target: SocketAddr -> USize with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            loop do
+                when self.trySendTo src target is val n. return n
+                waitSocket R self.handle true
+
+        ;;; Blocking datagram receive into `dst`.
+        recvFrom = fun self: ptr $Rs Self, dst: str R -> UdpPacket with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                when self.tryRecvFrom dst is val p. return p
+                blockPoll R self.handle false
+
+        ;;; Cooperative `/async/Async` datagram receive into `dst`.
+        recvFromAsync = fun self: ptr $Rs Self, dst: str R -> UdpPacket with [
+            /mem/Read Rs
+            Net R
+            /async/Async
+            /ctrl/Err
+        ].
+            loop do
+                when self.tryRecvFrom dst is val p. return p
+                waitSocket R self.handle false
+
+        ;;; Blocking send to the previously `connect`-ed remote peer.
+        send = fun self: ptr $Rs Self, src: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                r = (Net R).sendRaw self.handle src
+                when r.status == .ok. return r.count
+                when r.status == .would_block.
+                    blockPoll R self.handle true
+                    continue
+                types/failNetStatus r.status "UDP send failed"
+
+        ;;; Blocking receive from the previously `connect`-ed remote peer.
+        recv = fun self: ptr $Rs Self, dst: str R -> USize with [
+            /mem/Read Rs
+            Net R
+            /host/Interop
+            /ctrl/Err
+        ].
+            loop do
+                r = (Net R).recvRaw self.handle dst
+                when r.status == .ok. return r.count
+                when r.status == .would_block.
+                    blockPoll R self.handle false
+                    continue
+                types/failNetStatus r.status "UDP recv failed"
+
+        ;;; Enable or disable `SO_BROADCAST`.
+        setBroadcast = fun self: ptr $Rs Self, enabled: Bool -> () with [
+            /mem/Read Rs
+            Net R
+            /ctrl/Err
+        ].
+            types/failNetStatus ((Net R).setOptRaw self.handle .broadcast (if enabled. 1 else 0)) "failed to set SO_BROADCAST"
+
+        ;;; Return the bound local socket address.
+        localAddr = fun self: ptr $Rs Self -> SocketAddr with [/mem/Read Rs, Net R, /ctrl/Err].
+            r = (Net R).localAddrRaw self.handle
+            types/failNetStatus r.status "failed to query UDP local address"
+            r.addr
+
+        ;;; Close the UDP socket.
+        close = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            when self.handle.isValid ().
+                (Net R).closeRaw self.handle
+                self.handle <- SocketHandle.invalid
+
+        ;;; Alias for `close`.
+        deinit = fun self: ptr $Rs Self -> () with [/mem/ReadWrite Rs, Net R].
+            self.close ()
