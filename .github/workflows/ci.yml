@@ -61,6 +61,10 @@ jobs:
               async.tess|build.tess|c.tess|fs.tess|host.tess|process.tess|thread.tess|time.tess|gpu.tess)
                 tess check --target=native --stdlib-root . "$f"
                 ;;
+              crypto.tess)
+                tess check --target=native --stdlib-root . "$f"
+                tess check --target=wasm32 --frontend-only --stdlib-root . "$f"
+                ;;
               *)
                 tess check --target=native --stdlib-root . "$f"
                 tess check --target=wasm32 --stdlib-root . "$f"
