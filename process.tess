@@ -40,90 +40,6 @@ public RawProcExtMeta = struct {
     .max_rss_kb: U64 = 0
 }
 
-private host_proc_run_ext =
-    external "tess_rt"/"proc_run_ext"
-        fun
-            args_ptr: ptr $R1 buffer U8
-            args_len: USize
-            cwd_ptr: ptr $R2 buffer U8
-            cwd_len: USize
-            env_ptr: ptr $R3 buffer U8
-            env_len: USize
-            stdin_ptr: ptr $R4 buffer U8
-            stdin_len: USize
-            stdout_ptr: ptr $R5 buffer U8
-            stdout_len: USize
-            stderr_ptr: ptr $R6 buffer U8
-            stderr_len: USize
-            capture: Bool
-            out_meta: ptr $R7 RawProcExtMeta
-        -> I32
-        with [
-            /mem/Read R1
-            /mem/Read R2
-            /mem/Read R3
-            /mem/Read R4
-            /mem/Write R5
-            /mem/Write R6
-            /mem/Write R7
-            /host/Interop
-        ]
-
-private host_proc_spawn =
-    external "tess_rt"/"proc_spawn"
-        fun
-            args_ptr: ptr $R1 buffer U8
-            args_len: USize
-            cwd_ptr: ptr $R2 buffer U8
-            cwd_len: USize
-            env_ptr: ptr $R3 buffer U8
-            env_len: USize
-            log_ptr: ptr $R4 buffer U8
-            log_len: USize
-            out_pid: ptr $R5 I64
-        -> I32
-        with [/mem/Read R1, /mem/Read R2, /mem/Read R3, /mem/Read R4, /mem/Write R5, /host/Interop]
-
-private host_proc_spawn_files =
-    external "tess_rt"/"proc_spawn_files"
-        fun
-            args_ptr: ptr $R1 buffer U8
-            args_len: USize
-            cwd_ptr: ptr $R2 buffer U8
-            cwd_len: USize
-            env_ptr: ptr $R3 buffer U8
-            env_len: USize
-            out_path_ptr: ptr $R4 buffer U8
-            out_path_len: USize
-            err_path_ptr: ptr $R5 buffer U8
-            err_path_len: USize
-            out_pid: ptr $R6 I64
-        -> I32
-        with [
-            /mem/Read R1
-            /mem/Read R2
-            /mem/Read R3
-            /mem/Read R4
-            /mem/Read R5
-            /mem/Write R6
-            /host/Interop
-        ]
-
-private host_proc_kill =
-    external "tess_rt"/"proc_kill"
-        fun pid: I64 -> I32
-        with [/host/Interop]
-
-private host_proc_wait =
-    external "tess_rt"/"proc_wait"
-        fun pid: I64, out_exit: ptr $R I32 -> I32
-        with [/mem/Write R, /host/Interop]
-
-private host_proc_wait_any =
-    external "tess_rt"/"proc_wait_any"
-        fun out_pid: ptr $R1 I64, out_exit: ptr $R2 I32 -> I32
-        with [/mem/Write R1, /mem/Write R2, /host/Interop]
-
 ;;; Low-level subprocess launch status returned by raw `Process` operations.
 public ProcessStatus = enum {
     ;;; Subprocess launched and completed normally.
@@ -170,6 +86,7 @@ public CapturedOutput = fun R: Region -> Type.
         deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
             when self.stdout.len > 0. /mem/free self.stdout
             when self.stderr.len > 0. /mem/free self.stderr
+
             self.stdout <- /mem/emptySlice R U8
             self.stderr <- /mem/emptySlice R U8
 
@@ -196,8 +113,10 @@ public Child = newtype struct {
     wait = fun self: Self -> I32 with [/host/Interop, /ctrl/Err].
         exit_code = local I32 -1
         rc = host_proc_wait self.pid @exit_code
+
         when rc != 0.
             /ctrl/fail 'ProcessWaitFailed "failed to wait on child process"
+
         exit_code
 
 ;;; Result returned when reaping any completed child process via `waitAny`.
@@ -213,13 +132,10 @@ public waitAny = fun -> opt WaitResult with [/host/Interop].
     pid = local I64 0
     exit_code = local I32 -1
     rc = host_proc_wait_any @pid @exit_code
-    when rc != 0 or pid <= 0. return null
-    WaitResult{ .pid = pid, .exit_code = exit_code }
 
-private statusFromCode = fun code: I32 -> ProcessStatus.
-    if code == 0. .ok
-    else if code == 2. .permission_denied
-    else .spawn_failed
+    when rc != 0 or pid <= 0. return null
+
+    WaitResult{ .pid = pid, .exit_code = exit_code }
 
 ;;; Ambient subprocess execution capability targeting argv and capture buffer region `R`.
 public Process = effect R: Region.
@@ -282,6 +198,7 @@ public Command = fun R: Region -> Type.
             ].
                 /ctrl/assert 'InvalidArgument (key.len > 0 and key[0] != '!' and /str/indexOfByte key 0 == null and /str/indexOfByte key '=' == null).
                     "invalid environment variable key"
+
                 /ctrl/assert 'InvalidArgument (/str/indexOfByte val_s 0 == null). "environment value contains NUL byte"
                 self.env_packed.appendSlice key
                 self.env_packed.append (U8 '=')
@@ -293,6 +210,7 @@ public Command = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/Read RK, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 /ctrl/assert 'InvalidArgument (key.len > 0 and key[0] != '!' and /str/indexOfByte key 0 == null and /str/indexOfByte key '=' == null).
                     "invalid environment variable key"
+
                 self.env_packed.append (U8 '!')
                 self.env_packed.appendSlice key
                 self.env_packed.append 0
@@ -308,6 +226,7 @@ public Command = fun R: Region -> Type.
             with [/mem/Read R2, /mem/Read R, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+
                 :'Tmp do
                     t0 = /host/clockNow ()
                     meta = local RawProcExtMeta{}
@@ -357,15 +276,19 @@ public Command = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+
                 out_buf = local /mem/alloc R U8 max_bytes
                 unwind defer when out_buf.len > 0. /mem/free out_buf
+
                 err_buf = local /mem/alloc R U8 max_bytes
                 unwind defer when err_buf.len > 0. /mem/free err_buf
+
                 meta = local RawProcExtMeta{}
                 argv_s = self.argv_packed.slice ()
                 cwd_s = self.cwd_buf.slice ()
                 env_s = self.env_packed.slice ()
                 in_s = self.stdin_buf.slice ()
+
                 rc = host_proc_run_ext
                     argv_s.ptr
                     argv_s.len
@@ -381,20 +304,27 @@ public Command = fun R: Region -> Type.
                     err_buf.len
                     true
                     @meta
+
                 when rc != 0.
                     /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+
                 out_len = /instr/castWrap USize meta.stdout_len
                 err_len = /instr/castWrap USize meta.stderr_len
+
                 if out_len == 0.
                     when out_buf.len > 0. /mem/free out_buf
+
                     out_buf <- /mem/emptySlice R U8
                 else when out_len < out_buf.len.
                     out_buf <- /mem/realloc out_buf out_len
+
                 if err_len == 0.
                     when err_buf.len > 0. /mem/free err_buf
+
                     err_buf <- /mem/emptySlice R U8
                 else when err_len < err_buf.len.
                     err_buf <- /mem/realloc err_buf err_len
+
                 {
                     .exit_code = meta.exit_code
                     .stdout = out_buf
@@ -412,10 +342,12 @@ public Command = fun R: Region -> Type.
             with [/mem/Read R2, /mem/Read R, /mem/Read RL, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+
                 argv_s = self.argv_packed.slice ()
                 cwd_s = self.cwd_buf.slice ()
                 env_s = self.env_packed.slice ()
                 pid = local I64 0
+
                 rc = host_proc_spawn
                     argv_s.ptr
                     argv_s.len
@@ -426,8 +358,10 @@ public Command = fun R: Region -> Type.
                     log_path.ptr
                     log_path.len
                     @pid
+
                 when rc != 0.
                     /ctrl/fail 'ProcessSpawnFailed "failed to spawn background subprocess"
+
                 { .pid = pid }
 
         ;;; Spawn as a background process, redirecting stdout and stderr to separate files.
@@ -435,10 +369,12 @@ public Command = fun R: Region -> Type.
             with [/mem/Read R2, /mem/Read R, /mem/Read RO, /mem/Read RE, /host/Interop, /ctrl/Err].
                 unless /host/sandboxCanRun ().
                     /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
+
                 argv_s = self.argv_packed.slice ()
                 cwd_s = self.cwd_buf.slice ()
                 env_s = self.env_packed.slice ()
                 pid = local I64 0
+
                 rc = host_proc_spawn_files
                     argv_s.ptr
                     argv_s.len
@@ -451,13 +387,16 @@ public Command = fun R: Region -> Type.
                     err_path.ptr
                     err_path.len
                     @pid
+
                 when rc != 0.
                     /ctrl/fail 'ProcessSpawnFailed "failed to spawn background subprocess"
+
                 { .pid = pid }
 
         ;;; Execute the command via ambient `Process R` and return its process exit code.
         run = fun self: ptr $R2 Self -> I32 with [/mem/Read R2, Process R, /ctrl/Err].
             res = (Process R).runRaw (self.argv_packed.slice ())
+
             match res.status.
                 .ok => res.exit_code
                 .permission_denied => /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
@@ -473,23 +412,31 @@ public Command = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, /mem/Alloc R, Process R, /ctrl/Err].
                 out_buf = local /mem/alloc R U8 max_bytes
                 unwind defer when out_buf.len > 0. /mem/free out_buf
+
                 err_buf = local /mem/alloc R U8 max_bytes
                 unwind defer when err_buf.len > 0. /mem/free err_buf
+
                 res = (Process R).runCaptureRaw (self.argv_packed.slice ()) out_buf err_buf
+
                 match res.status.
                     .ok => ()
                     .permission_denied => /ctrl/fail 'PermissionDenied "process execution denied (pass --allow-all)"
                     .spawn_failed => /ctrl/fail 'ProcessSpawnFailed "failed to spawn subprocess"
+
                 if res.stdout_len == 0.
                     when out_buf.len > 0. /mem/free out_buf
+
                     out_buf <- /mem/emptySlice R U8
                 else when res.stdout_len < out_buf.len.
                     out_buf <- /mem/realloc out_buf res.stdout_len
+
                 if res.stderr_len == 0.
                     when err_buf.len > 0. /mem/free err_buf
+
                     err_buf <- /mem/emptySlice R U8
                 else when res.stderr_len < err_buf.len.
                     err_buf <- /mem/realloc err_buf res.stderr_len
+
                 {
                     .exit_code = res.exit_code
                     .stdout = out_buf
@@ -653,3 +600,92 @@ public MockProcess = fun R: Region -> Type.
                             .stdout_len = out_n
                             .stderr_len = err_n
                         }
+
+private host_proc_run_ext =
+    external "tess_rt"/"proc_run_ext"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            stdin_ptr: ptr $R4 buffer U8
+            stdin_len: USize
+            stdout_ptr: ptr $R5 buffer U8
+            stdout_len: USize
+            stderr_ptr: ptr $R6 buffer U8
+            stderr_len: USize
+            capture: Bool
+            out_meta: ptr $R7 RawProcExtMeta
+        -> I32
+        with [
+            /mem/Read R1
+            /mem/Read R2
+            /mem/Read R3
+            /mem/Read R4
+            /mem/Write R5
+            /mem/Write R6
+            /mem/Write R7
+            /host/Interop
+        ]
+
+private host_proc_spawn =
+    external "tess_rt"/"proc_spawn"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            log_ptr: ptr $R4 buffer U8
+            log_len: USize
+            out_pid: ptr $R5 I64
+        -> I32
+        with [/mem/Read R1, /mem/Read R2, /mem/Read R3, /mem/Read R4, /mem/Write R5, /host/Interop]
+
+private host_proc_spawn_files =
+    external "tess_rt"/"proc_spawn_files"
+        fun
+            args_ptr: ptr $R1 buffer U8
+            args_len: USize
+            cwd_ptr: ptr $R2 buffer U8
+            cwd_len: USize
+            env_ptr: ptr $R3 buffer U8
+            env_len: USize
+            out_path_ptr: ptr $R4 buffer U8
+            out_path_len: USize
+            err_path_ptr: ptr $R5 buffer U8
+            err_path_len: USize
+            out_pid: ptr $R6 I64
+        -> I32
+        with [
+            /mem/Read R1
+            /mem/Read R2
+            /mem/Read R3
+            /mem/Read R4
+            /mem/Read R5
+            /mem/Write R6
+            /host/Interop
+        ]
+
+private host_proc_kill =
+    external "tess_rt"/"proc_kill"
+        fun pid: I64 -> I32
+        with [/host/Interop]
+
+private host_proc_wait =
+    external "tess_rt"/"proc_wait"
+        fun pid: I64, out_exit: ptr $R I32 -> I32
+        with [/mem/Write R, /host/Interop]
+
+private host_proc_wait_any =
+    external "tess_rt"/"proc_wait_any"
+        fun out_pid: ptr $R1 I64, out_exit: ptr $R2 I32 -> I32
+        with [/mem/Write R1, /mem/Write R2, /host/Interop]
+
+private statusFromCode = fun code: I32 -> ProcessStatus.
+    if code == 0. .ok
+    else if code == 2. .permission_denied
+    else .spawn_failed

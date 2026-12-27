@@ -111,7 +111,9 @@ public writeBeU64 = fun bytes: str $R, off: USize, v: U64 -> () with [/mem/Write
 ;;; Round `v` up to the next multiple of power-of-two `align` (returns `v` when `align <= 1`).
 public alignUp = fun v: $T, align: T -> T.
     one = /instr/castWrap T 1
+
     when align <= one. return v
+
     mask = align - one
     /instr/bitAnd T (v + mask) (/instr/bitNot T mask)
 
@@ -159,36 +161,35 @@ public appendBeU64 = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> ()
 public appendUleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: U64 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         v = local v_in
+
         while true.
             b = /instr/castWrap U8 (v band 0x7F)
             v <- v bshr 7
+
             if v != 0.
                 out.append (b bor 0x80)
             else
                 out.append b
+
                 break
 
 ;;; Append a signed LEB128-encoded 64-bit integer `v_in` to `out`.
 public appendSleb128 = fun out: ptr $Ro (/mem/ArrayList $R U8), v_in: I64 -> ()
     with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
         v = local v_in
+
         while true.
             b = /instr/castWrap U8 (v band 0x7F)
             v <- v bshr 7
             sign_set = b band 0x40 != 0
             done = (v == 0 and not sign_set) or (v == -1 and sign_set)
+
             if done.
                 out.append b
+
                 break
             else
                 out.append (b bor 0x80)
-
-private readLeU16Raw = readLeU16
-private readLeU32Raw = readLeU32
-private readLeU64Raw = readLeU64
-private readBeU16Raw = readBeU16
-private readBeU32Raw = readBeU32
-private readBeU64Raw = readBeU64
 
 ;;; Bounds-checked cursor for decoding binary payloads from a byte slice.
 public ByteReader = fun R: Region -> Type.
@@ -214,6 +215,7 @@ public ByteReader = fun R: Region -> Type.
         readBytes = fun self: ptr $Rs Self, n: USize -> str R
             with [/mem/ReadWrite Rs, /ctrl/Reject].
                 when n > self.remaining (). unwind ()
+
                 start = self.pos
                 self.pos <- start + n
                 self.src[start ..< start + n]
@@ -222,6 +224,7 @@ public ByteReader = fun R: Region -> Type.
         readU8 = fun self: ptr $Rs Self -> U8
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when self.pos >= self.src.len. unwind ()
+
                 b = self.src[self.pos]
                 self.pos <- self.pos + 1
                 b
@@ -230,6 +233,7 @@ public ByteReader = fun R: Region -> Type.
         readLeU16 = fun self: ptr $Rs Self -> U16
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 2 > self.remaining (). unwind ()
+
                 v = readLeU16Raw self.src self.pos
                 self.pos <- self.pos + 2
                 v
@@ -238,6 +242,7 @@ public ByteReader = fun R: Region -> Type.
         readLeU32 = fun self: ptr $Rs Self -> U32
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 4 > self.remaining (). unwind ()
+
                 v = readLeU32Raw self.src self.pos
                 self.pos <- self.pos + 4
                 v
@@ -246,6 +251,7 @@ public ByteReader = fun R: Region -> Type.
         readLeU64 = fun self: ptr $Rs Self -> U64
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 8 > self.remaining (). unwind ()
+
                 v = readLeU64Raw self.src self.pos
                 self.pos <- self.pos + 8
                 v
@@ -254,6 +260,7 @@ public ByteReader = fun R: Region -> Type.
         readBeU16 = fun self: ptr $Rs Self -> U16
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 2 > self.remaining (). unwind ()
+
                 v = readBeU16Raw self.src self.pos
                 self.pos <- self.pos + 2
                 v
@@ -262,6 +269,7 @@ public ByteReader = fun R: Region -> Type.
         readBeU32 = fun self: ptr $Rs Self -> U32
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 4 > self.remaining (). unwind ()
+
                 v = readBeU32Raw self.src self.pos
                 self.pos <- self.pos + 4
                 v
@@ -270,6 +278,7 @@ public ByteReader = fun R: Region -> Type.
         readBeU64 = fun self: ptr $Rs Self -> U64
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 when 8 > self.remaining (). unwind ()
+
                 v = readBeU64Raw self.src self.pos
                 self.pos <- self.pos + 8
                 v
@@ -279,12 +288,18 @@ public ByteReader = fun R: Region -> Type.
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 acc = local U64 0
                 shift = local U64 0
+
                 while true.
                     b = self.readU8 ()
+
                     when shift >= 64 or (shift == 63 and b band 0x7E != 0). unwind ()
+
                     acc <- acc bor (U64 (b band 0x7F) bshl shift)
+
                     when b band 0x80 == 0. return acc
+
                     shift <- shift + 7
+
                 acc
 
         ;;; Decode a signed LEB128 integer (up to 64 bits), unwinding `/ctrl/Reject` on truncation or overflow.
@@ -292,13 +307,26 @@ public ByteReader = fun R: Region -> Type.
             with [/mem/ReadWrite Rs, /mem/Read R, /ctrl/Reject].
                 acc = local U64 0
                 shift = local U64 0
+
                 while true.
                     b = self.readU8 ()
+
                     when shift >= 64. unwind ()
+
                     acc <- acc bor (U64 (b band 0x7F) bshl shift)
                     shift <- shift + 7
+
                     when b band 0x80 == 0.
                         when shift < 64, b band 0x40 != 0.
                             acc <- acc bor (/instr/bitNot U64 0 bshl shift)
+
                         return /instr/castWrap I64 acc
+
                 0
+
+private readLeU16Raw = readLeU16
+private readLeU32Raw = readLeU32
+private readLeU64Raw = readLeU64
+private readBeU16Raw = readBeU16
+private readBeU32Raw = readBeU32
+private readBeU64Raw = readBeU64

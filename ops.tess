@@ -144,36 +144,44 @@ with
         deriveStruct = fun S: Type -> Eq S.
             instance Eq S with [...(/refl/mapRow (/refl/fields S) (fun f. [Eq f.ty, (Eq f.ty).Result == Bool]))].
                 Effects = /refl/mapRow (/refl/fields S) (fun f. (Eq f.ty).Effects)
+
                 eq = fun a, b.
                     erase while f in /refl/fields S.
                         when (Eq f.ty).ne (/refl/field a f) (/refl/field b f). break false
                     else
                         true
+
         deriveUnion = fun S: Type -> Eq S.
             instance Eq S with [...(/refl/mapRow (/refl/variants S) (fun v. [Eq v.ty, (Eq v.ty).Result == Bool]))].
                 Effects = /refl/mapRow (/refl/variants S) (fun v. (Eq v.ty).Effects)
+
                 eq = fun a, b.
                     erase while v in /refl/variants S.
                         when /refl/asVariant a v is val va.
                             break (if /refl/asVariant b v is val vb. (Eq v.ty).eq va vb else false)
                     else
                         false
+
         deriveWrap = fun S: Type -> Eq S.
             instance Eq S with [
                 Eq (/refl/underlying S)
                 (Eq (/refl/underlying S)).Result == Bool
             ].
                 Effects = (Eq (/refl/underlying S)).Effects
+
                 eq = fun a, b.
                     (Eq (/refl/underlying S)).eq (/refl/convert (/refl/underlying S) a) (/refl/convert (/refl/underlying S) b)
+
         match /refl/typeInfo T.
             .struct _ => deriveStruct T
             .union ui => if ui.is_tagged. deriveUnion T else undefined
+
             .newtype ni => match /refl/typeInfo ni.underlying.
                 .struct _ => deriveStruct T
                 .union ui => if ui.is_tagged. deriveUnion T else undefined
                 .enum _ | .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
                 _ => undefined
+
             _ => undefined
 
 ;;; Compile-time deriver for `/ops/Eq` supporting structs, tagged unions, and newtypes.
@@ -187,9 +195,11 @@ public Ord = interface Self: Type with [Eq Self].
     lt: fun a: Self, b: Self -> (Eq Self).Result with [...Effects]
     ;;; Returns `true` when `a` is strictly greater than `b`.
     gt: fun a: Self, b: Self -> (Eq Self).Result with [...Effects] = fun a, b. lt b a
+
     ;;; Returns `true` when `a` is less than or equal to `b`.
     le: fun a: Self, b: Self -> (Eq Self).Result with [...Effects, ...(Eq Self).Effects] = fun a, b.
         /instr/bitOr (Eq Self).Result (lt a b) ((Eq Self).eq a b)
+
     ;;; Returns `true` when `a` is greater than or equal to `b`.
     ge: fun a: Self, b: Self -> (Eq Self).Result with [...Effects, ...(Eq Self).Effects] = fun a, b.
         /instr/bitOr (Eq Self).Result (lt b a) ((Eq Self).eq a b)
@@ -203,14 +213,17 @@ with
                 ...(/refl/mapRow (/refl/fields S) (fun f. [Eq f.ty, Ord f.ty, (Eq f.ty).Result == Bool]))
             ].
                 Effects = /refl/mapRow (/refl/fields S) (fun f. (Ord f.ty).Effects)
+
                 lt = fun a, b.
                     erase while f in /refl/fields S.
                         af = /refl/field a f
                         bf = /refl/field b f
+
                         when (Ord f.ty).lt af bf. break true
                         when (Ord f.ty).lt bf af. break false
                     else
                         false
+
         deriveUnion = fun S: Type -> Ord S.
             instance Ord S with [
                 Eq S
@@ -218,6 +231,7 @@ with
                 ...(/refl/mapRow (/refl/variants S) (fun v. [Eq v.ty, Ord v.ty, (Eq v.ty).Result == Bool]))
             ].
                 Effects = /refl/mapRow (/refl/variants S) (fun v. (Ord v.ty).Effects)
+
                 lt = fun a, b.
                     erase while v in /refl/variants S.
                         if /refl/asVariant a v is val va.
@@ -226,6 +240,7 @@ with
                             break false
                     else
                         false
+
         deriveWrap = fun S: Type -> Ord S.
             instance Ord S with [
                 Eq S
@@ -235,16 +250,20 @@ with
                 Ord (/refl/underlying S)
             ].
                 Effects = (Ord (/refl/underlying S)).Effects
+
                 lt = fun a, b.
                     (Ord (/refl/underlying S)).lt (/refl/convert (/refl/underlying S) a) (/refl/convert (/refl/underlying S) b)
+
         match /refl/typeInfo T.
             .struct _ => deriveStruct T
             .union ui => if ui.is_tagged. deriveUnion T else undefined
+
             .newtype ni => match /refl/typeInfo ni.underlying.
                 .struct _ => deriveStruct T
                 .union ui => if ui.is_tagged. deriveUnion T else undefined
                 .enum _ | .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
                 _ => undefined
+
             _ => undefined
 
 ;;; Compile-time deriver for `/ops/Ord` supporting structs, tagged unions, and newtypes.
@@ -259,10 +278,51 @@ public Index = interface Self: Type, Idx: Type.
     Effects: Row = []
     ;;; Checked subscript indexing unwinding with `/ctrl/Reject` when out of bounds.
     getChecked: fun self: Self, idx: Idx -> Result with [/ctrl/Reject, ...Effects]
+
     ;;; Unchecked subscript indexing trapping when `getChecked` unwinds.
     get: fun self: Self, idx: Idx -> Result with [...Effects] = fun self, idx.
         getChecked self idx where
             /ctrl/Unwind _ => unreachable
+
+;;; Universal compile-time-directed swizzle, permutation, duplication, and projection over
+;;; vectors (`vec N T`), fixed arrays (`array N T`), structs, tuples, newtypes, pointers,
+;;; compile-time `Table`s, and compile-time `Pack`s.
+;;;
+;;; Accepts a compile-time selector passed inline or by name:
+;;; - List / `Pack` of indices or `.x`/`.y`/`.z`/`.w` / `.r`/`.g`/`.b`/`.a` / `.u`/`.v` / field
+;;;   names (e.g. `/ops/swizzle v [.x, .x, .y, .y]`, `/ops/swizzle pt ['z, 'x]`).
+;;; - Key-remapping `Table` (e.g. `/ops/swizzle pt { .u = .x, .v = .z }`).
+;;; - Closed `Row` projection (e.g. `/ops/swizzle tbl cols`).
+public swizzle = fun $T: Type, x: T, erase $S: Type, erase sel: S -> SwizzleType T S sel
+    with [validSwizzle T S sel, ...(swizzleEffects T)].
+        match /refl/typeInfo T.
+            .comptime _ => if T == Table.
+                    swizzleTableVal x S sel
+                else if T == Pack.
+                    swizzlePackVal x S sel
+                else undefined
+
+            .ptr _pi => swizzle x.* sel
+            .newtype ni => swizzle (/refl/convert ni.underlying x) sel
+
+            .vec vi => if S == Table.
+                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero vi.len elem])
+                else
+                    swizzleVec vi.len vi.attrs vi.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+
+            .array ai => if S == Table.
+                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero ai.len elem])
+                else
+                    swizzleArray ai.len ai.attrs ai.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+
+            .struct si => if S == Table.
+                    /refl/buildStruct (swizzleStructTableMap si.fields sel) (fun fi: /refl/FieldInfo. /refl/field x fi)
+                else if S == Row.
+                    /refl/buildStruct (swizzleStructRowMap si.fields (/refl/toPack sel)) (fun fi: /refl/FieldInfo. /refl/field x fi)
+                else
+                    swizzleStructSeq x si.fields (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
+
+            _ => undefined
 
 private swizzleLaneIndex = fun erase len: U64, erase elem: Any -> opt USize.
     if /refl/asInt elem is val iv.
@@ -319,6 +379,7 @@ private swizzleTableVal = fun erase tbl: Table, erase S: Type, erase sel: S -> (
 
 private swizzlePackVal = fun erase pk: Pack, erase S: Type, erase sel: S -> (if S == Table. Table else Pack).
     erase len = U64 (/refl/packLen pk)
+
     if S == Table.
         /refl/mapTable sel (fun elem. /refl/packGet pk (swizzleLaneOrZero len elem))
     else do
@@ -348,26 +409,31 @@ private validSwizzle = fun erase T: Type, erase S: Type, erase sel: S -> Bool.
                     erase sp = /refl/toPack sel
                     /refl/packLen sp > 0
             else false
+
         .ptr pi => validSwizzle pi.pointee S sel
         .newtype ni => validSwizzle ni.underlying S sel
+
         .vec vi => if S == Table. do
                 erase keys = /refl/tableKeys sel
                 /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleLaneIndex vi.len (/refl/tableGet sel k) != null)
             else do
                 erase sp = /refl/toPack sel
                 /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, elem. ok and swizzleLaneIndex vi.len elem != null)
+
         .array ai => if S == Table. do
                 erase keys = /refl/tableKeys sel
                 /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleLaneIndex ai.len (/refl/tableGet sel k) != null)
             else do
                 erase sp = /refl/toPack sel
                 /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, elem. ok and swizzleLaneIndex ai.len elem != null)
+
         .struct si => if S == Table. do
                 erase keys = /refl/tableKeys sel
                 /refl/packLen keys > 0 and /refl/packFold keys true (fun ok, _, k. ok and swizzleFindField si.fields (/refl/tableGet sel k) != null)
             else do
                 erase sp = /refl/toPack sel
                 /refl/packLen sp > 0 and /refl/packFold sp true (fun ok, _, k. ok and swizzleFindField si.fields k != null)
+
         _ => false
 
 private SwizzleType = fun erase T: Type, erase S: Type, erase sel: S -> Type.
@@ -376,18 +442,21 @@ private SwizzleType = fun erase T: Type, erase S: Type, erase sel: S -> Type.
         .comptime _ => if T == Table. (if S == Table or S == Row. Table else Pack) else if T == Pack. (if S == Table. Table else Pack) else ()
         .ptr pi => SwizzleType pi.pointee S sel
         .newtype ni => SwizzleType ni.underlying S sel
+
         .vec vi => if S == Table.
                 struct (/refl/mapTable sel (fun _. vi.elem))
             else do
                 erase sp = /refl/toPack sel
                 if /refl/packLen sp == 1. vi.elem
                 else vec (/refl/packLen sp) vi.elem
+
         .array ai => if S == Table.
                 struct (/refl/mapTable sel (fun _. ai.elem))
             else do
                 erase sp = /refl/toPack sel
                 if /refl/packLen sp == 1. ai.elem
                 else array (/refl/packLen sp) ai.elem
+
         .struct si => if S == Table. do
                 erase fmap = swizzleStructTableMap si.fields sel
                 struct (/refl/mapTable fmap (fun fi: /refl/FieldInfo. fi.ty))
@@ -401,6 +470,7 @@ private SwizzleType = fun erase T: Type, erase S: Type, erase sel: S -> Type.
                 else do
                     erase fmap = swizzleStructPackMap si.fields sp
                     struct (/refl/mapTable fmap (fun fi: /refl/FieldInfo. fi.ty))
+
         _ => ()
 
 private swizzleVec = fun erase len: U64, erase A: Row, erase E: Type, x: vec len A E, erase sp: Pack, erase single: Bool -> (if single. E else vec (/refl/packLen sp) E).
@@ -420,38 +490,3 @@ private swizzleStructSeq = fun $T: Type, x: T, erase fields: Pack, erase sp: Pac
         /refl/field x (swizzleFindFieldOrFirst fields (/refl/packGet sp 0))
     else
         /refl/buildStruct (swizzleStructPackMap fields sp) (fun fi: /refl/FieldInfo. /refl/field x fi)
-
-;;; Universal compile-time-directed swizzle, permutation, duplication, and projection over
-;;; vectors (`vec N T`), fixed arrays (`array N T`), structs, tuples, newtypes, pointers,
-;;; compile-time `Table`s, and compile-time `Pack`s.
-;;;
-;;; Accepts a compile-time selector passed inline or by name:
-;;; - List / `Pack` of indices or `.x`/`.y`/`.z`/`.w` / `.r`/`.g`/`.b`/`.a` / `.u`/`.v` / field
-;;;   names (e.g. `/ops/swizzle v [.x, .x, .y, .y]`, `/ops/swizzle pt ['z, 'x]`).
-;;; - Key-remapping `Table` (e.g. `/ops/swizzle pt { .u = .x, .v = .z }`).
-;;; - Closed `Row` projection (e.g. `/ops/swizzle tbl cols`).
-public swizzle = fun $T: Type, x: T, erase $S: Type, erase sel: S -> SwizzleType T S sel
-    with [validSwizzle T S sel, ...(swizzleEffects T)].
-        match /refl/typeInfo T.
-            .comptime _ => if T == Table.
-                    swizzleTableVal x S sel
-                else if T == Pack.
-                    swizzlePackVal x S sel
-                else undefined
-            .ptr _pi => swizzle x.* sel
-            .newtype ni => swizzle (/refl/convert ni.underlying x) sel
-            .vec vi => if S == Table.
-                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero vi.len elem])
-                else
-                    swizzleVec vi.len vi.attrs vi.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
-            .array ai => if S == Table.
-                    /refl/buildStruct sel (fun elem. x[swizzleLaneOrZero ai.len elem])
-                else
-                    swizzleArray ai.len ai.attrs ai.elem x (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
-            .struct si => if S == Table.
-                    /refl/buildStruct (swizzleStructTableMap si.fields sel) (fun fi: /refl/FieldInfo. /refl/field x fi)
-                else if S == Row.
-                    /refl/buildStruct (swizzleStructRowMap si.fields (/refl/toPack sel)) (fun fi: /refl/FieldInfo. /refl/field x fi)
-                else
-                    swizzleStructSeq x si.fields (/refl/toPack sel) (/refl/packLen (/refl/toPack sel) == 1)
-            _ => undefined

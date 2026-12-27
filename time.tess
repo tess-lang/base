@@ -47,6 +47,7 @@ public Duration = newtype I128 with
     ;;; Return the absolute (non-negative) magnitude of this duration.
     abs = fun self: Self -> Self.
         v = I128 self
+
         if v < 0. Self (-v) else self
 
     ;;; Add two durations.
@@ -56,6 +57,7 @@ public Duration = newtype I128 with
     ;;; Subtract `other` from `self`, clamping negative results to `Duration.zero`.
     subSaturating = fun self: Self, other: Self -> Self.
         d = I128 self - I128 other
+
         if d <= 0. zero else Self d
     ;;; Scale this duration by an integer factor.
     mul = fun self: Self, k: I128 -> Self. Self (I128 self * k)
@@ -126,11 +128,13 @@ public Timestamp = newtype I128 with
         ns = I128 self
         q = ns / 1_000_000_000
         r = ns % 1_000_000_000
+
         if r < 0. /instr/castWrap I64 (q - 1) else /instr/castWrap I64 q
 
     ;;; Return the non-negative nanosecond offset within the second (`0 ..< 1_000_000_000`).
     subsecNanos = fun self: Self -> U32.
         r = I128 self % 1_000_000_000
+
         if r < 0. /instr/castWrap U32 (r + 1_000_000_000) else /instr/castWrap U32 r
 
     ;;; Signed duration between `self` and `other` (`self - other`).
@@ -189,10 +193,14 @@ public sleepMs = fun ms: U64 -> () with [/host/Interop].
 ;;; Sleep for at least `d` duration (no-op for non-positive durations, ceiling millisecond resolution).
 public sleep = fun d: Duration -> () with [/host/Interop].
     ns = I128 d
+
     when ns <= 0. return
+
     ms128 = (ns - 1) / 1_000_000 + 1
     max_u64 = I128 (/math/maxInt U64)
+
     ms: U64 = if ms128 > max_u64. /math/maxInt U64 else /instr/castWrap U64 ms128
+
     /host/sleepMs ms
 
 ;;; Host runtime monotonic clock handler backed by `/host/clockNow128`.

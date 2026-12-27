@@ -51,58 +51,82 @@ public utf8CodepointLen = fun cp: U32 -> U8.
 ;;; Decode one valid UTF-8 codepoint starting at `pos`; return `null` on invalid UTF-8 or end of slice.
 public decodeUtf8 = fun bytes: str $R, pos: USize -> opt DecodedCp with [/mem/Read R].
     when pos >= bytes.len. return null
+
     b0 = bytes[pos]
+
     when b0 < 0x80.
         return DecodedCp{ .cp = U32 b0, .len = 1 }
+
     when b0 < 0xC2.
         return null
+
     when b0 < 0xE0.
         when pos + 1 >= bytes.len. return null
+
         b1 = bytes[pos + 1]
+
         when b1 band 0xC0 != 0x80. return null
+
         cp = ((U32 (b0 band 0x1F)) bshl 6) bor U32 (b1 band 0x3F)
+
         return DecodedCp{ .cp = cp, .len = 2 }
+
     when b0 < 0xF0.
         when pos + 2 >= bytes.len. return null
+
         b1 = bytes[pos + 1]
         b2 = bytes[pos + 2]
+
         when b1 band 0xC0 != 0x80 or b2 band 0xC0 != 0x80. return null
         when b0 == 0xE0 and b1 < 0xA0. return null
         when b0 == 0xED and b1 >= 0xA0. return null
+
         cp = ((U32 (b0 band 0x0F)) bshl 12) bor ((U32 (b1 band 0x3F)) bshl 6) bor U32 (b2 band 0x3F)
+
         return DecodedCp{ .cp = cp, .len = 3 }
+
     when b0 <= 0xF4.
         when pos + 3 >= bytes.len. return null
+
         b1 = bytes[pos + 1]
         b2 = bytes[pos + 2]
         b3 = bytes[pos + 3]
+
         when b1 band 0xC0 != 0x80 or b2 band 0xC0 != 0x80 or b3 band 0xC0 != 0x80. return null
         when b0 == 0xF0 and b1 < 0x90. return null
         when b0 == 0xF4 and b1 >= 0x90. return null
+
         cp = ((U32 (b0 band 0x07)) bshl 18) bor ((U32 (b1 band 0x3F)) bshl 12) bor ((U32 (b2 band 0x3F)) bshl 6) bor U32 (b3 band 0x3F)
+
         return DecodedCp{ .cp = cp, .len = 4 }
+
     null
 
 ;;; Encode scalar `cp` into `dst` as UTF-8, returning the number of bytes written or `null` if invalid or too small.
 public encodeUtf8 = fun cp: U32, dst: str $R -> opt U8 with [/mem/Write R].
     unless isScalar cp. return null
+
     if cp < 0x80.
         when dst.len < 1. return null
+
         dst[0] <- /instr/castWrap U8 cp
         1
     else if cp < 0x800.
         when dst.len < 2. return null
+
         dst[0] <- /instr/castWrap U8 (0xC0 bor (cp bshr 6))
         dst[1] <- /instr/castWrap U8 (0x80 bor (cp band 0x3F))
         2
     else if cp < 0x10000.
         when dst.len < 3. return null
+
         dst[0] <- /instr/castWrap U8 (0xE0 bor (cp bshr 12))
         dst[1] <- /instr/castWrap U8 (0x80 bor ((cp bshr 6) band 0x3F))
         dst[2] <- /instr/castWrap U8 (0x80 bor (cp band 0x3F))
         3
     else
         when dst.len < 4. return null
+
         dst[0] <- /instr/castWrap U8 (0xF0 bor (cp bshr 18))
         dst[1] <- /instr/castWrap U8 (0x80 bor ((cp bshr 12) band 0x3F))
         dst[2] <- /instr/castWrap U8 (0x80 bor ((cp bshr 6) band 0x3F))
@@ -115,28 +139,35 @@ public appendUtf8 = fun
     cp: U32
 -> () with [/mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     v = if isScalar cp. cp else replacement_char
+
     buf = local [U8 0, 0, 0, 0]
+
     when encodeUtf8 v buf[0 ..< 4] is val n.
         out.appendSlice buf[0 ..< USize n]
 
 ;;; Return `true` when the entire byte slice `bytes` is well-formed UTF-8.
 public isValidUtf8 = fun bytes: str $R -> Bool with [/mem/Read R].
     pos = local USize 0
+
     while pos < bytes.len.
         match decodeUtf8 bytes pos.
             val d => pos <- pos + USize d.len
             null => return false
+
     true
 
 ;;; Count the number of Unicode codepoints in `bytes`, treating each invalid byte as one replacement character.
 public countCodepoints = fun bytes: str $R -> USize with [/mem/Read R].
     pos = local USize 0
     n = local USize 0
+
     while pos < bytes.len.
         match decodeUtf8 bytes pos.
             val d => pos <- pos + USize d.len
             null => pos <- pos + 1
+
         n <- n + 1
+
     n
 
 ;;; Streaming UTF-8 codepoint iterator over a borrowed byte slice.
@@ -149,10 +180,12 @@ public Utf8Iter = fun R: Region -> Type. newtype struct {
     ;;; Decode the next scalar value, replacing any invalid byte with `U+FFFD`.
     public next = fun self: ptr $Rs Self -> opt U32 with [/mem/ReadWrite Rs, /mem/Read R].
         when self.pos >= self.bytes.len. return null
+
         match decodeUtf8 self.bytes self.pos.
             val d => do
                 self.pos <- self.pos + USize d.len
                 d.cp
+
             null => do
                 self.pos <- self.pos + 1
                 replacement_char
@@ -185,6 +218,7 @@ public isLowSurrogate = fun u: U16 -> Bool.
 ;;; Combine a UTF-16 high and low surrogate pair into a supplementary Unicode scalar value.
 public decodeSurrogatePair = fun hi: U16, lo: U16 -> opt U32.
     when not isHighSurrogate hi or not isLowSurrogate lo. return null
+
     0x10000 + ((U32 (hi - 0xD800)) bshl 10) + U32 (lo - 0xDC00)
 
 ;;; Return the number of UTF-16 code units (`1` or `2`) required to encode scalar `cp`.
@@ -195,11 +229,13 @@ public utf16LenForCodepoint = fun cp: U32 -> USize.
 public utf16Len = fun bytes: str $R -> USize with [/mem/Read R].
     pos = local USize 0
     units = local USize 0
+
     while pos < bytes.len.
         match decodeUtf8 bytes pos.
             val d => do
                 units <- units + utf16LenForCodepoint d.cp
                 pos <- pos + USize d.len
+
             null => do
                 seq_len = USize (utf8SeqLen bytes[pos])
                 units <- units + 1
@@ -207,17 +243,21 @@ public utf16Len = fun bytes: str $R -> USize with [/mem/Read R].
                     break
                 else
                     pos <- pos + 1
+
     units
 
 ;;; Encode scalar `cp` into UTF-16 code units in `dst`, returning the unit count written or `null` if invalid or too small.
 public encodeUtf16 = fun cp: U32, dst: ptr $R slice U16 -> opt U8 with [/mem/Write R].
     unless isScalar cp. return null
+
     if cp < 0x10000.
         when dst.len < 1. return null
+
         dst[0] <- /instr/castWrap U16 cp
         1
     else
         when dst.len < 2. return null
+
         adj = cp - 0x10000
         dst[0] <- /instr/castWrap U16 (0xD800 + (adj bshr 10))
         dst[1] <- /instr/castWrap U16 (0xDC00 + (adj band 0x3FF))
@@ -226,12 +266,16 @@ public encodeUtf16 = fun cp: U32, dst: ptr $R slice U16 -> opt U8 with [/mem/Wri
 ;;; Decode one valid UTF-16 codepoint starting at `pos`; return `null` on lone surrogate or end of slice.
 public decodeUtf16 = fun units: ptr $R slice U16, pos: USize -> opt DecodedCp with [/mem/Read R].
     when pos >= units.len. return null
+
     u0 = units[pos]
+
     unless isSurrogate u0.
         return DecodedCp{ .cp = U32 u0, .len = 1 }
+
     when isHighSurrogate u0 and pos + 1 < units.len.
         when decodeSurrogatePair u0 units[pos + 1] is val cp.
             return DecodedCp{ .cp = cp, .len = 2 }
+
     null
 
 ;;; Unicode General Category (`gc`) enumeration covering all 30 UCD categories.
@@ -332,35 +376,10 @@ public GraphemeBreak = enum {
     .ext_pict
 }
 
-private readU16LE = fun tbl: str 'Constant, idx: USize -> U16.
-    off = idx * 2
-    U16 tbl[off] bor (U16 tbl[off + 1] bshl 8)
-
-private readU32LE = fun tbl: str 'Constant, idx: USize -> U32.
-    off = idx * 4
-    U32 tbl[off]
-        bor (U32 tbl[off + 1] bshl 8)
-        bor (U32 tbl[off + 2] bshl 16)
-        bor (U32 tbl[off + 3] bshl 24)
-
-private lookupProps = fun cp: U32 -> U16.
-    when cp > max_codepoint. return 0
-    c = USize cp
-    top_i = c bshr 9
-    mid_blk = USize (readU16LE props_top_tbl top_i)
-    mid_i = (c bshr 6) band 7
-    leaf_blk = USize (readU16LE props_mid_tbl (mid_blk * 8 + mid_i))
-    readU16LE props_leaf_tbl (leaf_blk * 64 + (c band 63))
-
-private bit_xid_start : U16 = 1 bshl 5
-private bit_xid_continue : U16 = 1 bshl 6
-private bit_whitespace : U16 = 1 bshl 7
-private bit_default_ignorable : U16 = 1 bshl 8
-private bit_has_ccc : U16 = 1 bshl 15
-
 ;;; Return the Unicode General Category of codepoint `cp`.
 public generalCategory = fun cp: U32 -> GeneralCategory.
     id = lookupProps cp band 0x1F
+
     match id.
         1 => .lu
         2 => .ll
@@ -397,18 +416,21 @@ public generalCategory = fun cp: U32 -> GeneralCategory.
 public isXidStart = fun cp: U32 -> Bool.
     when cp < 0x80.
         return (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x61 and cp <= 0x7A)
+
     lookupProps cp band bit_xid_start != 0
 
 ;;; Return `true` when `cp` has the Unicode `XID_Continue` identifier continuation property.
 public isXidContinue = fun cp: U32 -> Bool.
     when cp < 0x80.
         return (cp >= 0x41 and cp <= 0x5A) or (cp >= 0x61 and cp <= 0x7A) or (cp >= 0x30 and cp <= 0x39) or cp == 0x5F
+
     lookupProps cp band bit_xid_continue != 0
 
 ;;; Return `true` when `cp` has the Unicode `White_Space` property.
 public isWhitespace = fun cp: U32 -> Bool.
     when cp < 0x80.
         return cp == 0x20 or (cp >= 0x09 and cp <= 0x0D)
+
     lookupProps cp band bit_whitespace != 0
 
 ;;; Return `true` when `cp` has the Unicode `Default_Ignorable_Code_Point` property.
@@ -419,6 +441,7 @@ public isDefaultIgnorable = fun cp: U32 -> Bool.
 public isControl = fun cp: U32 -> Bool.
     when cp < 0x80.
         return cp <= 0x1F or cp == 0x7F
+
     gc = lookupProps cp band 0x1F
     gc == 0 or gc >= 26
 
@@ -488,34 +511,25 @@ public isHexDigit = fun cp: U32 -> Bool.
 public isHexCont = fun cp: U32 -> Bool.
     isHexDigit cp or cp == '_'
 
-private lookupMapU32 = fun tbl: str 'Constant, cp: U32 -> opt U32.
-    n = tbl.len / 8
-    lo = local USize 0
-    hi = local USize n
-    while lo < hi.
-        mid = lo + ((hi - lo) bshr 1)
-        key = readU32LE tbl (mid * 2)
-        if cp < key. hi <- mid
-        else if cp > key. lo <- mid + 1
-        else return readU32LE tbl (mid * 2 + 1)
-    null
-
 ;;; Map `cp` to its Unicode Simple Uppercase equivalent.
 public toUpper = fun cp: U32 -> U32.
     when cp < 0x80.
         return if cp >= 'a' and cp <= 'z'. cp - 32 else cp
+
     lookupMapU32 case_upper_tbl cp orelse cp
 
 ;;; Map `cp` to its Unicode Simple Lowercase equivalent.
 public toLower = fun cp: U32 -> U32.
     when cp < 0x80.
         return if cp >= 'A' and cp <= 'Z'. cp + 32 else cp
+
     lookupMapU32 case_lower_tbl cp orelse cp
 
 ;;; Map `cp` to its Unicode Simple Titlecase equivalent.
 public toTitle = fun cp: U32 -> U32.
     when cp < 0x80.
         return if cp >= 'a' and cp <= 'z'. cp - 32 else cp
+
     match lookupMapU32 case_title_tbl cp.
         val t => t
         null => toUpper cp
@@ -524,6 +538,7 @@ public toTitle = fun cp: U32 -> U32.
 public caseFold = fun cp: U32 -> U32.
     when cp < 0x80.
         return if cp >= 'A' and cp <= 'Z'. cp + 32 else cp
+
     lookupMapU32 case_fold_tbl cp orelse cp
 
 ;;; Compare two UTF-8 strings for equality under Unicode simple/common case folding.
@@ -531,33 +546,41 @@ public eqlIgnoreCase = fun a: str $Ra, b: str $Rb -> Bool
     with [/mem/Read Ra, /mem/Read Rb].
         ia = local utf8Iter a
         ib = local utf8Iter b
+
         while true.
             ca = ia.next ()
             cb = ib.next ()
+
             match ca.
                 null => return cb == null
+
                 val va => match cb.
                     null => return false
                     val vb => when caseFold va != caseFold vb. return false
+
         true
 
 ;;; Return the terminal cell display width (`0`, `1`, or `2`) of scalar `cp` per UAX #11.
 public charWidth = fun cp: U32 -> U8.
     when cp < 0x80.
         return if cp < 0x20 or cp == 0x7F. 0 else 1
+
     /instr/castWrap U8 ((lookupProps cp bshr 9) band 3)
 
 ;;; Return the total terminal cell display width of UTF-8 string `s`.
 public strWidth = fun s: str $R -> USize with [/mem/Read R].
     it = local utf8Iter s
     total = local USize 0
+
     while it.next () is val cp.
         total <- total + USize (charWidth cp)
+
     total
 
 ;;; Return the UAX #29 `Grapheme_Cluster_Break` property for codepoint `cp`.
 public graphemeBreak = fun cp: U32 -> GraphemeBreak.
     g = (lookupProps cp bshr 11) band 0x0F
+
     match g.
         1 => .cr
         2 => .lf
@@ -586,12 +609,15 @@ public GraphemeIter = fun R: Region -> Type. newtype struct {
     public next = fun self: ptr $Rs Self -> opt str R
         with [/mem/ReadWrite Rs, /mem/Read R].
             when self.pos >= self.bytes.len. return null
+
             start = self.pos
             first_d = decodeUtf8 self.bytes self.pos
+
             first_cp = match first_d.
                 val d => do
                     self.pos <- self.pos + USize d.len
                     d.cp
+
                 null => do
                     self.pos <- self.pos + 1
                     return self.bytes[start ..< self.pos]
@@ -626,6 +652,7 @@ public GraphemeIter = fun R: Region -> Type. newtype struct {
                 unless join. break
 
                 self.pos <- self.pos + USize nd.len
+
                 if next_g == .regional_indicator.
                     ri_count <- ri_count + 1
                 else
@@ -654,24 +681,146 @@ public graphemeIter = fun s: str $R -> GraphemeIter R.
 public graphemeCount = fun s: str $R -> USize with [/mem/Read R].
     it = local graphemeIter s
     n = local USize 0
+
     while it.next () != null.
         n <- n + 1
+
     n
 
 ;;; Return the Unicode Canonical Combining Class (`0..255`) of codepoint `cp`.
 public combiningClass = fun cp: U32 -> U8.
     when lookupProps cp band bit_has_ccc == 0. return 0
+
     n = norm_ccc_tbl.len / 4
     lo = local USize 0
     hi = local USize n
+
     while lo < hi.
         mid = lo + ((hi - lo) bshr 1)
         entry = readU32LE norm_ccc_tbl mid
         key = entry band 0x00FFFFFF
+
         if cp < key. hi <- mid
         else if cp > key. lo <- mid + 1
         else return /instr/castWrap U8 (entry bshr 24)
+
     0
+
+;;; Normalize UTF-8 string `s` to Unicode Canonical Decomposition form (NFD).
+public normalizeNfd = fun
+    R: Region
+    s: str $Rs
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    cps = local decomposeAndOrder R s
+    defer cps.deinit ()
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    sl = cps.slice ()
+    i = local USize 0
+
+    while i < sl.len.
+        appendUtf8 @out sl[i]
+        i <- i + 1
+
+    out
+
+;;; Normalize UTF-8 string `s` to Unicode Canonical Composition form (NFC).
+public normalizeNfc = fun
+    R: Region
+    s: str $Rs
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    cps = local decomposeAndOrder R s
+    defer cps.deinit ()
+
+    sl = cps.slice ()
+    write_len = local sl.len
+
+    when sl.len > 1.
+        starter_idx = local (opt USize) null
+        last_cc = local U8 0
+        out_idx = local USize 0
+        i = local USize 0
+
+        while i < sl.len.
+            ch = sl[i]
+            cc = combiningClass ch
+            composed = local false
+
+            when starter_idx is val si.
+                when last_cc == 0 or last_cc < cc.
+                    when lookupComposePair sl[si] ch is val comp_cp.
+                        sl[si] <- comp_cp
+                        composed <- true
+
+            unless composed.
+                if cc == 0.
+                    starter_idx <- out_idx
+                    last_cc <- 0
+                else
+                    last_cc <- cc
+
+                sl[out_idx] <- ch
+                out_idx <- out_idx + 1
+
+            i <- i + 1
+
+        write_len <- out_idx
+
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    i = local USize 0
+
+    while i < write_len.
+        appendUtf8 @out sl[i]
+        i <- i + 1
+
+    out
+
+private readU16LE = fun tbl: str 'Constant, idx: USize -> U16.
+    off = idx * 2
+    U16 tbl[off] bor (U16 tbl[off + 1] bshl 8)
+
+private readU32LE = fun tbl: str 'Constant, idx: USize -> U32.
+    off = idx * 4
+
+    U32 tbl[off]
+        bor (U32 tbl[off + 1] bshl 8)
+        bor (U32 tbl[off + 2] bshl 16)
+        bor (U32 tbl[off + 3] bshl 24)
+
+private lookupProps = fun cp: U32 -> U16.
+    when cp > max_codepoint. return 0
+
+    c = USize cp
+    top_i = c bshr 9
+    mid_blk = USize (readU16LE props_top_tbl top_i)
+    mid_i = (c bshr 6) band 7
+    leaf_blk = USize (readU16LE props_mid_tbl (mid_blk * 8 + mid_i))
+    readU16LE props_leaf_tbl (leaf_blk * 64 + (c band 63))
+
+private bit_xid_start : U16 = 1 bshl 5
+private bit_xid_continue : U16 = 1 bshl 6
+private bit_whitespace : U16 = 1 bshl 7
+private bit_default_ignorable : U16 = 1 bshl 8
+private bit_has_ccc : U16 = 1 bshl 15
+
+private lookupMapU32 = fun tbl: str 'Constant, cp: U32 -> opt U32.
+    n = tbl.len / 8
+    lo = local USize 0
+    hi = local USize n
+
+    while lo < hi.
+        mid = lo + ((hi - lo) bshr 1)
+        key = readU32LE tbl (mid * 2)
+
+        if cp < key. hi <- mid
+        else if cp > key. lo <- mid + 1
+        else return readU32LE tbl (mid * 2 + 1)
+
+    null
 
 private hangul_s_base : U32 = 0xAC00
 private hangul_l_base : U32 = 0x1100
@@ -687,12 +836,15 @@ private lookupDecomp = fun cp: U32 -> opt U32.
     n = norm_decomp_idx_tbl.len / 8
     lo = local USize 0
     hi = local USize n
+
     while lo < hi.
         mid = lo + ((hi - lo) bshr 1)
         key = readU32LE norm_decomp_idx_tbl (mid * 2)
+
         if cp < key. hi <- mid
         else if cp > key. lo <- mid + 1
         else return readU32LE norm_decomp_idx_tbl (mid * 2 + 1)
+
     null
 
 private decomposeCp = fun
@@ -707,9 +859,12 @@ private decomposeCp = fun
         t = hangul_t_base + s_idx % hangul_t_count
         out.append l
         out.append v
+
         when t != hangul_t_base.
             out.append t
+
         return ()
+
     match lookupDecomp cp.
         val packed => do
             off = USize (packed band 0x00FFFFFF)
@@ -719,22 +874,29 @@ private decomposeCp = fun
                 sub = readU32LE norm_decomp_data_tbl (off + i)
                 decomposeCp out sub
                 i <- i + 1
+
         null => out.append cp
 
 private canonicalOrder = fun cps: ptr $R slice U32 -> () with [/mem/ReadWrite R].
     ;; Stable insertion sort over adjacent runs of non-zero combining class marks.
     i = local USize 1
+
     while i < cps.len.
         cc = combiningClass cps[i]
+
         when cc != 0.
             j = local i
+
             while j > 0.
                 prev_cc = combiningClass cps[j - 1]
+
                 when prev_cc <= cc. break
+
                 tmp = cps[j]
                 cps[j] <- cps[j - 1]
                 cps[j - 1] <- tmp
                 j <- j - 1
+
         i <- i + 1
 
 private lookupComposePair = fun a: U32, b: U32 -> opt U32.
@@ -747,7 +909,9 @@ private lookupComposePair = fun a: U32, b: U32 -> opt U32.
     .
         l_idx = a - hangul_l_base
         v_idx = b - hangul_v_base
+
         return hangul_s_base + (l_idx * hangul_v_count + v_idx) * hangul_t_count
+
     when
         a >= hangul_s_base
         a < hangul_s_base + hangul_s_count
@@ -760,13 +924,16 @@ private lookupComposePair = fun a: U32, b: U32 -> opt U32.
     n = norm_comp_tbl.len / 12
     lo = local USize 0
     hi = local USize n
+
     while lo < hi.
         mid = lo + ((hi - lo) bshr 1)
         f = readU32LE norm_comp_tbl (mid * 3)
         s = readU32LE norm_comp_tbl (mid * 3 + 1)
+
         if a < f or (a == f and b < s). hi <- mid
         else if a > f or (a == f and b > s). lo <- mid + 1
         else return readU32LE norm_comp_tbl (mid * 3 + 2)
+
     null
 
 private decomposeAndOrder = fun
@@ -775,74 +942,20 @@ private decomposeAndOrder = fun
 -> /mem/ArrayList R U32 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     cps = local (/mem/ArrayList R U32).empty
     unwind defer cps.deinit ()
+
     it = local utf8Iter s
+
     while it.next () is val cp.
         decomposeCp @cps cp
+
     canonicalOrder (cps.slice ())
     cps
-
-;;; Normalize UTF-8 string `s` to Unicode Canonical Decomposition form (NFD).
-public normalizeNfd = fun
-    R: Region
-    s: str $Rs
--> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    cps = local decomposeAndOrder R s
-    defer cps.deinit ()
-    out = local (/mem/ArrayList R U8).empty
-    unwind defer out.deinit ()
-    sl = cps.slice ()
-    i = local USize 0
-    while i < sl.len.
-        appendUtf8 @out sl[i]
-        i <- i + 1
-    out
-
-;;; Normalize UTF-8 string `s` to Unicode Canonical Composition form (NFC).
-public normalizeNfc = fun
-    R: Region
-    s: str $Rs
--> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    cps = local decomposeAndOrder R s
-    defer cps.deinit ()
-    sl = cps.slice ()
-    write_len = local sl.len
-    when sl.len > 1.
-        starter_idx = local (opt USize) null
-        last_cc = local U8 0
-        out_idx = local USize 0
-        i = local USize 0
-        while i < sl.len.
-            ch = sl[i]
-            cc = combiningClass ch
-            composed = local false
-            when starter_idx is val si.
-                when last_cc == 0 or last_cc < cc.
-                    when lookupComposePair sl[si] ch is val comp_cp.
-                        sl[si] <- comp_cp
-                        composed <- true
-            unless composed.
-                if cc == 0.
-                    starter_idx <- out_idx
-                    last_cc <- 0
-                else
-                    last_cc <- cc
-                sl[out_idx] <- ch
-                out_idx <- out_idx + 1
-            i <- i + 1
-        write_len <- out_idx
-
-    out = local (/mem/ArrayList R U8).empty
-    unwind defer out.deinit ()
-    i = local USize 0
-    while i < write_len.
-        appendUtf8 @out sl[i]
-        i <- i + 1
-    out
 
 ;; BEGIN GENERATED UNICODE 18.0.0 TABLES
 ;; Regenerate from official https://www.unicode.org/Public/18.0.0/ucd/ with `tess build unicode-gen`.
 
 private props_top_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_top.bin"
+
 private props_mid_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_mid.bin"
 private props_leaf_tbl : str 'Constant = /comptime/embedFile "unicode_data/props_leaf.bin"
 private case_upper_tbl : str 'Constant = /comptime/embedFile "unicode_data/case_upper.bin"

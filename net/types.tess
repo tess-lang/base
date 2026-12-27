@@ -1,7 +1,5 @@
 ;;; Core capability-effect definitions (`Net`, `Dns`), socket handle, options, and raw result structs for `/net`.
 
-addr = /net/addr
-
 ;;; Opaque socket handle managed by an ambient `Net` handler.
 public SocketHandle = newtype I32 with
     ;;; Sentinel invalid socket handle (`-1`).
@@ -80,6 +78,7 @@ public HostBuf = newtype struct {
     fromSlice = fun s: str $Rh -> Self with [/mem/Read Rh, /ctrl/Err].
         when s.len == 0 or s.len > 255.
             /ctrl/fail 'InvalidDnsName "hostname must be 1..255 bytes"
+
         out = local Self{}
         /mem/move out.data[0 ..< s.len] s
         out.len <- /instr/castWrap U16 s.len
@@ -211,3 +210,5 @@ public Net = effect R: Region.
 public Dns = effect.
     ;;; Resolve `host` into up to 16 IPv4/IPv6 addresses.
     resolveRaw : fun host: HostBuf -> DnsResolveResult
+
+addr = /net/addr

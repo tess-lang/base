@@ -3,6 +3,7 @@
 
 ;;; Default maximum HTTP header block size (`64 KiB`).
 public default_max_header_bytes : USize = 65536
+
 ;;; Default maximum number of HTTP headers per message (`128`).
 public default_max_headers : USize = 128
 
@@ -75,16 +76,17 @@ public statusReason = fun status: U16 -> str 'Constant.
     else if status == 503. "Service Unavailable"
     else "Status"
 
-private asciiLower = fun b: U8 -> U8.
-    if b >= 'A' and b <= 'Z'. b + 32 else b
-
 ;;; ASCII case-insensitive equality helper for HTTP header names and tokens.
 public eqIgnoreCase = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
     when a.len != b.len. return false
+
     i = local USize 0
+
     while i < a.len.
         when asciiLower a[i] != asciiLower b[i]. return false
+
         i <- i + 1
+
     true
 
 ;;; Return `true` if `hay` contains `needle` ASCII case-insensitively.
@@ -94,18 +96,15 @@ public containsIgnoreCase = fun hay: str $Rh, needle: str $Rn -> Bool with [
 ].
     when needle.len == 0. return true
     when needle.len > hay.len. return false
+
     limit = hay.len - needle.len
     i = local USize 0
+
     while i <= limit.
         when eqIgnoreCase hay[i ..< i + needle.len] needle. return true
-        i <- i + 1
-    false
 
-private hasCrLf = fun s: str $Rs -> Bool with [/mem/Read Rs].
-    i = local USize 0
-    while i < s.len.
-        when s[i] == '\r' or s[i] == '\n' or s[i] == 0. return true
         i <- i + 1
+
     false
 
 ;;; Owned HTTP header name/value pair stored in region `R`.
@@ -134,10 +133,12 @@ public Headers = fun R: Region -> Type.
         ].
             sl = self.items.slice ()
             i = local USize 0
+
             while i < sl.len.
                 sl[i].name.deinit ()
                 sl[i].value.deinit ()
                 i <- i + 1
+
             self.items.deinit ()
 
         ;;; Return the number of header entries.
@@ -154,11 +155,14 @@ public Headers = fun R: Region -> Type.
         ].
             when name.len == 0 or hasCrLf name or hasCrLf value.
                 /ctrl/fail 'InvalidHeader "HTTP header name or value contains illegal CR/LF/NUL"
+
             nb = local (/mem/ArrayList R U8).empty
             unwind defer nb.deinit ()
+
             nb.appendSlice name
             vb = local (/mem/ArrayList R U8).empty
             unwind defer vb.deinit ()
+
             vb.appendSlice value
             self.items.append (Header R){ .name = nb, .value = vb }
 
@@ -184,14 +188,18 @@ public Headers = fun R: Region -> Type.
             sl = self.items.slice ()
             w = local USize 0
             i = local USize 0
+
             while i < sl.len.
                 if eqIgnoreCase (sl[i].name.slice ()) name.
                     sl[i].name.deinit ()
                     sl[i].value.deinit ()
                 else
                     when w != i. sl[w] <- sl[i]
+
                     w <- w + 1
+
                 i <- i + 1
+
             while self.items.len () > w.
                 _ = self.items.pop ()
 
@@ -203,10 +211,13 @@ public Headers = fun R: Region -> Type.
         ].
             sl = self.items.slice ()
             i = local USize 0
+
             while i < sl.len.
                 when eqIgnoreCase (sl[i].name.slice ()) name.
                     return sl[i].value.slice ()
+
                 i <- i + 1
+
             null
 
         ;;; Clone all headers into a new `Headers R` (optionally stripping `Authorization` and `Cookie` on cross-origin redirect).
@@ -218,52 +229,63 @@ public Headers = fun R: Region -> Type.
         ].
             out = local Self{}
             unwind defer out.deinit ()
+
             sl = self.items.slice ()
             i = local USize 0
+
             while i < sl.len.
                 nm = sl[i].name.slice ()
                 skip = strip_auth and (eqIgnoreCase nm "Authorization" or eqIgnoreCase nm "Cookie")
+
                 unless skip.
                     out.append nm (sl[i].value.slice ())
+
                 i <- i + 1
+
             out
 
 ;;; Parse a non-negative decimal `U64` (strict digits only).
 public parseDecimalU64 = fun s: str $R -> opt U64 with [/mem/Read R].
     when s.len == 0. return null
+
     v = local U64 0
     i = local USize 0
+
     while i < s.len.
         c = s[i]
+
         when c < '0' or c > '9'. return null
+
         d = U64 (c - '0')
+
         when v > (U64 0xFFFF_FFFF_FFFF_FFFF - d) / 10. return null
+
         v <- v * 10 + d
         i <- i + 1
+
     v
 
 ;;; Parse a non-negative hexadecimal `USize` (used for HTTP/1.1 chunk sizes).
 public parseHexUSize = fun s: str $R -> opt USize with [/mem/Read R].
     when s.len == 0. return null
+
     v = local USize 0
     i = local USize 0
+
     while i < s.len.
         c = s[i]
+
         d = if c >= '0' and c <= '9'. USize (c - '0')
             else if c >= 'a' and c <= 'f'. USize (10 + c - 'a')
             else if c >= 'A' and c <= 'F'. USize (10 + c - 'A')
             else return null
+
         when v > (bnot USize 0) bshr 4. return null
+
         v <- (v bshl 4) bor d
         i <- i + 1
-    v
 
-private trimOws = fun s: str $R -> str R with [/mem/Read R].
-    a = local USize 0
-    b = local s.len
-    while a < b and (s[a] == ' ' or s[a] == '\t'). a <- a + 1
-    while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t'). b <- b - 1
-    s[a ..< b]
+    v
 
 ;;; Body framing determined from HTTP/1.1 headers (rejects `Transfer-Encoding` + `Content-Length` smuggling).
 public BodyFraming = union [/attr/tagged] {
@@ -285,80 +307,57 @@ public determineFraming = fun headers: ptr $Rh (Headers $R), is_request: Bool, s
 ].
     when not is_request and ((status >= 100 and status < 200) or status == 204 or status == 304).
         return .none ()
+
     has_te = local false
     is_chunked = local false
     cl_opt = local (opt U64) null
 
     sl = headers.items.slice ()
     i = local USize 0
+
     while i < sl.len.
         nm = sl[i].name.slice ()
         val_s = sl[i].value.slice ()
+
         if eqIgnoreCase nm "Transfer-Encoding".
             has_te <- true
+
             when containsIgnoreCase val_s "chunked". is_chunked <- true
         else when eqIgnoreCase nm "Content-Length".
             n = parseDecimalU64 val_s orelse /ctrl/fail 'InvalidHttp "malformed Content-Length header"
+
             if cl_opt is val prev.
                 when prev != n. /ctrl/fail 'InvalidHttp "conflicting duplicate Content-Length headers"
             else
                 cl_opt <- n
+
         i <- i + 1
 
     when has_te and cl_opt != null.
         /ctrl/fail 'InvalidHttp "HTTP message contains both Transfer-Encoding and Content-Length"
+
     when has_te.
         unless is_chunked. /ctrl/fail 'InvalidHttp "unsupported Transfer-Encoding (expected chunked)"
+
         return .chunked ()
+
     when cl_opt is val cl. return .content_length cl
+
     if is_request. .content_length 0 else .until_eof ()
 
 ;;; Find the end of the HTTP header block (`\r\n\r\n`), returning the offset right after `\r\n\r\n`, or `null`.
 public findHeaderEnd = fun buf: str $R -> opt USize with [/mem/Read R].
     when buf.len < 4. return null
+
     i = local USize 0
+
     while i + 3 < buf.len.
         when buf[i] == '\r' and buf[i + 1] == '\n' and buf[i + 2] == '\r' and buf[i + 3] == '\n'.
             return i + 4
-        i <- i + 1
-    null
 
-private parseHeaderLines = fun
-    raw_lines: str $Rs
-    out: ptr $Rh (Headers $R)
-    max_headers: USize = default_max_headers
--> () with [/mem/Read Rs, /mem/ReadWrite Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    pos = local USize 0
-    count = local USize 0
-    while pos < raw_lines.len.
-        lstart : USize = pos
-        while
-            pos + 1 < raw_lines.len
-            not (raw_lines[pos] == '\r' and raw_lines[pos + 1] == '\n')
-        .
-            pos <- pos + 1
-        line = raw_lines[lstart ..< pos]
-        when pos + 1 < raw_lines.len and raw_lines[pos] == '\r' and raw_lines[pos + 1] == '\n'.
-            pos <- pos + 2
-        when line.len == 0. break
-        count <- count + 1
-        when count > max_headers. /ctrl/fail 'InvalidHttp "HTTP header count exceeds limit"
-        colon = local USize 0
-        found = local false
-        ci = local USize 0
-        while ci < line.len.
-            when line[ci] == ':'.
-                colon <- ci
-                found <- true
-                break
-            ci <- ci + 1
-        when not found or colon == 0. /ctrl/fail 'InvalidHttp "malformed HTTP header line"
-        nm = line[0 ..< colon]
-        ;; RFC 9112 §5.1 forbids whitespace before `:` in header names.
-        when nm[nm.len - 1] == ' ' or nm[nm.len - 1] == '\t'.
-            /ctrl/fail 'InvalidHttp "illegal whitespace before colon in HTTP header name"
-        val_s = trimOws line[colon + 1 ..< line.len]
-        out.append nm val_s
+        i <- i + 1
+
+    null
 
 ;;; Parsed HTTP/1.1 response status line and headers.
 public ParsedResponseHead = fun R: Region -> Type.
@@ -386,20 +385,30 @@ public parseResponseHead = fun R: Region, raw: str $Rs -> ParsedResponseHead R w
     eol = local USize 0
     found_eol = local false
     i = local USize 0
+
     while i + 1 < raw.len.
         when raw[i] == '\r' and raw[i + 1] == '\n'.
             eol <- i
             found_eol <- true
+
             break
+
         i <- i + 1
+
     unless found_eol. /ctrl/fail 'InvalidHttp "response status line missing CRLF"
+
     sline = raw[0 ..< eol]
+
     when sline.len < 12 or not (/str/startsWith sline "HTTP/1.1 " or /str/startsWith sline "HTTP/1.0 ").
         /ctrl/fail 'InvalidHttp "invalid HTTP response version prefix"
+
     code_u64 = parseDecimalU64 sline[9 ..< 12] orelse /ctrl/fail 'InvalidHttp "invalid HTTP status code"
+
     when code_u64 < 100 or code_u64 > 599. /ctrl/fail 'InvalidHttp "HTTP status code out of range"
+
     out = local (ParsedResponseHead R){ .status = /instr/castWrap U16 code_u64, .headers = (Headers R).empty }
     unwind defer out.deinit ()
+
     parseHeaderLines raw[eol + 2 ..< raw.len] (@out.headers)
     out
 
@@ -432,38 +441,54 @@ public parseRequestHead = fun R: Region, raw: str $Rs -> ParsedRequestHead R wit
     eol = local USize 0
     found_eol = local false
     i = local USize 0
+
     while i + 1 < raw.len.
         when raw[i] == '\r' and raw[i + 1] == '\n'.
             eol <- i
             found_eol <- true
+
             break
+
         i <- i + 1
+
     unless found_eol. /ctrl/fail 'InvalidHttp "request line missing CRLF"
+
     rline = raw[0 ..< eol]
 
     sp1 = local USize 0
     found_sp1 = local false
     j = local USize 0
+
     while j < rline.len.
         when rline[j] == ' '.
             sp1 <- j
             found_sp1 <- true
+
             break
+
         j <- j + 1
+
     unless found_sp1. /ctrl/fail 'InvalidHttp "malformed HTTP request line"
+
     method = Method.parse rline[0 ..< sp1] orelse /ctrl/fail 'InvalidHttp "unsupported HTTP method"
 
     sp2 = local USize 0
     found_sp2 = local false
     k = local sp1 + 1
+
     while k < rline.len.
         when rline[k] == ' '.
             sp2 <- k
             found_sp2 <- true
+
             break
+
         k <- k + 1
+
     when not found_sp2 or sp2 <= sp1 + 1. /ctrl/fail 'InvalidHttp "malformed HTTP request target"
+
     ver = rline[sp2 + 1 ..< rline.len]
+
     unless /str/eql ver "HTTP/1.1" or /str/eql ver "HTTP/1.0".
         /ctrl/fail 'InvalidHttp "unsupported HTTP protocol version"
 
@@ -473,6 +498,7 @@ public parseRequestHead = fun R: Region, raw: str $Rs -> ParsedRequestHead R wit
         .headers = (Headers R).empty
     }
     unwind defer out.deinit ()
+
     out.target.appendSlice rline[sp1 + 1 ..< sp2]
     parseHeaderLines raw[eol + 2 ..< raw.len] (@out.headers)
     out
@@ -484,13 +510,16 @@ public decodeChunkedFull = fun
     max_bytes: USize
 -> Bool with [/mem/Read Rs, /mem/ReadWrite Ro, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
     pos = local USize 0
+
     loop do
         lstart : USize = pos
         found = local false
         while pos + 1 < src.len.
             when src[pos] == '\r' and src[pos + 1] == '\n'.
                 found <- true
+
                 break
+
             pos <- pos + 1
         unless found. return false
         size_line = src[lstart ..< pos]
@@ -501,17 +530,23 @@ public decodeChunkedFull = fun
         while si < size_line.len.
             when size_line[si] == ';'.
                 semi <- si
+
                 break
+
             si <- si + 1
         sz = parseHexUSize (trimOws size_line[0 ..< semi]) orelse /ctrl/fail 'InvalidHttp "malformed chunk size"
         when sz == 0.
             ;; Skip optional trailers until empty CRLF line.
             while pos + 1 < src.len.
                 when src[pos] == '\r' and src[pos + 1] == '\n'. return true
+
                 while pos + 1 < src.len and not (src[pos] == '\r' and src[pos + 1] == '\n').
                     pos <- pos + 1
+
                 when pos + 1 >= src.len. return false
+
                 pos <- pos + 2
+
             return false
         when out.len () + sz > max_bytes.
             /ctrl/fail 'HttpBodyTooLarge "chunked HTTP body exceeds limit"
@@ -521,3 +556,77 @@ public decodeChunkedFull = fun
         when src[pos] != '\r' or src[pos + 1] != '\n'.
             /ctrl/fail 'InvalidHttp "missing CRLF after chunk payload"
         pos <- pos + 2
+
+private asciiLower = fun b: U8 -> U8.
+    if b >= 'A' and b <= 'Z'. b + 32 else b
+
+private hasCrLf = fun s: str $Rs -> Bool with [/mem/Read Rs].
+    i = local USize 0
+
+    while i < s.len.
+        when s[i] == '\r' or s[i] == '\n' or s[i] == 0. return true
+
+        i <- i + 1
+
+    false
+
+private trimOws = fun s: str $R -> str R with [/mem/Read R].
+    a = local USize 0
+    b = local s.len
+
+    while a < b and (s[a] == ' ' or s[a] == '\t'). a <- a + 1
+    while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t'). b <- b - 1
+
+    s[a ..< b]
+
+private parseHeaderLines = fun
+    raw_lines: str $Rs
+    out: ptr $Rh (Headers $R)
+    max_headers: USize = default_max_headers
+-> () with [/mem/Read Rs, /mem/ReadWrite Rh, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    pos = local USize 0
+    count = local USize 0
+
+    while pos < raw_lines.len.
+        lstart : USize = pos
+
+        while
+            pos + 1 < raw_lines.len
+            not (raw_lines[pos] == '\r' and raw_lines[pos + 1] == '\n')
+        .
+            pos <- pos + 1
+
+        line = raw_lines[lstart ..< pos]
+
+        when pos + 1 < raw_lines.len and raw_lines[pos] == '\r' and raw_lines[pos + 1] == '\n'.
+            pos <- pos + 2
+
+        when line.len == 0. break
+
+        count <- count + 1
+
+        when count > max_headers. /ctrl/fail 'InvalidHttp "HTTP header count exceeds limit"
+
+        colon = local USize 0
+        found = local false
+        ci = local USize 0
+
+        while ci < line.len.
+            when line[ci] == ':'.
+                colon <- ci
+                found <- true
+
+                break
+
+            ci <- ci + 1
+
+        when not found or colon == 0. /ctrl/fail 'InvalidHttp "malformed HTTP header line"
+
+        nm = line[0 ..< colon]
+
+        ;; RFC 9112 §5.1 forbids whitespace before `:` in header names.
+        when nm[nm.len - 1] == ' ' or nm[nm.len - 1] == '\t'.
+            /ctrl/fail 'InvalidHttp "illegal whitespace before colon in HTTP header name"
+
+        val_s = trimOws line[colon + 1 ..< line.len]
+        out.append nm val_s

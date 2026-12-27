@@ -85,6 +85,7 @@ public cStr = fun s: str 'Constant -> CStr with [/unsafe/Transmute].
 public cStrToSlice = fun s: CStr -> str 'C with [/host/Interop].
     match s.
         null => /mem/emptySlice 'C U8
+
         val p => do
             n = strlen s
             /unsafe/eraseAction do
@@ -104,25 +105,33 @@ public CAllocator = fun R: Region -> Type.
         allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt str R with [/host/Interop].
             when byte_len == 0.
                 return /mem/emptySlice R U8
+
             when alignment <= 16.
                 when malloc byte_len is val ptr_raw.
                     return /unsafe/eraseAction do
                         buf: ptr R buffer U8 = /refl/bitCast ptr_raw
                         buf[0 ..< byte_len]
+
                 return null
+
             ;; Over-aligned (>16 bytes): over-allocate and stash original `malloc` pointer immediately before user pointer
             when alignment band (alignment - 1) != 0. return null
+
             word = /refl/sizeOf USize
             extra = alignment + word
+
             when byte_len > (/math/maxInt USize) - extra. return null
+
             when malloc (byte_len + extra) is val ptr_raw.
                 raw_addr = local /unsafe/eraseAction (/refl/bitCast USize ptr_raw)
                 user_addr = /mem/alignForward (raw_addr + word) alignment
                 slot_ptr : opt ptr 'C Opaque = /unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) (user_addr - word))
                 _ = memcpy slot_ptr (/unsafe/eraseAction (asCOpaque @raw_addr)) word
+
                 return /unsafe/eraseAction do
                     buf: ptr R buffer U8 = /refl/bitCast user_addr
                     buf[0 ..< byte_len]
+
             null
 
         ;;; Attempt to resize an allocation in place (succeeds when shrinking `new_len <= buf.len`).

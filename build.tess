@@ -23,41 +23,6 @@ public Build = /host/Interop
 ;;; Convenience effect row covering sandboxed build actions, host interop, and build errors.
 public BuildEffects : Row = [Build, /ctrl/Err]
 
-private ReadInputResult = struct {
-    .status: I32
-    .data: str 'Constant
-}
-
-private host_build_log =
-    external "tess_build"/"log"
-        fun msg: str $R -> ()
-        with [/mem/Read R, Build]
-
-private host_build_out_dir =
-    external "tess_build"/"out_dir"
-        fun -> str 'Constant
-        with [Build]
-
-private host_build_step =
-    external "tess_build"/"step"
-        fun -> str 'Constant
-        with [Build]
-
-private host_build_write_artifact =
-    external "tess_build"/"write_artifact"
-        fun rel_path: str $R1, data: str $R2 -> I32
-        with [/mem/Read R1, /mem/Read R2, Build]
-
-private host_build_read_input =
-    external "tess_build"/"read_input"
-        fun rel_path: str $R -> ReadInputResult
-        with [/mem/Read R, Build]
-
-private host_build_compile_wasm =
-    external "tess_build"/"compile_wasm"
-        fun entry_rel: str $R1, out_rel: str $R2 -> I32
-        with [/mem/Read R1, /mem/Read R2, Build]
-
 ;;; Print a build log message to stderr in sandboxed mode.
 public log = fun msg: str $R -> () with [/mem/Read R, Build].
     host_build_log msg
@@ -78,6 +43,7 @@ public writeArtifact = fun rel_path: str $R1, data: str $R2 -> () with [
     /ctrl/Err
 ].
     status = host_build_write_artifact rel_path data
+
     if status == 0. ()
     else if status == 2. /ctrl/fail 'PermissionDenied "build artifact path escapes out_dir"
     else /ctrl/fail 'IoError "failed to write build artifact"
@@ -89,6 +55,7 @@ public readInput = fun rel_path: str $R -> str 'Constant with [
     /ctrl/Err
 ].
     res = host_build_read_input rel_path
+
     if res.status == 0. res.data
     else if res.status == 2. /ctrl/fail 'PermissionDenied "build input path escapes project root"
     else /ctrl/fail 'IoError "failed to read build input"
@@ -101,6 +68,7 @@ public compileWasm = fun entry_rel: str $R1, out_rel: str $R2 -> () with [
     /ctrl/Err
 ].
     status = host_build_compile_wasm entry_rel out_rel
+
     if status == 0. ()
     else if status == 2. /ctrl/fail 'PermissionDenied "build compile path escapes project root or out_dir"
     else /ctrl/fail 'BuildError "failed to compile wasm artifact in build script"
@@ -126,58 +94,6 @@ public StepId = newtype USize with
 
     instance /ops/Ord Self.
         lt = fun a, b. USize a < USize b
-
-private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
-
-private DefineEntry = fun R: Region -> Type.
-    newtype struct {
-        .key: OwnedStr R = (OwnedStr R).empty
-        .val_str: OwnedStr R = (OwnedStr R).empty
-    } with
-        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
-            self.key.deinit ()
-            self.val_str.deinit ()
-
-private envOrEmpty = fun key: str 'Constant -> str 'Constant with [/host/Interop].
-    (/host/envGet key) catch ""
-
-private envOrDefault = fun key: str 'Constant, fallback: str 'Constant -> str 'Constant with [/host/Interop].
-    v = (/host/envGet key) catch ""
-    if v.len > 0. v else fallback
-
-private makeOwned = fun R: Region, s: str $Rs -> OwnedStr R
-    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        out = local (OwnedStr R).empty
-        out.appendSlice s
-        out
-
-private joinOwned = fun R: Region, base: str $Ra, rel: str $Rb -> OwnedStr R
-    with [/mem/Read Ra, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-        joined = /fs/pathJoin R base rel
-        defer when joined.len > 0. /mem/free joined
-        makeOwned R joined
-
-private deinitOwnedList = fun list: ptr $Rl (/mem/ArrayList $R (OwnedStr R)) -> ()
-    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
-        sl = list.slice ()
-        i = local USize 0
-        while i < sl.len.
-            sl[i].deinit ()
-            i <- i + 1
-        list.deinit ()
-
-private parseUSizeSimple = fun s: str $R -> opt USize with [/mem/Read R].
-    when s.len == 0. return null
-    acc = local USize 0
-    i = local USize 0
-    while i < s.len.
-        ch = s[i]
-        when ch < '0' or ch > '9'. return null
-        next_mul = (/instr/mulChecked USize acc 10) catch return null
-        next_acc = (/instr/addChecked USize next_mul (USize (ch - '0'))) catch return null
-        acc <- next_acc
-        i <- i + 1
-    acc
 
 ;;; Runtime context passed to every step callback (`TaskFn R`) and accessible from `Builder R`.
 public BuildCtx = fun R: Region -> Type.
@@ -222,30 +138,38 @@ public BuildCtx = fun R: Region -> Type.
 
             ;; parse TESS_BUILD_DEF_COUNT + TESS_BUILD_DEF_<i>
             cnt_s = envOrEmpty "TESS_BUILD_DEF_COUNT"
+
             when parseUSizeSimple cnt_s is val n_defs.
                 di = local USize 0
+
                 while di < n_defs.
                     kbuf = local (OwnedStr R).empty
                     defer kbuf.deinit ()
+
                     kbuf.appendSlice "TESS_BUILD_DEF_"
                     num_tmp = local [U8 0] ** 32
                     num_sl = (/str/formatUInt num_tmp[0 ..< 32] di) catch unreachable
                     kbuf.appendSlice num_sl
                     raw = (/host/envGet (kbuf.slice ())) catch ""
+
                     when raw.len > 0.
                         ent = local (DefineEntry R){}
+
                         if /str/indexOfByte raw '=' is val eq_pos.
                             ent.key.appendSlice raw[0 ..< eq_pos]
                             ent.val_str.appendSlice raw[(eq_pos + 1) ..< raw.len]
                         else
                             ent.key.appendSlice raw
                             ent.val_str.appendSlice "true"
+
                         ctx.defines.append ent
+
                     di <- di + 1
 
             ;; passthrough CLI arguments forwarded after `--`
             argc = /host/argsCount ()
             ai = local USize 0
+
             while ai < argc.
                 ctx.passthrough.append (makeOwned R (/host/arg ai))
                 ai <- ai + 1
@@ -267,9 +191,11 @@ public BuildCtx = fun R: Region -> Type.
             self.build_mode.deinit ()
             ds = self.defines.slice ()
             di = local USize 0
+
             while di < ds.len.
                 ds[di].deinit ()
                 di <- di + 1
+
             self.defines.deinit ()
             deinitOwnedList @self.passthrough
 
@@ -301,6 +227,7 @@ public BuildCtx = fun R: Region -> Type.
         mode = fun self: ptr $R2 Self -> str R with [/mem/Read R2, /mem/Read R].
             when self.option "mode" is val m.
                 when m.len > 0. return m
+
             self.build_mode.slice ()
 
         ;;; Return `true` when verbose output was requested.
@@ -337,10 +264,13 @@ public BuildCtx = fun R: Region -> Type.
                 ds = self.defines.slice ()
                 found = local (opt str R) null
                 i = local USize 0
+
                 while i < ds.len.
                     when /str/eql (ds[i].key.slice ()) key.
                         found <- ds[i].val_str.slice ()
+
                     i <- i + 1
+
                 found
 
         ;;; Query a `-Dkey=value` build option as an owned string, falling back to `fallback`.
@@ -398,11 +328,15 @@ public BuildCtx = fun R: Region -> Type.
                 out_st_opt : opt /fs/FileStat = (/fs/stat R out_path) catch null
                 out_st = out_st_opt orelse return true
                 i = local USize 0
+
                 while i < inputs.len.
                     in_st_opt : opt /fs/FileStat = (/fs/stat R inputs[i]) catch null
+
                     when in_st_opt is val in_st.
                         when in_st.mtime_ns > out_st.mtime_ns. return true
+
                     i <- i + 1
+
                 false
 
         ;;; Write `data` to `path` only if missing or changed, returning `true` when written.
@@ -417,12 +351,17 @@ public BuildCtx = fun R: Region -> Type.
                 /ctrl/Err
             ].
                 old_opt : opt str R = (/fs/readFile R path) catch null
+
                 when old_opt is val old.
                     defer when old.len > 0. /mem/free old
+
                     when /str/eql old data. return false
+
                 parent = /fs/pathDirname path
-                when parent.len > 0 and not /str/eql parent ".".
-                    (/fs/mkdir R parent) catch ()
+
+                when parent.len > 0 and not /str/eql parent "." and not /fs/exists R parent.
+                    /fs/mkdir R parent
+
                 /fs/writeBytes R path data
                 true
 
@@ -437,13 +376,18 @@ public BuildCtx = fun R: Region -> Type.
             ].
                 os_env = (/host/envGet "OS") catch ""
                 is_win = /str/eql os_env "Windows_NT"
+
                 probe = if is_win. "where.exe" else "which"
+
                 cmd = local (/process/Command R).init probe
                 defer cmd.deinit ()
+
                 cmd.arg prog
                 cap_opt : opt (/process/CapturedOutput R) = (cmd.runCaptureExtSized 4096) catch null
+
                 match cap_opt.
                     null => false
+
                     val c0 => do
                         c = local c0
                         defer c.deinit ()
@@ -458,6 +402,7 @@ public BuildCtx = fun R: Region -> Type.
         addStdlibFlag = fun self: ptr $R2 Self, cmd: ptr $Rc (/process/Command R) -> ()
             with [/mem/Read R2, /mem/ReadWrite Rc, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sr = self.stdlib_root.slice ()
+
                 when sr.len > 0.
                     cmd.arg "--stdlib-root"
                     cmd.arg sr
@@ -466,6 +411,7 @@ public BuildCtx = fun R: Region -> Type.
         runChecked = fun self: ptr $R2 Self, cmd: ptr $Rc (/process/Command R), label: str 'Constant -> ()
             with [/mem/Read Rc, /mem/Read R, /host/Interop, /ctrl/Err].
                 rc = cmd.runExt ()
+
                 when rc != 0.
                     /io/stderr.writeAll "error[build]: "
                     /io/stderr.writeAll label
@@ -493,19 +439,25 @@ public BuildCtx = fun R: Region -> Type.
             ...(NativeBuildEffects R)
         ].
             unless self.isStaleOne out_artifact watch_inputs. return
+
             self.log "Building Cargo dependency..."
             cmd = local (/process/Command R).init "cargo"
             defer cmd.deinit ()
+
             cmd.arg "build"
             cmd.arg "--release"
+
             when rust_target is val rt.
                 cmd.arg "--target"
                 cmd.arg rt
+
             cmd.arg "--manifest-path"
             cmd.arg manifest_path
+
             when target_dir.len > 0.
                 cmd.arg "--target-dir"
                 cmd.arg target_dir
+
             self.runChecked @cmd "cargo build failed"
 
         ;;; Recursively collect files matching suffix `ext` inside `dir` in sorted lexicographical order.
@@ -526,34 +478,47 @@ public BuildCtx = fun R: Region -> Type.
         ].
             st_opt : opt /fs/FileStat = (/fs/stat R dir) catch null
             st = st_opt orelse return
+
             if st.kind == .file.
                 when ext.len == 0 or /str/endsWith dir ext.
                     out.append (makeOwned R dir)
             else when st.kind == .directory.
                 packed_opt : opt str R = (/fs/readDirPacked R dir) catch null
+
                 when packed_opt is val packed.
                     defer when packed.len > 0. /mem/free packed
+
                     names = local (/mem/ArrayList R (OwnedStr R)).empty
                     defer deinitOwnedList @names
+
                     it = local /fs/dirIter packed
+
                     while true.
                         nm = it.next () orelse break
+
                         when nm.len > 0 and not /str/eql nm "." and not /str/eql nm "..".
                             names.append (makeOwned R nm)
+
                     ;; sort directory entries lexicographically
                     n_cnt = names.len ()
                     ord = local (/mem/ArrayList R USize).empty
                     defer ord.deinit ()
+
                     oi = local USize 0
+
                     while oi < n_cnt.
                         ord.append oi
                         oi <- oi + 1
+
                     /mem/sort (ord.slice ()) fun a: USize, b: USize -> Bool.
                         /str/cmp (names[a].slice ()) (names[b].slice ()) < 0
+
                     i = local USize 0
+
                     while i < n_cnt.
                         child = local joinOwned R dir (names[ord[i]].slice ())
                         defer child.deinit ()
+
                         self.collectFilesWithExt (child.slice ()) ext out
                         i <- i + 1
 
@@ -577,27 +542,37 @@ public BuildCtx = fun R: Region -> Type.
         ].
             collected = local (/mem/ArrayList R (OwnedStr R)).empty
             defer deinitOwnedList @collected
+
             ii = local USize 0
+
             while ii < inputs.len.
                 spec = inputs[ii]
+
                 disk_part = match /str/indexOfByte spec '='.
                     val eq => spec[(eq + 1) ..< spec.len]
                     null => spec
+
                 self.collectFilesWithExt disk_part "" @collected
                 ii <- ii + 1
+
             wi = local USize 0
+
             while wi < watch_dirs.len.
                 self.collectFilesWithExt watch_dirs[wi] ".tess" @collected
                 wi <- wi + 1
+
             man_path = local self.path "package.tess"
             defer man_path.deinit ()
+
             when /fs/exists R (man_path.slice ()).
                 collected.append (makeOwned R (man_path.slice ()))
 
             watch_slices = local (/mem/ArrayList R str R).empty
             defer watch_slices.deinit ()
+
             ci = local USize 0
             csl = collected.slice ()
+
             while ci < csl.len.
                 watch_slices.append (csl[ci].slice ())
                 ci <- ci + 1
@@ -607,81 +582,32 @@ public BuildCtx = fun R: Region -> Type.
             self.log "Packing asset bundle..."
             cmd = local self.tessCmd ()
             defer cmd.deinit ()
+
             cmd.arg "pack"
             self.addStdlibFlag @cmd
+
             when /fs/exists R (man_path.slice ()).
                 cmd.arg "--manifest"
                 cmd.arg (man_path.slice ())
+
             cmd.arg "-o"
             cmd.arg out_path
+
             when asset_root is val ar, ar.len > 0.
                 cmd.arg "--root"
                 cmd.arg ar
+
             pi = local USize 0
+
             while pi < inputs.len.
                 cmd.arg inputs[pi]
                 pi <- pi + 1
+
             self.runChecked @cmd "tess pack failed"
 
 ;;; Function type for native `build.tess` step callbacks (`fun ctx: ptr R (BuildCtx R) -> () with (NativeBuildEffects R)`).
 public TaskFn = fun R: Region -> Type.
     fun ctx: ptr R (BuildCtx R) -> () with (NativeBuildEffects R)
-
-private RawTaskFn = fun R: Region -> Type.
-    ptr 'Constant (fun ctx: ptr R (BuildCtx R) -> () with [
-        /mem/ReadWrite R
-        /host/Interop
-        /ctrl/Err
-    ])
-
-private wrapTask = fun R: Region, erase fn_cb: TaskFn R -> RawTaskFn R.
-    fun ctx: ptr R (BuildCtx R) -> () with [/mem/ReadWrite R, /host/Interop, /ctrl/Err].
-        do
-            fn_cb ctx
-        where
-            /mem/systemAllocator R
-            /fs/hostFsRead R
-            /fs/hostFsWrite R
-            /process/hostProcess R
-
-private StepNode = fun R: Region -> Type.
-    newtype struct {
-        .name: OwnedStr R = (OwnedStr R).empty
-        .desc: OwnedStr R = (OwnedStr R).empty
-        .is_named: Bool = false
-        .task: opt (RawTaskFn R) = null
-        .asset_pack: opt (AssetPackConfig R) = null
-        .deps: /mem/ArrayList R StepId = (/mem/ArrayList R StepId).empty
-        .state: U8 = 0
-    } with
-        deinit = fun self: ptr $R2 Self -> () with [
-            /mem/ReadWrite R2
-            /mem/ReadWrite R
-            /mem/Alloc R
-        ].
-            self.name.deinit ()
-            self.desc.deinit ()
-            when self.asset_pack is val ap.
-                apl = local ap
-                apl.deinit ()
-            self.deps.deinit ()
-
-private AssetPackConfig = fun R: Region -> Type.
-    newtype struct {
-        .out_rel: OwnedStr R = (OwnedStr R).empty
-        .root_rel: OwnedStr R = (OwnedStr R).empty
-        .inputs: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
-        .watch_dirs: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
-    } with
-        deinit = fun self: ptr $R2 Self -> () with [
-            /mem/ReadWrite R2
-            /mem/ReadWrite R
-            /mem/Alloc R
-        ].
-            self.out_rel.deinit ()
-            self.root_rel.deinit ()
-            deinitOwnedList @self.inputs
-            deinitOwnedList @self.watch_dirs
 
 ;;; DAG build orchestrator passed to `public build = fun b: ptr $R (/build/Builder R) -> () with (/build/NativeBuildEffects R)`.
 public Builder = fun R: Region -> Type.
@@ -704,9 +630,11 @@ public Builder = fun R: Region -> Type.
             self.ctx_val.deinit ()
             sl = self.steps.slice ()
             i = local USize 0
+
             while i < sl.len.
                 sl[i].deinit ()
                 i <- i + 1
+
             self.steps.deinit ()
 
         ;;; Return a pointer to the underlying `BuildCtx R`.
@@ -725,31 +653,40 @@ public Builder = fun R: Region -> Type.
             ].
                 sl = self.steps.slice ()
                 i = local USize 0
+
                 while i < sl.len.
                     when /str/eql (sl[i].name.slice ()) name.
                         sl[i].is_named <- true
+
                         when desc.len > 0.
                             sl[i].desc.clear ()
                             sl[i].desc.appendSlice desc
+
                         return StepId i
+
                     i <- i + 1
+
                 id = self.steps.len ()
+
                 self.steps.append {
                     .name = makeOwned R name
                     .desc = makeOwned R desc
                     .is_named = true
                 }
+
                 StepId id
 
         ;;; Register an internal task step hidden from `--list-steps`.
         addTask = fun self: ptr $R2 Self, name: str $Rn, erase fn_cb: TaskFn R -> StepId
             with [/mem/ReadWrite R2, /mem/Read Rn, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 id = self.steps.len ()
+
                 self.steps.append {
                     .name = makeOwned R name
                     .is_named = false
                     .task = wrapTask R fn_cb
                 }
+
                 StepId id
 
         ;;; Register a top-level named CLI step backed directly by a `TaskFn R`.
@@ -789,20 +726,26 @@ public Builder = fun R: Region -> Type.
             /ctrl/Err
         ].
             sid = self.step name desc
+
             cfg = local (AssetPackConfig R){
                 .out_rel = makeOwned R out_rel
                 .root_rel = makeOwned R root_rel
             }
             unwind defer cfg.deinit ()
+
             i = local USize 0
+
             while i < inputs.len.
                 cfg.inputs.append (makeOwned R inputs[i])
                 i <- i + 1
+
             cfg.watch_dirs.append (makeOwned R "src")
             sp = self.steps.getPtr (USize sid) catch unreachable
+
             when sp.asset_pack is val old_ap.
                 ol = local old_ap
                 ol.deinit ()
+
             sp.asset_pack <- cfg
             cfg <- (AssetPackConfig R){}
             sid
@@ -811,6 +754,7 @@ public Builder = fun R: Region -> Type.
         addAssetPackInput = fun self: ptr $R2 Self, sid: StepId, input_spec: str $Ri -> ()
             with [/mem/ReadWrite R2, /mem/Read Ri, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sp = self.steps.getPtr (USize sid) catch unreachable
+
                 when sp.asset_pack is val ap_val.
                     ap = local ap_val
                     ap.inputs.append (makeOwned R input_spec)
@@ -820,6 +764,7 @@ public Builder = fun R: Region -> Type.
         addAssetPackWatch = fun self: ptr $R2 Self, sid: StepId, watch_dir: str $Rw -> ()
             with [/mem/ReadWrite R2, /mem/Read Rw, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 sp = self.steps.getPtr (USize sid) catch unreachable
+
                 when sp.asset_pack is val ap_val.
                     ap = local ap_val
                     ap.watch_dirs.append (makeOwned R watch_dir)
@@ -831,9 +776,12 @@ public Builder = fun R: Region -> Type.
                 sp = self.steps.getPtr (USize parent) catch unreachable
                 ds = sp.deps.slice ()
                 i = local USize 0
+
                 while i < ds.len.
                     when ds[i] == child. return
+
                     i <- i + 1
+
                 sp.deps.append child
 
         ;;; Declare a named CLI alias step that depends on `target`.
@@ -854,14 +802,18 @@ public Builder = fun R: Region -> Type.
         runNode = fun self: ptr R Self, sid: StepId -> () with (NativeBuildEffects R).
             idx = USize sid
             sp = self.steps.getPtr idx catch unreachable
+
             when sp.state == 2. return
+
             when sp.state == 1.
                 /ctrl/fail 'BuildCycle "cyclic step dependency detected in build.tess"
+
             sp.state <- 1
 
             ;; copy dep count/ids since recursive calls only read/write existing nodes
             dep_count = sp.deps.len ()
             di = local USize 0
+
             while di < dep_count.
                 cur_sp = self.steps.getPtr idx catch unreachable
                 dep_id = cur_sp.deps[di]
@@ -869,10 +821,13 @@ public Builder = fun R: Region -> Type.
                 di <- di + 1
 
             cur_sp2 = self.steps.getPtr idx catch unreachable
+
             when cur_sp2.task is val fn_cb.
                 fn_cb.* @self.ctx_val
+
             when cur_sp2.asset_pack is val ap_cfg_v.
                 ap_cfg = local ap_cfg_v
+
                 out_abs = local (if
                     ap_cfg.out_rel.len () > 0
                     ap_cfg.out_rel[0] == '/' or ap_cfg.out_rel[0] == '\\'
@@ -881,53 +836,73 @@ public Builder = fun R: Region -> Type.
                 else
                     self.ctx_val.outPath (ap_cfg.out_rel.slice ()))
                 defer out_abs.deinit ()
+
                 root_abs = local (if ap_cfg.root_rel.len () > 0.
                     self.ctx_val.path (ap_cfg.root_rel.slice ())
                 else
                     (OwnedStr R).empty)
                 defer root_abs.deinit ()
+
                 in_owned = local (/mem/ArrayList R (OwnedStr R)).empty
                 defer deinitOwnedList @in_owned
+
                 ins = ap_cfg.inputs.slice ()
                 ii = local USize 0
+
                 while ii < ins.len.
                     sp_s = ins[ii].slice ()
+
                     if /str/indexOfByte sp_s '=' is val eq_pos.
                         disk_rel = sp_s[(eq_pos + 1) ..< sp_s.len]
                         disk_abs = local self.ctx_val.path disk_rel
                         defer disk_abs.deinit ()
+
                         mapped = local (OwnedStr R).empty
                         unwind defer mapped.deinit ()
+
                         mapped.appendSlice sp_s[0 ..< (eq_pos + 1)]
                         mapped.appendSlice (disk_abs.slice ())
                         in_owned.append mapped
                         mapped <- (OwnedStr R).empty
                     else
                         in_owned.append (self.ctx_val.path sp_s)
+
                     ii <- ii + 1
+
                 w_owned = local (/mem/ArrayList R (OwnedStr R)).empty
                 defer deinitOwnedList @w_owned
+
                 ws = ap_cfg.watch_dirs.slice ()
                 wi = local USize 0
+
                 while wi < ws.len.
                     w_owned.append (self.ctx_val.path (ws[wi].slice ()))
                     wi <- wi + 1
+
                 in_slices = local (/mem/ArrayList R str R).empty
                 defer in_slices.deinit ()
+
                 is_sl = in_owned.slice ()
                 ji = local USize 0
+
                 while ji < is_sl.len.
                     in_slices.append (is_sl[ji].slice ())
                     ji <- ji + 1
+
                 w_slices = local (/mem/ArrayList R str R).empty
                 defer w_slices.deinit ()
+
                 ws_sl = w_owned.slice ()
                 ki = local USize 0
+
                 while ki < ws_sl.len.
                     w_slices.append (ws_sl[ki].slice ())
                     ki <- ki + 1
+
                 root_opt : opt str R = if root_abs.len () > 0. root_abs.slice () else null
+
                 self.ctx_val.packAssets (out_abs.slice ()) root_opt (in_slices.slice ()) (w_slices.slice ())
+
             cur_sp3 = self.steps.getPtr idx catch unreachable
             cur_sp3.state <- 2
 
@@ -936,42 +911,207 @@ public Builder = fun R: Region -> Type.
             /io/stdout.writeAll "Available build steps:\n"
             sl = self.steps.slice ()
             i = local USize 0
+
             while i < sl.len.
                 when sl[i].is_named.
                     nm = sl[i].name.slice ()
                     ds = sl[i].desc.slice ()
                     /io/stdout.writeAll "  "
                     /io/stdout.writeAll nm
+
                     pad = if nm.len < 20. 20 - nm.len else USize 2
+
                     pi = local USize 0
+
                     while pi < pad.
                         /io/stdout.writeAll " "
                         pi <- pi + 1
+
                     /io/stdout.writeAll ds
                     /io/stdout.writeAll "\n"
+
                 i <- i + 1
 
         ;;; Execute the requested CLI step (or list steps when `--list-steps` was passed).
         execute = fun self: ptr R Self -> () with (NativeBuildEffects R).
             when self.ctx_val.list_steps.
                 self.printSteps ()
+
                 return
 
             want = self.ctx_val.step_name.slice ()
             sl = self.steps.slice ()
             found = local (opt StepId) null
             i = local USize 0
+
             while i < sl.len.
                 when sl[i].is_named and /str/eql (sl[i].name.slice ()) want.
                     found <- StepId i
+
                     break
+
                 i <- i + 1
 
             match found.
                 val sid => self.runNode sid
+
                 null => do
                     /io/stderr.writeAll "error[build]: unknown build step '"
                     /io/stderr.writeAll want
                     /io/stderr.writeAll "'\n\n"
                     self.printSteps ()
                     /ctrl/fail 'UnknownBuildStep "unknown build step"
+
+private ReadInputResult = struct {
+    .status: I32
+    .data: str 'Constant
+}
+
+private host_build_log =
+    external "tess_build"/"log"
+        fun msg: str $R -> ()
+        with [/mem/Read R, Build]
+
+private host_build_out_dir =
+    external "tess_build"/"out_dir"
+        fun -> str 'Constant
+        with [Build]
+
+private host_build_step =
+    external "tess_build"/"step"
+        fun -> str 'Constant
+        with [Build]
+
+private host_build_write_artifact =
+    external "tess_build"/"write_artifact"
+        fun rel_path: str $R1, data: str $R2 -> I32
+        with [/mem/Read R1, /mem/Read R2, Build]
+
+private host_build_read_input =
+    external "tess_build"/"read_input"
+        fun rel_path: str $R -> ReadInputResult
+        with [/mem/Read R, Build]
+
+private host_build_compile_wasm =
+    external "tess_build"/"compile_wasm"
+        fun entry_rel: str $R1, out_rel: str $R2 -> I32
+        with [/mem/Read R1, /mem/Read R2, Build]
+
+private OwnedStr = fun R: Region -> Type. /mem/ArrayList R U8
+
+private DefineEntry = fun R: Region -> Type.
+    newtype struct {
+        .key: OwnedStr R = (OwnedStr R).empty
+        .val_str: OwnedStr R = (OwnedStr R).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, /mem/Alloc R].
+            self.key.deinit ()
+            self.val_str.deinit ()
+
+private envOrEmpty = fun key: str 'Constant -> str 'Constant with [/host/Interop].
+    (/host/envGet key) catch ""
+
+private envOrDefault = fun key: str 'Constant, fallback: str 'Constant -> str 'Constant with [/host/Interop].
+    v = (/host/envGet key) catch ""
+
+    if v.len > 0. v else fallback
+
+private makeOwned = fun R: Region, s: str $Rs -> OwnedStr R
+    with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        out = local (OwnedStr R).empty
+        out.appendSlice s
+        out
+
+private joinOwned = fun R: Region, base: str $Ra, rel: str $Rb -> OwnedStr R
+    with [/mem/Read Ra, /mem/Read Rb, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+        joined = /fs/pathJoin R base rel
+        defer when joined.len > 0. /mem/free joined
+
+        makeOwned R joined
+
+private deinitOwnedList = fun list: ptr $Rl (/mem/ArrayList $R (OwnedStr R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        sl = list.slice ()
+        i = local USize 0
+
+        while i < sl.len.
+            sl[i].deinit ()
+            i <- i + 1
+
+        list.deinit ()
+
+private parseUSizeSimple = fun s: str $R -> opt USize with [/mem/Read R].
+    when s.len == 0. return null
+
+    acc = local USize 0
+    i = local USize 0
+
+    while i < s.len.
+        ch = s[i]
+
+        when ch < '0' or ch > '9'. return null
+
+        next_mul = (/instr/mulChecked USize acc 10) catch return null
+        next_acc = (/instr/addChecked USize next_mul (USize (ch - '0'))) catch return null
+        acc <- next_acc
+        i <- i + 1
+
+    acc
+
+private RawTaskFn = fun R: Region -> Type.
+    ptr 'Constant (fun ctx: ptr R (BuildCtx R) -> () with [
+        /mem/ReadWrite R
+        /host/Interop
+        /ctrl/Err
+    ])
+
+private wrapTask = fun R: Region, erase fn_cb: TaskFn R -> RawTaskFn R.
+    fun ctx: ptr R (BuildCtx R) -> () with [/mem/ReadWrite R, /host/Interop, /ctrl/Err].
+        do
+            fn_cb ctx
+        where
+            /mem/systemAllocator R
+            /fs/hostFsRead R
+            /fs/hostFsWrite R
+            /process/hostProcess R
+
+private StepNode = fun R: Region -> Type.
+    newtype struct {
+        .name: OwnedStr R = (OwnedStr R).empty
+        .desc: OwnedStr R = (OwnedStr R).empty
+        .is_named: Bool = false
+        .task: opt (RawTaskFn R) = null
+        .asset_pack: opt (AssetPackConfig R) = null
+        .deps: /mem/ArrayList R StepId = (/mem/ArrayList R StepId).empty
+        .state: U8 = 0
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.name.deinit ()
+            self.desc.deinit ()
+
+            when self.asset_pack is val ap.
+                apl = local ap
+                apl.deinit ()
+
+            self.deps.deinit ()
+
+private AssetPackConfig = fun R: Region -> Type.
+    newtype struct {
+        .out_rel: OwnedStr R = (OwnedStr R).empty
+        .root_rel: OwnedStr R = (OwnedStr R).empty
+        .inputs: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
+        .watch_dirs: /mem/ArrayList R (OwnedStr R) = (/mem/ArrayList R (OwnedStr R)).empty
+    } with
+        deinit = fun self: ptr $R2 Self -> () with [
+            /mem/ReadWrite R2
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            self.out_rel.deinit ()
+            self.root_rel.deinit ()
+            deinitOwnedList @self.inputs
+            deinitOwnedList @self.watch_dirs

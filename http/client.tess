@@ -1,12 +1,6 @@
 ;;; Pure-Tess HTTP/1.1 & HTTPS (TLS 1.3) client with streaming downloads, chunked decoding,
 ;;; automatic `gzip`/`deflate` decompression, and safe cross-origin redirect handling (`/http/client`).
 
-uri = /http/uri
-codec = /http/codec
-net = /net
-tls = /tls
-crypto = /crypto
-
 ;;; Default maximum buffered HTTP response body (`64 MiB`).
 public default_max_body_bytes : USize = 67108864
 
@@ -33,6 +27,7 @@ public HttpTransport = fun R: Region -> Type.
                     n = sl.read dst
                     self.* <- .plain sl
                     n
+
                 .tls t => do
                     tl = local t
                     n = tl.read dst
@@ -54,6 +49,7 @@ public HttpTransport = fun R: Region -> Type.
                     sl = local s
                     sl.writeBytes src
                     self.* <- .plain sl
+
                 .tls t => do
                     tl = local t
                     tl.writeAll src
@@ -70,6 +66,7 @@ public HttpTransport = fun R: Region -> Type.
                     sl = local s
                     sl.close ()
                     self.* <- .plain sl
+
                 .tls t => do
                     tl = local t
                     tl.deinit ()
@@ -112,243 +109,6 @@ public ClientConfig = struct {
     ;;; Explicit opt-in to skip TLS certificate verification (testing/dev only).
     .insecure_skip_verify: Bool = false
 }
-
-private appendUInt = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> () with [
-    /mem/ReadWrite Ro
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    buf = local [U8 0] ** 24
-    s = /str/formatUInt buf[..] v catch unreachable
-    out.appendSlice s
-
-private writeRequestWire = fun
-    R: Region
-    tr: ptr $Rt (HttpTransport R)
-    method: codec/Method
-    parsed: ptr $Ru (uri/Uri $Ruri)
-    headers: ptr $Rh (codec/Headers R)
-    body: str $Rb
-    cfg: ClientConfig
--> () with [
-    /mem/ReadWrite Rt
-    /mem/Read Ru
-    /mem/Read Ruri
-    /mem/Read Rh
-    /mem/Read Rb
-    /mem/ReadWrite R
-    /mem/Alloc R
-    net/Net R
-    /host/Interop
-    /ctrl/Err
-].
-    req = local (/mem/ArrayList R U8).empty
-    defer req.deinit ()
-    req.appendSlice (method.asStr ())
-    req.append ' '
-    if parsed.path.len > 0. req.appendSlice parsed.path else req.append '/'
-    when parsed.query.len > 0.
-        req.append '?'
-        req.appendSlice parsed.query
-    req.appendSlice " HTTP/1.1\r\n"
-
-    ;; Host header (with explicit port if non-default).
-    when headers.get "Host" == null.
-        req.appendSlice "Host: "
-        if parsed.is_ipv6_literal.
-            req.append '['
-            req.appendSlice parsed.host
-            req.append ']'
-        else
-            req.appendSlice parsed.host
-        def_port : U16 = if parsed.isTls (). 443 else 80
-        eff = parsed.effectivePort ()
-        when eff != def_port.
-            req.append ':'
-            appendUInt @req (U64 eff)
-        req.appendSlice "\r\n"
-
-    when headers.get "User-Agent" == null.
-        req.appendSlice "User-Agent: "
-        req.appendSlice cfg.user_agent
-        req.appendSlice "\r\n"
-
-    when cfg.accept_gzip and headers.get "Accept-Encoding" == null.
-        req.appendSlice "Accept-Encoding: gzip, deflate\r\n"
-
-    when headers.get "Connection" == null.
-        req.appendSlice "Connection: close\r\n"
-
-    when body.len > 0 and headers.get "Content-Length" == null.
-        req.appendSlice "Content-Length: "
-        appendUInt @req (U64 body.len)
-        req.appendSlice "\r\n"
-
-    hsl = headers.items.slice ()
-    i = local USize 0
-    while i < hsl.len.
-        req.appendSlice (hsl[i].name.slice ())
-        req.appendSlice ": "
-        req.appendSlice (hsl[i].value.slice ())
-        req.appendSlice "\r\n"
-        i <- i + 1
-    req.appendSlice "\r\n"
-    tr.writeAll (req.slice ())
-    when body.len > 0.
-        tr.writeAll body
-
-private readUntilHeaders = fun
-    R: Region
-    tr: ptr $Rt (HttpTransport R)
-    buf: ptr $Rb (/mem/ArrayList R U8)
-    max_hdr_bytes: USize = codec/default_max_header_bytes
--> USize with [
-    /mem/ReadWrite Rt
-    /mem/ReadWrite Rb
-    /mem/ReadWrite R
-    /mem/Alloc R
-    net/Net R
-    /host/Interop
-    /ctrl/Err
-].
-    tmp = /mem/alloc R U8 4096
-    defer /mem/free tmp
-    loop do
-        when codec/findHeaderEnd (buf.slice ()) is val hend.
-            return hend
-        when buf.len () >= max_hdr_bytes.
-            /ctrl/fail 'InvalidHttp "HTTP response headers exceed maximum size"
-        n = tr.read tmp
-        when n == 0.
-            /ctrl/fail 'UnexpectedEof "EOF before end of HTTP response headers"
-        buf.appendSlice tmp[0 ..< n]
-
-private streamBodyChunks = fun
-    R: Region
-    tr: ptr $Rt (HttpTransport R)
-    framing: codec/BodyFraming
-    initial: str $Ri
-    on_chunk: fun str R -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$E]
--> () with [
-    /mem/ReadWrite Rt
-    /mem/Read Ri
-    /mem/ReadWrite R
-    /mem/Alloc R
-    net/Net R
-    /host/Interop
-    /ctrl/Err
-    ...E
-].
-    match framing.
-        .none _ => return
-        .content_length cl => do
-            rem = local cl
-            when initial.len > 0 and rem > 0.
-                take = /math/min initial.len (/instr/castWrap USize (if rem > U64 (bnot USize 0). U64 (bnot USize 0) else rem))
-                cp = /mem/alloc R U8 take
-                defer /mem/free cp
-                /mem/move cp initial[0 ..< take]
-                on_chunk cp
-                rem <- rem - U64 take
-            tmp = /mem/alloc R U8 16384
-            defer /mem/free tmp
-            while rem > 0.
-                want = /math/min tmp.len (/instr/castWrap USize (if rem > 16384. 16384 else rem))
-                n = tr.read tmp[0 ..< want]
-                when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP Content-Length body"
-                on_chunk tmp[0 ..< n]
-                rem <- rem - U64 n
-        .until_eof _ => do
-            when initial.len > 0.
-                cp = /mem/alloc R U8 initial.len
-                defer /mem/free cp
-                /mem/move cp initial
-                on_chunk cp
-            tmp = /mem/alloc R U8 16384
-            defer /mem/free tmp
-            loop do
-                n = tr.read tmp
-                when n == 0. break
-                on_chunk tmp[0 ..< n]
-        .chunked _ => do
-            ;; Streaming RFC 9112 chunked decoder.
-            cbuf = local (/mem/ArrayList R U8).empty
-            defer cbuf.deinit ()
-            when initial.len > 0. cbuf.appendSlice initial
-            pos = local USize 0
-            tmp = /mem/alloc R U8 16384
-            defer /mem/free tmp
-
-            loop do
-                eol = local USize 0
-                loop do
-                    sl = cbuf.slice ()
-                    i = local pos
-                    found_l = local false
-                    while i + 1 < sl.len.
-                        when sl[i] == '\r' and sl[i + 1] == '\n'.
-                            eol <- i
-                            found_l <- true
-                            break
-                        i <- i + 1
-                    when found_l. break
-                    when sl.len - pos > 8192. /ctrl/fail 'InvalidHttp "HTTP chunk header line too long"
-                    n = tr.read tmp
-                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk header"
-                    cbuf.appendSlice tmp[0 ..< n]
-                sl = cbuf.slice ()
-                sline = sl[pos ..< eol]
-                pos <- eol + 2
-                semi = local sline.len
-                si = local USize 0
-                while si < sline.len.
-                    when sline[si] == ';'.
-                        semi <- si
-                        break
-                    si <- si + 1
-                ;; Trim OWS around chunk hex length.
-                a = local USize 0
-                b = local semi
-                while a < b and (sline[a] == ' ' or sline[a] == '\t'). a <- a + 1
-                while b > a and (sline[b - 1] == ' ' or sline[b - 1] == '\t'). b <- b - 1
-                sz = codec/parseHexUSize sline[a ..< b] orelse /ctrl/fail 'InvalidHttp "invalid HTTP chunk size"
-                when sz == 0. return
-
-                ;; Deliver chunk bytes streaming as they arrive.
-                rem = local sz
-                while rem > 0.
-                    avail = cbuf.len () - pos
-                    if avail > 0.
-                        take = /math/min avail rem
-                        cur_sl = cbuf.slice ()
-                        on_chunk cur_sl[pos ..< pos + take]
-                        pos <- pos + take
-                        rem <- rem - take
-                        when pos == cbuf.len ().
-                            cbuf.clear ()
-                            pos <- 0
-                    else
-                        cbuf.clear ()
-                        pos <- 0
-                        want = /math/min tmp.len rem
-                        n = tr.read tmp[0 ..< want]
-                        when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk payload"
-                        on_chunk tmp[0 ..< n]
-                        rem <- rem - n
-
-                ;; Consume trailing CRLF after chunk payload.
-                while cbuf.len () - pos < 2.
-                    n = tr.read tmp
-                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk CRLF"
-                    cbuf.appendSlice tmp[0 ..< n]
-                sl2 = cbuf.slice ()
-                when sl2[pos] != '\r' or sl2[pos + 1] != '\n'.
-                    /ctrl/fail 'InvalidHttp "missing CRLF after HTTP chunk"
-                pos <- pos + 2
-                when pos == cbuf.len ().
-                    cbuf.clear ()
-                    pos <- 0
 
 ;;; Reusable HTTP/1.1 & HTTPS (TLS 1.3) client caching the OS root CA trust store in region `R`.
 public Client = fun R: Region -> Type.
@@ -413,15 +173,18 @@ public Client = fun R: Region -> Type.
         ].
             port = parsed.effectivePort ()
             tcp = (net/TcpStream R).connectHost parsed.host port
+
             if parsed.isTls ().
                 when not self.roots_loaded and not self.cfg.insecure_skip_verify.
                     _ = self.loadSystemRoots ()
+
                 tcfg = (tls/ClientConfig Rs R Ruri){
                     .server_name = parsed.host
                     .alpn = "http/1.1"
                     .trust_store = @self.trust_store
                     .insecure_skip_verify = self.cfg.insecure_skip_verify
                 }
+
                 .tls ((tls/TlsStream R).connect tcp tcfg)
             else
                 .plain tcp
@@ -450,21 +213,27 @@ public Client = fun R: Region -> Type.
         ].
             cur_url = local (/mem/ArrayList R U8).empty
             defer cur_url.deinit ()
+
             cur_url.appendSlice url
             cur_method = local method
+
             cur_headers = local match extra_headers.
                 val hp => hp.clone false
                 null => (codec/Headers R).empty
             defer cur_headers.deinit ()
+
             cur_body = local (/mem/ArrayList R U8).empty
             defer cur_body.deinit ()
+
             when body.len > 0. cur_body.appendSlice body
 
             hops = local U32 0
             raw = local (/mem/ArrayList R U8).empty
             defer raw.deinit ()
+
             raw_body = local (/mem/ArrayList R U8).empty
             defer raw_body.deinit ()
+
             loop do
                 parsed = local uri/parseUri (cur_url.slice ())
                 tr = local self.dial @parsed
@@ -484,23 +253,30 @@ public Client = fun R: Region -> Type.
                     head.headers.get "Location" is val loc
                 .
                     hops <- hops + 1
+
                     when hops > self.cfg.max_redirects.
                         /ctrl/fail 'TooManyRedirects "HTTP redirect limit exceeded"
+
                     next_url = local uri/resolveRelative R @parsed loc
                     defer next_url.deinit ()
+
                     next_parsed = local uri/parseUri (next_url.slice ())
                     cross_origin = not parsed.sameOrigin @next_parsed
+
                     when cross_origin.
                         cur_headers.remove "Authorization"
                         cur_headers.remove "Cookie"
+
                     when head.status == 303 or ((head.status == 301 or head.status == 302) and cur_method == .post).
                         cur_method <- .get
                         cur_body.clear ()
                         cur_headers.remove "Content-Length"
                         cur_headers.remove "Content-Type"
+
                     cur_url.clear ()
                     cur_url.appendSlice (next_url.slice ())
                     head.deinit ()
+
                     continue
 
                 framing : codec/BodyFraming = if cur_method == .head.
@@ -514,6 +290,7 @@ public Client = fun R: Region -> Type.
                 streamBodyChunks R @tr framing initial fun chunk.
                     when raw_body.len () + chunk.len > max_b.
                         /ctrl/fail 'HttpBodyTooLarge "HTTP response body exceeds max_body_bytes"
+
                     raw_body.appendSlice chunk
 
                 final_body = local (/mem/ArrayList R U8).empty
@@ -556,7 +333,9 @@ public Client = fun R: Region -> Type.
         ].
             cur_url = local (/mem/ArrayList R U8).empty
             defer cur_url.deinit ()
+
             cur_url.appendSlice url
+
             cur_headers = local match extra_headers.
                 val hp => hp.clone false
                 null => (codec/Headers R).empty
@@ -569,6 +348,7 @@ public Client = fun R: Region -> Type.
             hops = local U32 0
             raw = local (/mem/ArrayList R U8).empty
             defer raw.deinit ()
+
             loop do
                 parsed = local uri/parseUri (cur_url.slice ())
                 tr = local self.dial @parsed
@@ -587,16 +367,22 @@ public Client = fun R: Region -> Type.
                     head.headers.get "Location" is val loc
                 .
                     hops <- hops + 1
+
                     when hops > stream_cfg.max_redirects.
                         /ctrl/fail 'TooManyRedirects "HTTP redirect limit exceeded"
+
                     next_url = local uri/resolveRelative R @parsed loc
                     defer next_url.deinit ()
+
                     next_parsed = local uri/parseUri (next_url.slice ())
+
                     unless parsed.sameOrigin @next_parsed.
                         cur_headers.remove "Authorization"
                         cur_headers.remove "Cookie"
+
                     cur_url.clear ()
                     cur_url.appendSlice (next_url.slice ())
+
                     continue
 
                 framing = codec/determineFraming (@head.headers) false head.status
@@ -639,5 +425,279 @@ public Client = fun R: Region -> Type.
         ].
             hs = local (codec/Headers R).empty
             defer hs.deinit ()
+
             hs.set "Content-Type" content_type
             self.send .post url (@hs) body
+
+private appendUInt = fun out: ptr $Ro (/mem/ArrayList $R U8), v: U64 -> () with [
+    /mem/ReadWrite Ro
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    buf = local [U8 0] ** 24
+    s = /str/formatUInt buf[..] v catch unreachable
+    out.appendSlice s
+
+private writeRequestWire = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    method: codec/Method
+    parsed: ptr $Ru (uri/Uri $Ruri)
+    headers: ptr $Rh (codec/Headers R)
+    body: str $Rb
+    cfg: ClientConfig
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/Read Ru
+    /mem/Read Ruri
+    /mem/Read Rh
+    /mem/Read Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+].
+    req = local (/mem/ArrayList R U8).empty
+    defer req.deinit ()
+
+    req.appendSlice (method.asStr ())
+    req.append ' '
+
+    if parsed.path.len > 0. req.appendSlice parsed.path else req.append '/'
+
+    when parsed.query.len > 0.
+        req.append '?'
+        req.appendSlice parsed.query
+
+    req.appendSlice " HTTP/1.1\r\n"
+
+    ;; Host header (with explicit port if non-default).
+    when headers.get "Host" == null.
+        req.appendSlice "Host: "
+
+        if parsed.is_ipv6_literal.
+            req.append '['
+            req.appendSlice parsed.host
+            req.append ']'
+        else
+            req.appendSlice parsed.host
+
+        def_port : U16 = if parsed.isTls (). 443 else 80
+
+        eff = parsed.effectivePort ()
+
+        when eff != def_port.
+            req.append ':'
+            appendUInt @req (U64 eff)
+
+        req.appendSlice "\r\n"
+
+    when headers.get "User-Agent" == null.
+        req.appendSlice "User-Agent: "
+        req.appendSlice cfg.user_agent
+        req.appendSlice "\r\n"
+
+    when cfg.accept_gzip and headers.get "Accept-Encoding" == null.
+        req.appendSlice "Accept-Encoding: gzip, deflate\r\n"
+
+    when headers.get "Connection" == null.
+        req.appendSlice "Connection: close\r\n"
+
+    when body.len > 0 and headers.get "Content-Length" == null.
+        req.appendSlice "Content-Length: "
+        appendUInt @req (U64 body.len)
+        req.appendSlice "\r\n"
+
+    hsl = headers.items.slice ()
+    i = local USize 0
+
+    while i < hsl.len.
+        req.appendSlice (hsl[i].name.slice ())
+        req.appendSlice ": "
+        req.appendSlice (hsl[i].value.slice ())
+        req.appendSlice "\r\n"
+        i <- i + 1
+
+    req.appendSlice "\r\n"
+    tr.writeAll (req.slice ())
+
+    when body.len > 0.
+        tr.writeAll body
+
+private readUntilHeaders = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    buf: ptr $Rb (/mem/ArrayList R U8)
+    max_hdr_bytes: USize = codec/default_max_header_bytes
+-> USize with [
+    /mem/ReadWrite Rt
+    /mem/ReadWrite Rb
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+].
+    tmp = /mem/alloc R U8 4096
+    defer /mem/free tmp
+
+    loop do
+        when codec/findHeaderEnd (buf.slice ()) is val hend.
+            return hend
+        when buf.len () >= max_hdr_bytes.
+            /ctrl/fail 'InvalidHttp "HTTP response headers exceed maximum size"
+        n = tr.read tmp
+        when n == 0.
+            /ctrl/fail 'UnexpectedEof "EOF before end of HTTP response headers"
+        buf.appendSlice tmp[0 ..< n]
+
+private streamBodyChunks = fun
+    R: Region
+    tr: ptr $Rt (HttpTransport R)
+    framing: codec/BodyFraming
+    initial: str $Ri
+    on_chunk: fun str R -> () with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...$E]
+-> () with [
+    /mem/ReadWrite Rt
+    /mem/Read Ri
+    /mem/ReadWrite R
+    /mem/Alloc R
+    net/Net R
+    /host/Interop
+    /ctrl/Err
+    ...E
+].
+    match framing.
+        .none _ => return
+
+        .content_length cl => do
+            rem = local cl
+            when initial.len > 0 and rem > 0.
+                take = /math/min initial.len (/instr/castWrap USize (if rem > U64 (bnot USize 0). U64 (bnot USize 0) else rem))
+                cp = /mem/alloc R U8 take
+                defer /mem/free cp
+
+                /mem/move cp initial[0 ..< take]
+                on_chunk cp
+                rem <- rem - U64 take
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+            while rem > 0.
+                want = /math/min tmp.len (/instr/castWrap USize (if rem > 16384. 16384 else rem))
+                n = tr.read tmp[0 ..< want]
+
+                when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP Content-Length body"
+
+                on_chunk tmp[0 ..< n]
+                rem <- rem - U64 n
+
+        .until_eof _ => do
+            when initial.len > 0.
+                cp = /mem/alloc R U8 initial.len
+                defer /mem/free cp
+
+                /mem/move cp initial
+                on_chunk cp
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+            loop do
+                n = tr.read tmp
+                when n == 0. break
+                on_chunk tmp[0 ..< n]
+
+        .chunked _ => do
+            ;; Streaming RFC 9112 chunked decoder.
+            cbuf = local (/mem/ArrayList R U8).empty
+            defer cbuf.deinit ()
+            when initial.len > 0. cbuf.appendSlice initial
+            pos = local USize 0
+            tmp = /mem/alloc R U8 16384
+            defer /mem/free tmp
+
+            loop do
+                eol = local USize 0
+                loop do
+                    sl = cbuf.slice ()
+                    i = local pos
+                    found_l = local false
+                    while i + 1 < sl.len.
+                        when sl[i] == '\r' and sl[i + 1] == '\n'.
+                            eol <- i
+                            found_l <- true
+
+                            break
+
+                        i <- i + 1
+                    when found_l. break
+                    when sl.len - pos > 8192. /ctrl/fail 'InvalidHttp "HTTP chunk header line too long"
+                    n = tr.read tmp
+                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk header"
+                    cbuf.appendSlice tmp[0 ..< n]
+                sl = cbuf.slice ()
+                sline = sl[pos ..< eol]
+                pos <- eol + 2
+                semi = local sline.len
+                si = local USize 0
+                while si < sline.len.
+                    when sline[si] == ';'.
+                        semi <- si
+
+                        break
+
+                    si <- si + 1
+                ;; Trim OWS around chunk hex length.
+                a = local USize 0
+                b = local semi
+                while a < b and (sline[a] == ' ' or sline[a] == '\t'). a <- a + 1
+                while b > a and (sline[b - 1] == ' ' or sline[b - 1] == '\t'). b <- b - 1
+                sz = codec/parseHexUSize sline[a ..< b] orelse /ctrl/fail 'InvalidHttp "invalid HTTP chunk size"
+                when sz == 0. return
+
+                ;; Deliver chunk bytes streaming as they arrive.
+                rem = local sz
+                while rem > 0.
+                    avail = cbuf.len () - pos
+
+                    if avail > 0.
+                        take = /math/min avail rem
+                        cur_sl = cbuf.slice ()
+                        on_chunk cur_sl[pos ..< pos + take]
+                        pos <- pos + take
+                        rem <- rem - take
+
+                        when pos == cbuf.len ().
+                            cbuf.clear ()
+                            pos <- 0
+                    else
+                        cbuf.clear ()
+                        pos <- 0
+                        want = /math/min tmp.len rem
+                        n = tr.read tmp[0 ..< want]
+
+                        when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk payload"
+
+                        on_chunk tmp[0 ..< n]
+                        rem <- rem - n
+
+                ;; Consume trailing CRLF after chunk payload.
+                while cbuf.len () - pos < 2.
+                    n = tr.read tmp
+
+                    when n == 0. /ctrl/fail 'UnexpectedEof "truncated HTTP chunk CRLF"
+
+                    cbuf.appendSlice tmp[0 ..< n]
+                sl2 = cbuf.slice ()
+                when sl2[pos] != '\r' or sl2[pos + 1] != '\n'.
+                    /ctrl/fail 'InvalidHttp "missing CRLF after HTTP chunk"
+                pos <- pos + 2
+                when pos == cbuf.len ().
+                    cbuf.clear ()
+                    pos <- 0
+
+uri = /http/uri
+codec = /http/codec
+net = /net
+tls = /tls
+crypto = /crypto

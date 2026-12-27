@@ -3,30 +3,6 @@
 ;;;
 ;;; Freestanding standard library module supporting both native hosts and `wasm32` guests.
 
-private wasm_magic : array _ U8 = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
-
-private max_hook_nesting_depth : U32 = 64
-
-private readUleb32Slice = fun
-    bytes: str $Rb
-    pos: ptr $Rp USize
-    limit: USize
--> opt U32 with [/mem/Read Rb, /mem/ReadWrite Rp].
-    val_out = local U32 0
-    shift = local U32 0
-    count = local U32 0
-    while count < 5.
-        cur = pos.*
-        when cur >= limit. return null
-        b = bytes[cur]
-        pos.* <- cur + 1
-        when count == 4 and b band 0xF0 != 0. return null
-        val_out <- val_out bor (U32 (b band 0x7F) bshl shift)
-        when b band 0x80 == 0. return val_out
-        shift <- shift + 7
-        count <- count + 1
-    null
-
 ;;; Locate a named WebAssembly custom section (section ID 0) inside a `.wasm` binary buffer,
 ;;; returning a zero-copy slice of its raw payload bytes (excluding the section name), or `null`.
 public readCustomSection = fun
@@ -34,26 +10,37 @@ public readCustomSection = fun
     section_name: str $Rn
 -> opt str Rw with [/mem/Read Rw, /mem/Read Rn].
     when wasm_bytes.len < 8. return null
+
     hi = local USize 0
+
     while hi < 8.
         when wasm_bytes[hi] != wasm_magic[hi]. return null
+
         hi <- hi + 1
 
     pos = local USize 8
+
     while pos < wasm_bytes.len.
         sec_id = wasm_bytes[pos]
         pos <- pos + 1
         sec_len = readUleb32Slice wasm_bytes @pos wasm_bytes.len orelse return null
+
         when USize sec_len > wasm_bytes.len - pos. return null
+
         sec_end = pos + USize sec_len
+
         when sec_id == 0.
             name_pos = local pos
+
             when readUleb32Slice wasm_bytes @name_pos sec_end is val name_len.
                 when USize name_len <= sec_end - name_pos.
                     nm = wasm_bytes[name_pos ..< name_pos + USize name_len]
+
                     when /str/eql nm section_name.
                         return wasm_bytes[name_pos + USize name_len ..< sec_end]
+
         pos <- sec_end
+
     null
 
 ;;; Locate and return the embedded `tess.abi` custom section JSON bytes inside a `.wasm` binary, or `null`.
@@ -83,26 +70,6 @@ public EmbeddedShaderEntry = fun Rw: Region -> Type.
         .spv_bytes: str Rw
     }
 
-private readU32Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U32 with [
-    /mem/Read Rw
-    /mem/ReadWrite Rp
-].
-    p = pos.*
-    when p + 4 > bytes.len. return null
-    v = /bits/readLeU32 bytes p
-    pos.* <- p + 4
-    v
-
-private readU64Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U64 with [
-    /mem/Read Rw
-    /mem/ReadWrite Rp
-].
-    p = pos.*
-    when p + 8 > bytes.len. return null
-    v = /bits/readLeU64 bytes p
-    pos.* <- p + 8
-    v
-
 ;;; Decode all inline shader entries from a `tess.shaders` (`TSSH` v1) custom section payload.
 public parseShadersSection = fun
     R: Region
@@ -115,18 +82,25 @@ public parseShadersSection = fun
 ].
     out = local (/mem/ArrayList R (EmbeddedShaderEntry Rw)).empty
     unwind defer out.deinit ()
+
     when sec_bytes.len < 12 or not /str/startsWith sec_bytes "TSSH".
         /ctrl/fail 'ShaderSectionInvalid "invalid tess.shaders section magic"
+
     pos = local USize 4
     ver = readU32Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated tess.shaders version"
+
     when ver != 1.
         /ctrl/fail 'ShaderSectionInvalid "unsupported tess.shaders section version"
+
     cnt = readU32Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated tess.shaders count"
     i = local U32 0
+
     while i < cnt.
         nlen = USize (readU32Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated shader name length")
+
         when pos + nlen > sec_bytes.len.
             /ctrl/fail 'ShaderSectionInvalid "truncated shader name bytes"
+
         nm = sec_bytes[pos ..< pos + nlen]
         pos <- pos + nlen
 
@@ -134,14 +108,18 @@ public parseShadersSection = fun
         shash = readU64Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated shader hash"
 
         mlen = USize (readU32Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated shader manifest length")
+
         when pos + mlen > sec_bytes.len.
             /ctrl/fail 'ShaderSectionInvalid "truncated shader manifest bytes"
+
         man = sec_bytes[pos ..< pos + mlen]
         pos <- pos + mlen
 
         slen = USize (readU32Le sec_bytes @pos orelse /ctrl/fail 'ShaderSectionInvalid "truncated shader SPIR-V length")
+
         when pos + slen > sec_bytes.len or slen % 4 != 0.
             /ctrl/fail 'ShaderSectionInvalid "truncated or misaligned shader SPIR-V bytes"
+
         spv = sec_bytes[pos ..< pos + slen]
         pos <- pos + slen
 
@@ -152,7 +130,9 @@ public parseShadersSection = fun
             .manifest_json = man
             .spv_bytes = spv
         }
+
         i <- i + 1
+
     out
 
 ;;; Extract and decode all inline shaders embedded in a `.wasm` binary's `tess.shaders` custom section.
@@ -168,34 +148,6 @@ public parseShadersFromWasm = fun
     match readShadersSection wasm_bytes.
         val sec => parseShadersSection R sec
         null => (/mem/ArrayList R (EmbeddedShaderEntry Rw)).empty
-
-private dupBytes = fun
-    R: Region
-    src: str $Rs
--> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    (/mem/ArrayList R U8).fromSlice src
-
-private parseHexU64Prefixed = fun s: str $Rs -> U64 with [/mem/Read Rs, /ctrl/Err].
-    do
-        /str/parseHexU64Prefixed s
-    where
-        /ctrl/Reject => fun _ -> U64. /ctrl/fail 'AbiManifestInvalid "invalid hexadecimal U64 in ABI manifest"
-
-private requireStr = fun
-    doc: ptr $Rd (/json/Document $R)
-    obj: /json/NodeId
-    key: str 'Constant
-    msg: str 'Constant
--> str R with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
-    doc.requireStr obj key msg
-
-private requireU32 = fun
-    doc: ptr $Rd (/json/Document $R)
-    obj: /json/NodeId
-    key: str 'Constant
-    msg: str 'Constant
--> U32 with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
-    doc.requireU32 obj key msg
 
 ;;; Static read/write access mode for an imported Wasm linear memory.
 public MemAccess = enum [/attr/backing U8] {
@@ -292,30 +244,10 @@ public valTypeFromWasmKindByte = fun b: U8 -> ValType.
     else if b == 3. .f64
     else .other
 
-private parseValTypeArray = fun
-    R: Region
-    doc: ptr $Rd (/json/Document $Rj)
-    arr: /json/NodeId
--> /mem/ArrayList R ValType with [
-    /mem/Read Rd
-    /mem/Read Rj
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-].
-    out = local (/mem/ArrayList R ValType).empty
-    unwind defer out.deinit ()
-    n = doc.arrayLen arr
-    i = local USize 0
-    while i < n.
-        el = doc.arrayGet arr i
-        out.append (parseValType (doc.asStr el))
-        i <- i + 1
-    out
-
 ;;; Metadata for an imported Wasm linear memory declared in `.tess-abi.json`.
 public ImportedMemoryInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Display or region name of the imported memory.
         .name: ByteBuf = ByteBuf.empty
@@ -346,6 +278,7 @@ public ImportedMemoryInfo = fun R: Region -> Type.
 ;;; Metadata for a guest-defined Wasm linear memory declared in `.tess-abi.json`.
 public DefinedMemoryInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Display or region name of the defined memory.
         .name: ByteBuf = ByteBuf.empty
@@ -373,6 +306,7 @@ public DefinedMemoryInfo = fun R: Region -> Type.
 ;;; Layout reflection metadata for a reachable composite type in `.tess-abi.json`.
 public TypeInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Display name of the type.
         .name: ByteBuf = ByteBuf.empty
@@ -396,6 +330,7 @@ public TypeInfo = fun R: Region -> Type.
 ;;; Maps a capability operation parameter or result pointer/slice to its Wasm memory index.
 public ParamMemoryMap = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; True when this entry describes the operation result rather than a parameter.
         .is_result: Bool = false
@@ -418,6 +353,7 @@ public CapOpInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
     ValList = /mem/ArrayList R ValType
     MemMapList = /mem/ArrayList R (ParamMemoryMap R)
+
     newtype struct {
         ;;; Tess effect operation name.
         .op: ByteBuf = ByteBuf.empty
@@ -446,16 +382,19 @@ public CapOpInfo = fun R: Region -> Type.
             self.wasm_params.deinit ()
             self.wasm_results.deinit ()
             i = local USize 0
+
             while i < self.memories.len ().
                 mp = self.memories.getPtr i catch unreachable
                 mp.deinit ()
                 i <- i + 1
+
             self.memories.deinit ()
 
 ;;; Describes one required boundary capability (`effect [/attr/abi "ns.cap"]`) in Schema v2.
 public CapabilityInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
     OpList = /mem/ArrayList R (CapOpInfo R)
+
     newtype struct {
         ;;; Boundary ABI namespace string declared in `/attr/abi "..."`.
         .abi_name: ByteBuf = ByteBuf.empty
@@ -473,16 +412,19 @@ public CapabilityInfo = fun R: Region -> Type.
             self.abi_name.deinit ()
             self.display_name.deinit ()
             i = local USize 0
+
             while i < self.ops.len ().
                 op = self.ops.getPtr i catch unreachable
                 op.deinit ()
                 i <- i + 1
+
             self.ops.deinit ()
 
 ;;; Metadata for an imported Wasm function declared in `.tess-abi.json`.
 public ImportFuncInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
     ValList = /mem/ArrayList R ValType
+
     newtype struct {
         ;;; Internal or display function name.
         .name: ByteBuf = ByteBuf.empty
@@ -512,6 +454,7 @@ public ImportFuncInfo = fun R: Region -> Type.
 public ExportFuncInfo = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
     ValList = /mem/ArrayList R ValType
+
     newtype struct {
         ;;; Exported Wasm symbol name.
         .name: ByteBuf = ByteBuf.empty
@@ -598,40 +541,52 @@ public AbiManifest = fun R: Region -> Type.
             self.module_name.deinit ()
             self.target.deinit ()
             i = local USize 0
+
             while i < self.imported_memories.len ().
                 p = self.imported_memories.getPtr i catch unreachable
                 p.deinit ()
                 i <- i + 1
+
             self.imported_memories.deinit ()
             di = local USize 0
+
             while di < self.defined_memories.len ().
                 p = self.defined_memories.getPtr di catch unreachable
                 p.deinit ()
                 di <- di + 1
+
             self.defined_memories.deinit ()
             ti = local USize 0
+
             while ti < self.types.len ().
                 p = self.types.getPtr ti catch unreachable
                 p.deinit ()
                 ti <- ti + 1
+
             self.types.deinit ()
             ci = local USize 0
+
             while ci < self.capabilities.len ().
                 p = self.capabilities.getPtr ci catch unreachable
                 p.deinit ()
                 ci <- ci + 1
+
             self.capabilities.deinit ()
             fi = local USize 0
+
             while fi < self.imported_funcs.len ().
                 p = self.imported_funcs.getPtr fi catch unreachable
                 p.deinit ()
                 fi <- fi + 1
+
             self.imported_funcs.deinit ()
             ei = local USize 0
+
             while ei < self.exported_funcs.len ().
                 p = self.exported_funcs.getPtr ei catch unreachable
                 p.deinit ()
                 ei <- ei + 1
+
             self.exported_funcs.deinit ()
 
         ;;; Parse a `.tess-abi.json` (Schema v1 or v2) JSON byte slice into an `AbiManifest R`.
@@ -642,18 +597,22 @@ public AbiManifest = fun R: Region -> Type.
 
                 root = doc.root ()
                 sv = requireU32 @doc root "schema_version" "missing schema_version in .tess-abi.json"
+
                 /ctrl/assert 'AbiManifestInvalid (sv == 1 or sv == 2).
                     "unsupported .tess-abi.json schema_version (expected 1 or 2)"
 
                 mod_buf = match doc.getField root "module".
                     val n => dupBytes R (doc.asStr n)
                     null => dupBytes R "<anon>"
+
                 tgt_buf = match doc.getField root "target".
                     val n => dupBytes R (doc.asStr n)
                     null => dupBytes R "wasm32"
+
                 pbits = match doc.getField root "pointer_bits".
                     val n => /instr/castWrap U32 (doc.asU64 n)
                     null => U32 32
+
                 ah_u64 = match doc.getField root "abi_hash".
                     val n => parseHexU64Prefixed (doc.asStr n)
                     null => U64 0
@@ -671,27 +630,36 @@ public AbiManifest = fun R: Region -> Type.
                     when doc.getField mems_node "imported" is val imp_arr.
                         n = doc.arrayLen imp_arr
                         i = local USize 0
+
                         while i < n.
                             mo = doc.arrayGet imp_arr i
+
                             m_name = match doc.getField mo "name".
                                 val x => dupBytes R (doc.asStr x)
                                 null => dupBytes R ""
+
                             m_mod = dupBytes R (requireStr @doc mo "module" "imported memory missing module")
                             m_sym = dupBytes R (requireStr @doc mo "symbol" "imported memory missing symbol")
+
                             m_idx = match doc.getField mo "wasm_index".
                                 val x => /instr/castWrap U32 (doc.asU64 x)
                                 null => U32 0
+
                             m_init = match doc.getField mo "initial_pages".
                                 val x => /instr/castWrap U32 (doc.asU64 x)
                                 null => U32 0
+
                             has_max = local false
                             max_p = local U32 0
+
                             when doc.getField mo "max_pages" is val mx_n, not doc.isNull mx_n.
                                 has_max <- true
                                 max_p <- /instr/castWrap U32 (doc.asU64 mx_n)
+
                             m_acc = match doc.getField mo "access".
                                 val x => parseMemAccess (doc.asStr x)
                                 null => MemAccess .none
+
                             out.imported_memories.append (ImportedMemoryInfo R){
                                 .name = m_name
                                 .module = m_mod
@@ -702,33 +670,43 @@ public AbiManifest = fun R: Region -> Type.
                                 .max_pages = max_p
                                 .access = m_acc
                             }
+
                             i <- i + 1
 
                     when doc.getField mems_node "defined" is val def_arr.
                         n = doc.arrayLen def_arr
                         i = local USize 0
+
                         while i < n.
                             mo = doc.arrayGet def_arr i
+
                             m_name = match doc.getField mo "name".
                                 val x => dupBytes R (doc.asStr x)
                                 null => dupBytes R ""
+
                             m_exp = match doc.getField mo "export_name".
                                 val x => dupBytes R (doc.asStr x)
                                 null => dupBytes R "memory"
+
                             m_idx = match doc.getField mo "wasm_index".
                                 val x => /instr/castWrap U32 (doc.asU64 x)
                                 null => U32 0
+
                             m_init = match doc.getField mo "initial_pages".
                                 val x => /instr/castWrap U32 (doc.asU64 x)
                                 null => U32 0
+
                             has_max = local false
                             max_p = local U32 0
+
                             when doc.getField mo "max_pages" is val mx_n, not doc.isNull mx_n.
                                 has_max <- true
                                 max_p <- /instr/castWrap U32 (doc.asU64 mx_n)
+
                             is_def = match doc.getField mo "is_default".
                                 val x => doc.asBool x
                                 null => false
+
                             out.defined_memories.append (DefinedMemoryInfo R){
                                 .name = m_name
                                 .export_name = m_exp
@@ -738,26 +716,33 @@ public AbiManifest = fun R: Region -> Type.
                                 .max_pages = max_p
                                 .is_default = is_def
                             }
+
                             i <- i + 1
 
                 when doc.getField root "types" is val types_arr.
                     n = doc.arrayLen types_arr
                     i = local USize 0
+
                     while i < n.
                         to = doc.arrayGet types_arr i
                         t_name = dupBytes R (requireStr @doc to "name" "type entry missing name")
+
                         t_kind = match doc.getField to "kind".
                             val x => dupBytes R (doc.asStr x)
                             null => dupBytes R "other"
+
                         t_sz = match doc.getField to "size_bytes".
                             val x => doc.asU64 x
                             null => U64 0
+
                         t_al = match doc.getField to "align_bytes".
                             val x => doc.asU64 x
                             null => U64 1
+
                         t_lh = match doc.getField to "layout_hash".
                             val x => parseHexU64Prefixed (doc.asStr x)
                             null => U64 0
+
                         out.types.append (TypeInfo R){
                             .name = t_name
                             .kind = t_kind
@@ -765,42 +750,54 @@ public AbiManifest = fun R: Region -> Type.
                             .align_bytes = t_al
                             .layout_hash = t_lh
                         }
+
                         i <- i + 1
 
                 when doc.getField root "capabilities" is val caps_arr.
                     n = doc.arrayLen caps_arr
                     i = local USize 0
+
                     while i < n.
                         co = doc.arrayGet caps_arr i
                         c_abi_str = requireStr @doc co "abi_name" "capability missing abi_name"
                         c_abi = dupBytes R c_abi_str
+
                         c_disp = match doc.getField co "display_name".
                             val x => dupBytes R (doc.asStr x)
                             null => dupBytes R c_abi_str
+
                         cap_info = local (CapabilityInfo R){
                             .abi_name = c_abi
                             .display_name = c_disp
                         }
                         unwind defer cap_info.deinit ()
+
                         when doc.getField co "ops" is val ops_arr.
                             no = doc.arrayLen ops_arr
                             oi = local USize 0
+
                             while oi < no.
                                 oo = doc.arrayGet ops_arr oi
                                 o_op = dupBytes R (requireStr @doc oo "op" "capability op missing op")
+
                                 o_mod = match doc.getField oo "module".
                                     val x => dupBytes R (doc.asStr x)
                                     null => dupBytes R (cap_info.abi_name.slice ())
+
                                 o_sym = dupBytes R (requireStr @doc oo "symbol" "capability op missing symbol")
+
                                 o_sret = match doc.getField oo "has_sret".
                                     val x => doc.asBool x
                                     null => false
+
                                 o_wp = match doc.getField oo "wasm_params".
                                     val x => parseValTypeArray R @doc x
                                     null => (/mem/ArrayList R ValType).empty
+
                                 o_wr = match doc.getField oo "wasm_results".
                                     val x => parseValTypeArray R @doc x
                                     null => (/mem/ArrayList R ValType).empty
+
                                 op_info = local (CapOpInfo R){
                                     .op = o_op
                                     .module = o_mod
@@ -810,32 +807,42 @@ public AbiManifest = fun R: Region -> Type.
                                     .wasm_results = o_wr
                                 }
                                 unwind defer op_info.deinit ()
+
                                 when doc.getField oo "memories" is val om_arr.
                                     nm = doc.arrayLen om_arr
                                     mi = local USize 0
+
                                     while mi < nm.
                                         mmo = doc.arrayGet om_arr mi
+
                                         is_res = match doc.getField mmo "is_result".
                                             val x => doc.asBool x
                                             null => false
+
                                         pidx = match doc.getField mmo "param_index".
                                             val x => /instr/castWrap U32 (doc.asU64 x)
                                             null => U32 0
+
                                         widx = match doc.getField mmo "wasm_index".
                                             val x => /instr/castWrap U32 (doc.asU64 x)
                                             null => U32 0
+
                                         mnm = match doc.getField mmo "name".
                                             val x => dupBytes R (doc.asStr x)
                                             null => dupBytes R "memory"
+
                                         op_info.memories.append (ParamMemoryMap R){
                                             .is_result = is_res
                                             .param_index = pidx
                                             .wasm_index = widx
                                             .name = mnm
                                         }
+
                                         mi <- mi + 1
+
                                 cap_info.ops.append op_info
                                 oi <- oi + 1
+
                         out.capabilities.append cap_info
                         i <- i + 1
 
@@ -843,22 +850,29 @@ public AbiManifest = fun R: Region -> Type.
                     when doc.getField fns_node "imported" is val imp_arr.
                         n = doc.arrayLen imp_arr
                         i = local USize 0
+
                         while i < n.
                             fo = doc.arrayGet imp_arr i
+
                             f_name = match doc.getField fo "name".
                                 val x => dupBytes R (doc.asStr x)
                                 null => dupBytes R ""
+
                             f_mod = dupBytes R (requireStr @doc fo "module" "imported func missing module")
                             f_sym = dupBytes R (requireStr @doc fo "symbol" "imported func missing symbol")
+
                             f_sret = match doc.getField fo "has_sret".
                                 val x => doc.asBool x
                                 null => false
+
                             f_wp = match doc.getField fo "wasm_params".
                                 val x => parseValTypeArray R @doc x
                                 null => (/mem/ArrayList R ValType).empty
+
                             f_wr = match doc.getField fo "wasm_results".
                                 val x => parseValTypeArray R @doc x
                                 null => (/mem/ArrayList R ValType).empty
+
                             out.imported_funcs.append (ImportFuncInfo R){
                                 .name = f_name
                                 .module = f_mod
@@ -867,32 +881,41 @@ public AbiManifest = fun R: Region -> Type.
                                 .wasm_params = f_wp
                                 .wasm_results = f_wr
                             }
+
                             i <- i + 1
 
                     when doc.getField fns_node "exported" is val exp_arr.
                         n = doc.arrayLen exp_arr
                         i = local USize 0
+
                         while i < n.
                             fo = doc.arrayGet exp_arr i
                             f_name = dupBytes R (requireStr @doc fo "name" "exported func missing name")
+
                             f_entry = match doc.getField fo "is_entry".
                                 val x => doc.asBool x
                                 null => false
+
                             f_test = match doc.getField fo "is_test".
                                 val x => doc.asBool x
                                 null => false
+
                             f_lc = match doc.getField fo "is_lifecycle".
                                 val x => doc.asBool x
                                 null => false
+
                             f_sret = match doc.getField fo "has_sret".
                                 val x => doc.asBool x
                                 null => false
+
                             f_wp = match doc.getField fo "wasm_params".
                                 val x => parseValTypeArray R @doc x
                                 null => (/mem/ArrayList R ValType).empty
+
                             f_wr = match doc.getField fo "wasm_results".
                                 val x => parseValTypeArray R @doc x
                                 null => (/mem/ArrayList R ValType).empty
+
                             out.exported_funcs.append (ExportFuncInfo R){
                                 .name = f_name
                                 .is_entry = f_entry
@@ -902,6 +925,7 @@ public AbiManifest = fun R: Region -> Type.
                                 .wasm_params = f_wp
                                 .wasm_results = f_wr
                             }
+
                             i <- i + 1
 
                 when doc.getField root "lifecycle" is val lc_node.
@@ -929,6 +953,7 @@ public AbiManifest = fun R: Region -> Type.
         -> Self with [/mem/Read Rw, /mem/Read Rj, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             when sidecar_json is val sj, sj.len > 0.
                 return parse sj
+
             parseFromWasm wasm_bytes orelse /ctrl/fail 'AbiManifestMissing "Wasm module has no embedded 'tess.abi' custom section and no sidecar ABI JSON was provided"
 
         ;;; Return `true` when the guest exports a function named `name`.
@@ -941,10 +966,14 @@ public AbiManifest = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 n = self.exported_funcs.len ()
                 i = local USize 0
+
                 while i < n.
                     ep = self.exported_funcs.getPtr i catch unreachable
+
                     when /str/eql (ep.name.slice ()) name. return ep
+
                     i <- i + 1
+
                 null
 
         ;;; Look up an imported function descriptor by `(mod_name, sym_name)`.
@@ -960,11 +989,15 @@ public AbiManifest = fun R: Region -> Type.
         ].
             n = self.imported_funcs.len ()
             i = local USize 0
+
             while i < n.
                 fp = self.imported_funcs.getPtr i catch unreachable
+
                 when /str/eql (fp.module.slice ()) mod_name, /str/eql (fp.symbol.slice ()) sym_name.
                     return fp
+
                 i <- i + 1
+
             null
 
         ;;; Look up a reachable composite type descriptor by `name`.
@@ -972,10 +1005,14 @@ public AbiManifest = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 n = self.types.len ()
                 i = local USize 0
+
                 while i < n.
                     tp = self.types.getPtr i catch unreachable
+
                     when /str/eql (tp.name.slice ()) name. return tp
+
                     i <- i + 1
+
                 null
 
         ;;; Look up an imported linear memory descriptor by `(mod_name, sym_name)`.
@@ -991,11 +1028,15 @@ public AbiManifest = fun R: Region -> Type.
         ].
             n = self.imported_memories.len ()
             i = local USize 0
+
             while i < n.
                 mp = self.imported_memories.getPtr i catch unreachable
+
                 when /str/eql (mp.module.slice ()) mod_name, /str/eql (mp.symbol.slice ()) sym_name.
                     return mp
+
                 i <- i + 1
+
             null
 
         ;;; Look up a Schema v2 boundary capability descriptor by `abi_name`.
@@ -1003,10 +1044,14 @@ public AbiManifest = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 n = self.capabilities.len ()
                 i = local USize 0
+
                 while i < n.
                     cp = self.capabilities.getPtr i catch unreachable
+
                     when /str/eql (cp.abi_name.slice ()) abi_name. return cp
+
                     i <- i + 1
+
                 null
 
         ;;; Return `true` when the guest declares capability `abi_name`.
@@ -1079,6 +1124,7 @@ public validationIssueKindName = fun k: ValidationIssueKind -> str 'Constant.
 ;;; Single structured diagnostic entry inside a `ValidationReport R`.
 public ValidationIssue = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Category of validation failure.
         .kind: ValidationIssueKind = .missing_capability
@@ -1098,6 +1144,7 @@ public ValidationIssue = fun R: Region -> Type.
 ;;; Collection of validation issues produced by `validateManifest` or `validateReload`.
 public ValidationReport = fun R: Region -> Type.
     IssueList = /mem/ArrayList R (ValidationIssue R)
+
     newtype struct {
         ;;; Recorded validation errors in discovery order.
         .issues: IssueList = IssueList.empty
@@ -1112,10 +1159,12 @@ public ValidationReport = fun R: Region -> Type.
             /mem/Alloc R
         ].
             i = local USize 0
+
             while i < self.issues.len ().
                 ip = self.issues.getPtr i catch unreachable
                 ip.deinit ()
                 i <- i + 1
+
             self.issues.deinit ()
 
         ;;; Return `true` when zero validation issues were recorded.
@@ -1130,10 +1179,14 @@ public ValidationReport = fun R: Region -> Type.
         hasKind = fun self: ptr $Rs Self, kind: ValidationIssueKind -> Bool
             with [/mem/Read Rs, /mem/Read R].
                 i = local USize 0
+
                 while i < self.issues.len ().
                     ip = self.issues.getPtr i catch unreachable
+
                     when ip.kind == kind. return true
+
                     i <- i + 1
+
                 false
 
         ;;; Append a new validation issue to this report.
@@ -1152,8 +1205,10 @@ public ValidationReport = fun R: Region -> Type.
         ].
             sub_b = local dupBytes R subject
             unwind defer sub_b.deinit ()
+
             det_b = local dupBytes R detail
             unwind defer det_b.deinit ()
+
             self.issues.append (ValidationIssue R){
                 .kind = kind
                 .subject = sub_b
@@ -1173,6 +1228,7 @@ public ValidationReport = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.issues.len ().
                 ip = self.issues.getPtr i catch unreachable
                 out.appendSlice "["
@@ -1192,6 +1248,7 @@ public ValidationReport = fun R: Region -> Type.
 ;;; Capability policy rule entry inside a `PolicySpec R`.
 public CapRule = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Capability ABI namespace (e.g. `"app.log"`).
         .abi_name: ByteBuf = ByteBuf.empty
@@ -1211,6 +1268,7 @@ public CapRule = fun R: Region -> Type.
 ;;; Imported linear memory policy rule entry inside a `PolicySpec R`.
 public MemRule = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Wasm import module namespace.
         .module: ByteBuf = ByteBuf.empty
@@ -1240,6 +1298,7 @@ public MemRule = fun R: Region -> Type.
 public FuncSigSpec = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
     ValList = /mem/ArrayList R ValType
+
     newtype struct {
         ;;; Wasm import module namespace.
         .module: ByteBuf = ByteBuf.empty
@@ -1263,6 +1322,7 @@ public FuncSigSpec = fun R: Region -> Type.
 ;;; Host expectation for a shared composite type's layout hash, size, and alignment.
 public TypeExpectation = fun R: Region -> Type.
     ByteBuf = /mem/ArrayList R U8
+
     newtype struct {
         ;;; Composite type name as recorded in `.tess-abi.json`.
         .name: ByteBuf = ByteBuf.empty
@@ -1314,38 +1374,50 @@ public PolicySpec = fun R: Region -> Type.
             /mem/Alloc R
         ].
             i = local USize 0
+
             while i < self.cap_rules.len ().
                 p = self.cap_rules.getPtr i catch unreachable
                 p.deinit ()
                 i <- i + 1
+
             self.cap_rules.deinit ()
             mi = local USize 0
+
             while mi < self.mem_rules.len ().
                 p = self.mem_rules.getPtr mi catch unreachable
                 p.deinit ()
                 mi <- mi + 1
+
             self.mem_rules.deinit ()
             fi = local USize 0
+
             while fi < self.provided_funcs.len ().
                 p = self.provided_funcs.getPtr fi catch unreachable
                 p.deinit ()
                 fi <- fi + 1
+
             self.provided_funcs.deinit ()
             ti = local USize 0
+
             while ti < self.expected_types.len ().
                 p = self.expected_types.getPtr ti catch unreachable
                 p.deinit ()
                 ti <- ti + 1
+
             self.expected_types.deinit ()
 
         ;;; Find an existing capability rule for `abi_name`, or `null`.
         findCapRule = fun self: ptr $Rs Self, abi_name: str $Ra -> opt ptr R (CapRule R)
             with [/mem/Read Rs, /mem/Read Ra, /mem/Read R].
                 i = local USize 0
+
                 while i < self.cap_rules.len ().
                     p = self.cap_rules.getPtr i catch unreachable
+
                     when /str/eql (p.abi_name.slice ()) abi_name. return p
+
                     i <- i + 1
+
                 null
 
         ;;; Set or replace the `CapPolicy` rule for capability `abi_name`.
@@ -1363,18 +1435,26 @@ public PolicySpec = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.cap_rules.len ().
                 p = self.cap_rules.getPtr i catch unreachable
+
                 when /str/eql (p.abi_name.slice ()) abi_name.
                     p.policy <- policy
                     p.reason.clear ()
+
                     when reason.len > 0. p.reason.appendSlice reason
+
                     return
+
                 i <- i + 1
+
             an = local dupBytes R abi_name
             unwind defer an.deinit ()
+
             rn = local dupBytes R reason
             unwind defer rn.deinit ()
+
             self.cap_rules.append (CapRule R){
                 .abi_name = an
                 .policy = policy
@@ -1415,11 +1495,15 @@ public PolicySpec = fun R: Region -> Type.
             sym_name: str $Ry
         -> opt ptr R (MemRule R) with [/mem/Read Rs, /mem/Read Rm, /mem/Read Ry, /mem/Read R].
             i = local USize 0
+
             while i < self.mem_rules.len ().
                 p = self.mem_rules.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     return p
+
                 i <- i + 1
+
             null
 
         ;;; Allow imported memory `(mod_name, sym_name)` up to `max_access` and optional `max_pages`.
@@ -1440,20 +1524,27 @@ public PolicySpec = fun R: Region -> Type.
             has_mx = max_pages != null
             mx_v = max_pages orelse U32 0
             i = local USize 0
+
             while i < self.mem_rules.len ().
                 p = self.mem_rules.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     p.policy <- .allow
                     p.max_access <- max_access
                     p.has_max_pages <- has_mx
                     p.max_pages <- mx_v
                     p.reason.clear ()
+
                     return
+
                 i <- i + 1
+
             mb = local dupBytes R mod_name
             unwind defer mb.deinit ()
+
             sb = local dupBytes R sym_name
             unwind defer sb.deinit ()
+
             self.mem_rules.append (MemRule R){
                 .module = mb
                 .symbol = sb
@@ -1478,17 +1569,24 @@ public PolicySpec = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.mem_rules.len ().
                 p = self.mem_rules.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     p.policy <- .attenuate
                     p.max_access <- max_access
+
                     return
+
                 i <- i + 1
+
             mb = local dupBytes R mod_name
             unwind defer mb.deinit ()
+
             sb = local dupBytes R sym_name
             unwind defer sb.deinit ()
+
             self.mem_rules.append (MemRule R){
                 .module = mb
                 .symbol = sb
@@ -1512,21 +1610,30 @@ public PolicySpec = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.mem_rules.len ().
                 p = self.mem_rules.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     p.policy <- .deny
                     p.max_access <- .none
                     p.reason.clear ()
+
                     when reason.len > 0. p.reason.appendSlice reason
+
                     return
+
                 i <- i + 1
+
             mb = local dupBytes R mod_name
             unwind defer mb.deinit ()
+
             sb = local dupBytes R sym_name
             unwind defer sb.deinit ()
+
             rb = local dupBytes R reason
             unwind defer rb.deinit ()
+
             self.mem_rules.append (MemRule R){
                 .module = mb
                 .symbol = sb
@@ -1553,25 +1660,35 @@ public PolicySpec = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.provided_funcs.len ().
                 p = self.provided_funcs.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     p.wasm_params.clear ()
                     p.wasm_params.appendSlice wasm_params
                     p.wasm_results.clear ()
                     p.wasm_results.appendSlice wasm_results
+
                     return
+
                 i <- i + 1
+
             mb = local dupBytes R mod_name
             unwind defer mb.deinit ()
+
             sb = local dupBytes R sym_name
             unwind defer sb.deinit ()
+
             wp = local (/mem/ArrayList R ValType).empty
             unwind defer wp.deinit ()
+
             wp.appendSlice wasm_params
             wr = local (/mem/ArrayList R ValType).empty
             unwind defer wr.deinit ()
+
             wr.appendSlice wasm_results
+
             self.provided_funcs.append (FuncSigSpec R){
                 .module = mb
                 .symbol = sb
@@ -1586,11 +1703,15 @@ public PolicySpec = fun R: Region -> Type.
             sym_name: str $Ry
         -> opt ptr R (FuncSigSpec R) with [/mem/Read Rs, /mem/Read Rm, /mem/Read Ry, /mem/Read R].
             i = local USize 0
+
             while i < self.provided_funcs.len ().
                 p = self.provided_funcs.getPtr i catch unreachable
+
                 when /str/eql (p.module.slice ()) mod_name, /str/eql (p.symbol.slice ()) sym_name.
                     return p
+
                 i <- i + 1
+
             null
 
         ;;; Require that if the manifest mentions composite type `name`, its `layout_hash` (and optional size/align) matches.
@@ -1603,17 +1724,23 @@ public PolicySpec = fun R: Region -> Type.
             check_size_align: Bool
         -> () with [/mem/Read Rn, /mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             i = local USize 0
+
             while i < self.expected_types.len ().
                 p = self.expected_types.getPtr i catch unreachable
+
                 when /str/eql (p.name.slice ()) name.
                     p.layout_hash <- layout_hash
                     p.size_bytes <- size_bytes
                     p.align_bytes <- align_bytes
                     p.check_size_align <- check_size_align
+
                     return
+
                 i <- i + 1
+
             nb = local dupBytes R name
             unwind defer nb.deinit ()
+
             self.expected_types.append (TypeExpectation R){
                 .name = nb
                 .layout_hash = layout_hash
@@ -1626,27 +1753,6 @@ public PolicySpec = fun R: Region -> Type.
         expectType = fun self: ptr $Rs Self, T: Type -> ()
             with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
                 self.expectTypeHash (/refl/typeName T) (/refl/layoutHash T) (U64 (/refl/sizeOf T)) (U64 (/refl/alignOf T)) true
-
-private valTypeSlicesEql = fun a: ptr $Ra slice ValType, b: ptr $Rb slice ValType -> Bool
-    with [/mem/Read Ra, /mem/Read Rb].
-        when a.len != b.len. return false
-        i = local USize 0
-        while i < a.len.
-            when a[i] != b[i]. return false
-            i <- i + 1
-        true
-
-private formatModSym = fun
-    R: Region
-    mod_name: str $Rm
-    sym_name: str $Rs
--> /mem/ArrayList R U8 with [/mem/Read Rm, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
-    out = local (/mem/ArrayList R U8).empty
-    unwind defer out.deinit ()
-    out.appendSlice mod_name
-    out.append (U8 '/')
-    out.appendSlice sym_name
-    out
 
 ;;; Validate a guest `AbiManifest` against a declarative `PolicySpec`, returning a structured `ValidationReport R`.
 public validateManifest = fun
@@ -1667,6 +1773,7 @@ public validateManifest = fun
 
     ;; Validate Schema v2 boundary capabilities and their lowered op signatures
     ci = local USize 0
+
     while ci < manifest.capabilities.len ().
         cap = manifest.capabilities.getPtr ci catch unreachable
         abi_nm = cap.abi_name.slice ()
@@ -1682,8 +1789,10 @@ public validateManifest = fun
             else if rule.policy == .mock.
                 ;; Mock policy satisfies any op not explicitly overridden, but still verifies explicit overrides
                 oi = local USize 0
+
                 while oi < cap.ops.len ().
                     op = cap.ops.getPtr oi catch unreachable
+
                     when policy.findFuncSig (op.module.slice ()) (op.symbol.slice ()) is val fsig.
                         unless
                             valTypeSlicesEql (fsig.wasm_params.slice ()) (op.wasm_params.slice ())
@@ -1691,15 +1800,19 @@ public validateManifest = fun
                         .
                             subj = local formatModSym R (op.module.slice ()) (op.symbol.slice ())
                             defer subj.deinit ()
+
                             rep.addIssue .signature_mismatch (subj.slice ()) "mocked capability op signature does not match manifest"
+
                     oi <- oi + 1
             else
                 ;; `.allow` or `.attenuate`: every required op must be provided with matching Wasm signature
                 oi = local USize 0
+
                 while oi < cap.ops.len ().
                     op = cap.ops.getPtr oi catch unreachable
                     subj = local formatModSym R (op.module.slice ()) (op.symbol.slice ())
                     defer subj.deinit ()
+
                     if policy.findFuncSig (op.module.slice ()) (op.symbol.slice ()) is val fsig.
                         unless
                             valTypeSlicesEql (fsig.wasm_params.slice ()) (op.wasm_params.slice ())
@@ -1708,21 +1821,27 @@ public validateManifest = fun
                             rep.addIssue .signature_mismatch (subj.slice ()) "provided capability op signature does not match manifest"
                     else unless is_hook_cap and policy.allow_tess_hook.
                         rep.addIssue .missing_capability (subj.slice ()) "capability is allowed/attenuated but required operation is not provided"
+
                     oi <- oi + 1
         else unless is_hook_cap and policy.allow_tess_hook.
             rep.addIssue .missing_capability abi_nm "guest requires capability not granted by host policy"
+
         ci <- ci + 1
 
     ;; Validate non-capability raw imported functions
     fi = local USize 0
+
     while fi < manifest.imported_funcs.len ().
         imf = manifest.imported_funcs.getPtr fi catch unreachable
         m = imf.module.slice ()
         s = imf.symbol.slice ()
+
         ;; Skip imports already checked via `manifest.capabilities`
         when manifest.hasCapability m.
             fi <- fi + 1
+
             continue
+
         is_hook_mod = /str/eql m "tess.hook"
         is_rt_mod = /str/eql m "tess_rt"
         rule_opt = policy.findCapRule m
@@ -1761,16 +1880,19 @@ public validateManifest = fun
                 rep.addIssue .signature_mismatch (subj.slice ()) "provided import function signature does not match manifest"
         else
             rep.addIssue .missing_capability (subj.slice ()) "guest imports unauthorized or missing host function"
+
         fi <- fi + 1
 
     ;; Validate imported linear memories against memory rules and access attenuation
     mi = local USize 0
+
     while mi < manifest.imported_memories.len ().
         im = manifest.imported_memories.getPtr mi catch unreachable
         m = im.module.slice ()
         s = im.symbol.slice ()
         subj = local formatModSym R m s
         defer subj.deinit ()
+
         if policy.findMemRule m s is val mrule.
             if mrule.policy == .deny.
                 if mrule.reason.len () > 0.
@@ -1780,24 +1902,31 @@ public validateManifest = fun
             else
                 unless memAccessIsSubsetOf im.access mrule.max_access.
                     rep.addIssue .memory_access_violation (subj.slice ()) "guest memory access exceeds host policy limit"
+
                 when mrule.has_max_pages, im.initial_pages > mrule.max_pages.
                     rep.addIssue .memory_access_violation (subj.slice ()) "guest initial_pages exceeds host memory max_pages limit"
+
                 when mrule.has_max_pages, im.has_max, im.max_pages < mrule.max_pages.
                     ;; Guest declaring a tighter max than host cap is fine; only warn/error if host cap exceeded by initial_pages
                     ()
         else
             rep.addIssue .missing_memory (subj.slice ()) "guest imports linear memory not provided by host"
+
         mi <- mi + 1
 
     ;; Validate expected shared composite type layouts
     ti = local USize 0
+
     while ti < policy.expected_types.len ().
         et = policy.expected_types.getPtr ti catch unreachable
         nm = et.name.slice ()
+
         when manifest.findType nm is val mt.
             size_ok = not et.check_size_align or (mt.size_bytes == et.size_bytes and mt.align_bytes == et.align_bytes)
+
             unless mt.layout_hash == et.layout_hash and size_ok.
                 rep.addIssue .layout_hash_mismatch nm "guest composite type layout does not match host expectation"
+
         ti <- ti + 1
 
     rep
@@ -1822,27 +1951,33 @@ public validateReload = fun
 
     when old_manifest.schema_version != new_manifest.schema_version.
         rep.addIssue .incompatible_reload "schema_version" "ABI schema version mismatch on reload"
+
     unless /str/eql (old_manifest.target.slice ()) (new_manifest.target.slice ()).
         rep.addIssue .incompatible_reload "target" "ABI target mismatch on reload"
 
     mi = local USize 0
+
     while mi < new_manifest.imported_memories.len ().
         nm = new_manifest.imported_memories.getPtr mi catch unreachable
         m = nm.module.slice ()
         s = nm.symbol.slice ()
         subj = local formatModSym R m s
         defer subj.deinit ()
+
         if old_manifest.findImportedMemory m s is val om.
             when nm.has_max, not om.has_max or nm.max_pages < om.max_pages.
                 rep.addIssue .incompatible_reload (subj.slice ()) "reload reduced imported memory max_pages"
         else
             rep.addIssue .incompatible_reload (subj.slice ()) "reload added or renamed an imported memory"
+
         mi <- mi + 1
 
     ti = local USize 0
+
     while ti < new_manifest.types.len ().
         nt = new_manifest.types.getPtr ti catch unreachable
         tname = nt.name.slice ()
+
         when old_manifest.findType tname is val ot.
             unless
                 ot.layout_hash == nt.layout_hash
@@ -1850,6 +1985,7 @@ public validateReload = fun
                 ot.align_bytes == nt.align_bytes
             .
                 rep.addIssue .layout_hash_mismatch tname "ABI-breaking composite type layout change rejected during reload"
+
         ti <- ti + 1
 
     rep
@@ -1890,10 +2026,6 @@ public HookNext = effect [/attr/abi "tess.hook"].
     ;;; and writing the result payload into `out_buf`, returning the number of output bytes written.
     next : fun chain_token: U32, in_bytes: str $R, out_buf: str R -> U32
         with [/mem/ReadWrite R]
-
-private rawByteSlice = fun p: ptr $R $T, len: USize -> str R with [/unsafe/Transmute].
-    buf : ptr R buffer U8 = /refl/bitCast (ptr R buffer U8) p
-    buf[0 ..< len]
 
 ;;; Typed convenience wrapper around `HookNext.next` for portable fixed-size value types `In` and `Out`.
 public callNext = fun Out: Type, chain_token: U32, input: $In -> Out with [HookNext].
@@ -1960,110 +2092,6 @@ public HookPointId = newtype U32 with
 public HookHandle = newtype U64 with
     /ops/Eq.derive Self
 
-private HookPointMeta = fun R: Region -> Type.
-    ByteBuf = /mem/ArrayList R U8
-    newtype struct {
-        .id: HookPointId = HookPointId 0
-        .name: ByteBuf = ByteBuf.empty
-        .in_size: U32 = 0
-        .out_size: U32 = 0
-    } with
-        deinit = fun self: ptr $Rs Self -> () with [
-            /mem/ReadWrite Rs
-            /mem/Alloc R
-        ].
-            self.name.deinit ()
-
-private HookEntryKind = enum [/attr/backing U8] {
-    .native = 0
-    .guest = 1
-}
-
-private HookEntry = fun R: Region -> Type.
-    ByteBuf = /mem/ArrayList R U8
-    newtype struct {
-        .handle: HookHandle = HookHandle 0
-        .point_id: HookPointId = HookPointId 0
-        .owner_id: U32 = 0
-        .phase: HookPhase = .before
-        .order: HookOrder = HookOrder{}
-        .kind: HookEntryKind = .native
-        .native_fn: opt HookRawFn R = null
-        .user_ctx: opt ptr R Opaque = null
-        .drop_fn: opt HookDropFn R = null
-        .guest_id: U32 = 0
-        .export_name: ByteBuf = ByteBuf.empty
-    } with
-        deinit = fun self: ptr $Rs Self -> () with [
-            /mem/ReadWrite Rs
-            /mem/ReadWrite R
-            /mem/Alloc R
-        ].
-            when self.drop_fn is val df, self.user_ctx is val ctx.
-                df ctx
-                self.user_ctx <- null
-                self.drop_fn <- null
-            self.export_name.deinit ()
-
-private HookSnap = fun R: Region -> Type.
-    ByteBuf = /mem/ArrayList R U8
-    newtype struct {
-        .order: HookOrder = HookOrder{}
-        .kind: HookEntryKind = .native
-        .native_fn: opt HookRawFn R = null
-        .user_ctx: opt ptr R Opaque = null
-        .guest_id: U32 = 0
-        .export_name: ByteBuf = ByteBuf.empty
-    } with
-        deinit = fun self: ptr $Rs Self -> () with [
-            /mem/ReadWrite Rs
-            /mem/Alloc R
-        ].
-            self.export_name.deinit ()
-
-private ActiveChainFrame = fun R: Region -> Type.
-    SnapList = /mem/ArrayList R (HookSnap R)
-    newtype struct {
-        .token: U32 = 0
-        .point_id: HookPointId = HookPointId 0
-        .next_idx: USize = 0
-        .depth: U32 = 0
-        .base_fn: BaseRawFn R
-        .base_ctx: opt ptr R Opaque = null
-        .around: SnapList = SnapList.empty
-    } with
-        deinit = fun self: ptr $Rs Self -> () with [
-            /mem/ReadWrite Rs
-            /mem/ReadWrite R
-            /mem/Alloc R
-        ].
-            i = local USize 0
-            while i < self.around.len ().
-                p = self.around.getPtr i catch unreachable
-                p.deinit ()
-                i <- i + 1
-            self.around.deinit ()
-
-private sortHookSnaps = fun snaps: ptr $Rs slice (HookSnap $R) -> () with [/mem/ReadWrite Rs].
-    i = local USize 1
-    while i < snaps.len.
-        cur = snaps[i]
-        j = local i
-        while j > 0 and cur.order < snaps[j - 1].order.
-            snaps[j] <- snaps[j - 1]
-            j <- j - 1
-        snaps[j] <- cur
-        i <- i + 1
-
-private deinitSnapList = fun list: ptr $Rl (/mem/ArrayList $R (HookSnap R)) -> ()
-    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
-        i = local USize 0
-        while i < list.len ().
-            p = list.getPtr i catch unreachable
-            p.deinit ()
-            i <- i + 1
-        list.deinit ()
-
 ;;; Deterministic cross-boundary Hook Chain registry supporting `before`, re-entrant `around`,
 ;;; and `after` interceptors ordered by `(dep_rank, priority, reg_seq)` with owner-scoped cleanup.
 public HookRegistry = fun R: Region -> Type.
@@ -2096,24 +2124,30 @@ public HookRegistry = fun R: Region -> Type.
             /mem/Alloc R
         ].
             pi = local USize 0
+
             while pi < self.points.len ().
                 p = self.points.getPtr pi catch unreachable
                 p.deinit ()
                 pi <- pi + 1
+
             self.points.deinit ()
 
             ei = local USize 0
+
             while ei < self.entries.len ().
                 p = self.entries.getPtr ei catch unreachable
                 p.deinit ()
                 ei <- ei + 1
+
             self.entries.deinit ()
 
             ci = local USize 0
+
             while ci < self.active_chains.len ().
                 p = self.active_chains.getPtr ci catch unreachable
                 p.deinit ()
                 ci <- ci + 1
+
             self.active_chains.deinit ()
 
         ;;; Define (or look up an existing) named hook point with raw byte payload sizes `in_size` and `out_size`.
@@ -2130,29 +2164,39 @@ public HookRegistry = fun R: Region -> Type.
             /ctrl/Err
         ].
             i = local USize 0
+
             while i < self.points.len ().
                 p = self.points.getPtr i catch unreachable
+
                 when /str/eql (p.name.slice ()) name. return p.id
+
                 i <- i + 1
+
             pid = HookPointId (/instr/castWrap U32 (self.points.len ()))
             nb = local dupBytes R name
             unwind defer nb.deinit ()
+
             self.points.append (HookPointMeta R){
                 .id = pid
                 .name = nb
                 .in_size = in_size
                 .out_size = out_size
             }
+
             pid
 
         ;;; Look up a defined hook point ID by name, or `null`.
         findPoint = fun self: ptr $Rs Self, name: str $Rn -> opt HookPointId
             with [/mem/Read Rs, /mem/Read Rn, /mem/Read R].
                 i = local USize 0
+
                 while i < self.points.len ().
                     p = self.points.getPtr i catch unreachable
+
                     when /str/eql (p.name.slice ()) name. return p.id
+
                     i <- i + 1
+
                 null
 
         ;;; Register a raw native hook callback on `point_id` with explicit `(dep_rank, priority)` ordering.
@@ -2171,6 +2215,7 @@ public HookRegistry = fun R: Region -> Type.
             self.next_reg_seq <- seq + 1
             h = HookHandle self.next_handle
             self.next_handle <- self.next_handle + 1
+
             self.entries.append (HookEntry R){
                 .handle = h
                 .point_id = point_id
@@ -2182,6 +2227,7 @@ public HookRegistry = fun R: Region -> Type.
                 .user_ctx = user_ctx
                 .drop_fn = drop_fn
             }
+
             h
 
         ;;; Register a guest-implemented hook (dispatched via `GuestHookDispatch R`) on `point_id`.
@@ -2207,6 +2253,7 @@ public HookRegistry = fun R: Region -> Type.
             self.next_handle <- self.next_handle + 1
             eb = local dupBytes R export_name
             unwind defer eb.deinit ()
+
             self.entries.append (HookEntry R){
                 .handle = h
                 .point_id = point_id
@@ -2217,22 +2264,30 @@ public HookRegistry = fun R: Region -> Type.
                 .guest_id = guest_id
                 .export_name = eb
             }
+
             h
 
         ;;; Unregister a single hook by `handle`, returning `true` if found and removed.
         unregister = fun self: ptr $Rs Self, handle: HookHandle -> Bool
             with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
                 i = local USize 0
+
                 while i < self.entries.len ().
                     ep = self.entries.getPtr i catch unreachable
+
                     when ep.handle == handle.
                         ep.deinit ()
                         last = self.entries.len () - 1
+
                         when i < last.
                             self.entries[i] <- self.entries[last]
+
                         _ = self.entries.pop ()
+
                         return true
+
                     i <- i + 1
+
                 false
 
         ;;; Remove every hook registered under `owner_id`, returning the number of hooks detached.
@@ -2240,17 +2295,22 @@ public HookRegistry = fun R: Region -> Type.
             with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
                 removed = local USize 0
                 i = local USize 0
+
                 while i < self.entries.len ().
                     ep = self.entries.getPtr i catch unreachable
+
                     if ep.owner_id == owner_id.
                         ep.deinit ()
                         last = self.entries.len () - 1
+
                         when i < last.
                             self.entries[i] <- self.entries[last]
+
                         _ = self.entries.pop ()
                         removed <- removed + 1
                     else
                         i <- i + 1
+
                 removed
 
         ;;; Return the number of hooks currently registered for `owner_id`.
@@ -2258,10 +2318,14 @@ public HookRegistry = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read R].
                 cnt = local USize 0
                 i = local USize 0
+
                 while i < self.entries.len ().
                     ep = self.entries.getPtr i catch unreachable
+
                     when ep.owner_id == owner_id. cnt <- cnt + 1
+
                     i <- i + 1
+
                 cnt
 
         ;;; Return the number of hooks currently registered on `point_id`.
@@ -2269,55 +2333,15 @@ public HookRegistry = fun R: Region -> Type.
             with [/mem/Read Rs, /mem/Read R].
                 cnt = local USize 0
                 i = local USize 0
+
                 while i < self.entries.len ().
                     ep = self.entries.getPtr i catch unreachable
+
                     when ep.point_id == point_id. cnt <- cnt + 1
+
                     i <- i + 1
+
                 cnt
-
-        private collectPhaseSnaps = fun
-            self: ptr $Rs Self
-            point_id: HookPointId
-            phase: HookPhase
-        -> /mem/ArrayList R (HookSnap R) with [
-            /mem/Read Rs
-            /mem/ReadWrite R
-            /mem/Alloc R
-            /ctrl/Err
-        ].
-            out = local (/mem/ArrayList R (HookSnap R)).empty
-            unwind defer deinitSnapList @out
-            i = local USize 0
-            while i < self.entries.len ().
-                ep = self.entries.getPtr i catch unreachable
-                when ep.point_id == point_id, ep.phase == phase.
-                    eb = local dupBytes R (ep.export_name.slice ())
-                    unwind defer eb.deinit ()
-                    out.append (HookSnap R){
-                        .order = ep.order
-                        .kind = ep.kind
-                        .native_fn = ep.native_fn
-                        .user_ctx = ep.user_ctx
-                        .guest_id = ep.guest_id
-                        .export_name = eb
-                    }
-                i <- i + 1
-            sortHookSnaps (out.slice ())
-            out
-
-        private popChainToken = fun self: ptr $Rs Self, token: U32 -> ()
-            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
-                i = local self.active_chains.len ()
-                while i > 0.
-                    i <- i - 1
-                    fp = self.active_chains.getPtr i catch unreachable
-                    when fp.token == token.
-                        fp.deinit ()
-                        last = self.active_chains.len () - 1
-                        when i < last.
-                            self.active_chains[i] <- self.active_chains[last]
-                        _ = self.active_chains.pop ()
-                        return
 
         ;;; Advance the active `around` chain identified by `chain_token` (invoking the next
         ;;; `around` interceptor or the base handler at the end of the chain).
@@ -2336,12 +2360,16 @@ public HookRegistry = fun R: Region -> Type.
         ].
             frame_idx = local (opt USize) null
             fi = local self.active_chains.len ()
+
             while fi > 0.
                 fi <- fi - 1
                 fp = self.active_chains.getPtr fi catch unreachable
+
                 when fp.token == chain_token.
                     frame_idx <- fi
+
                     break
+
             idx = frame_idx orelse /ctrl/fail 'InvalidHookToken "unknown or inactive HookNext chain token"
 
             fp = self.active_chains.getPtr idx catch unreachable
@@ -2349,9 +2377,11 @@ public HookRegistry = fun R: Region -> Type.
 
             cur_around = fp.next_idx
             n_around = fp.around.len ()
+
             when cur_around >= n_around.
                 bfn = fp.base_fn
                 bctx = fp.base_ctx
+
                 return bfn bctx in_bytes out_buf
 
             ;; Copy entry fields before stepping so re-entrant pushes onto `active_chains` cannot invalidate pointers
@@ -2365,20 +2395,25 @@ public HookRegistry = fun R: Region -> Type.
 
             fp.next_idx <- cur_around + 1
             fp.depth <- fp.depth + 1
+
             defer do
                 ;; Re-lookup frame by token in case nested invocations reallocated `active_chains`
                 ri = local self.active_chains.len ()
                 while ri > 0.
                     ri <- ri - 1
                     rfp = self.active_chains.getPtr ri catch unreachable
+
                     when rfp.token == chain_token.
                         rfp.next_idx <- cur_around
                         rfp.depth <- rfp.depth - 1
+
                         break
 
             empty_b = /mem/emptySlice R U8
+
             if ekind == .native.
                 nfn = nfn_opt orelse /ctrl/fail 'InvalidHook "native hook entry missing callback"
+
                 do
                     nfn uctx chain_token in_bytes empty_b out_buf
                 where
@@ -2420,17 +2455,22 @@ public HookRegistry = fun R: Region -> Type.
         ].
             befores = local self.collectPhaseSnaps point_id .before
             defer deinitSnapList @befores
+
             arounds = local self.collectPhaseSnaps point_id .around
             around_moved = local false
             defer unless around_moved. deinitSnapList @arounds
+
             afters = local self.collectPhaseSnaps point_id .after
             defer deinitSnapList @afters
 
             cur_in = local dupBytes R in_bytes
             defer cur_in.deinit ()
+
             next_in = local (/mem/ArrayList R U8).empty
             defer next_in.deinit ()
+
             zi = local USize 0
+
             while zi < in_bytes.len.
                 next_in.append 0
                 zi <- zi + 1
@@ -2439,30 +2479,38 @@ public HookRegistry = fun R: Region -> Type.
 
             ;; Run `before` interceptors in forward `(dep_rank, priority, reg_seq)` order
             bi = local USize 0
+
             while bi < befores.len ().
                 sp = befores.getPtr bi catch unreachable
+
                 written = if sp.kind == .native.
                     nfn = sp.native_fn orelse /ctrl/fail 'InvalidHook "native before hook missing callback"
+
                     do
                         nfn sp.user_ctx 0 (cur_in.slice ()) empty_b (next_in.slice ())
                     where
                         HookNext.next _ _ _ => /ctrl/fail 'InvalidHook "HookNext.next is only valid inside 'around' hooks"
                 else
                     (GuestHookDispatch R).callGuest sp.guest_id (sp.export_name.slice ()) .before 0 (cur_in.slice ()) empty_b (next_in.slice ())
+
                 when USize written <= next_in.len ().
                     cur_in.clear ()
                     cur_in.appendSlice (next_in.slice ())[0 ..< USize written]
+
                 bi <- bi + 1
 
             ;; Run nested `around` chain wrapping `base_fn`
             cur_out = local (/mem/ArrayList R U8).empty
             defer cur_out.deinit ()
+
             zo = local USize 0
+
             while zo < out_buf.len.
                 cur_out.append 0
                 zo <- zo + 1
 
             token = self.next_token
+
             self.next_token <- if token == 0xFFFFFFFF. 1 else token + 1
 
             self.active_chains.append (ActiveChainFrame R){
@@ -2474,6 +2522,7 @@ public HookRegistry = fun R: Region -> Type.
                 .base_ctx = base_ctx
                 .around = arounds
             }
+
             around_moved <- true
             defer self.popChainToken token
 
@@ -2482,32 +2531,43 @@ public HookRegistry = fun R: Region -> Type.
             ;; Run `after` interceptors in forward `(dep_rank, priority, reg_seq)` order
             next_out = local (/mem/ArrayList R U8).empty
             defer next_out.deinit ()
+
             zo2 = local USize 0
+
             while zo2 < out_buf.len.
                 next_out.append 0
                 zo2 <- zo2 + 1
 
             ai = local USize 0
+
             while ai < afters.len ().
                 sp = afters.getPtr ai catch unreachable
                 cur_out_sl = (cur_out.slice ())[0 ..< (if USize out_len < cur_out.len (). USize out_len else cur_out.len ())]
+
                 written = if sp.kind == .native.
                     nfn = sp.native_fn orelse /ctrl/fail 'InvalidHook "native after hook missing callback"
+
                     do
                         nfn sp.user_ctx 0 (cur_in.slice ()) cur_out_sl (next_out.slice ())
                     where
                         HookNext.next _ _ _ => /ctrl/fail 'InvalidHook "HookNext.next is only valid inside 'around' hooks"
                 else
                     (GuestHookDispatch R).callGuest sp.guest_id (sp.export_name.slice ()) .after 0 (cur_in.slice ()) cur_out_sl (next_out.slice ())
+
                 out_len <- written
+
                 copy_o = if USize written < cur_out.len (). USize written else cur_out.len ()
+
                 when copy_o > 0.
                     /mem/copy (cur_out.slice ())[0 ..< copy_o] (next_out.slice ())[0 ..< copy_o]
+
                 ai <- ai + 1
 
             final_n = if USize out_len < out_buf.len. USize out_len else out_buf.len
+
             when final_n > 0.
                 /mem/copy out_buf[0 ..< final_n] (cur_out.slice ())[0 ..< final_n]
+
             out_len
 
         ;;; Execute the raw Hook Chain for native-only hooks (fails if a `.guest` hook is encountered).
@@ -2531,91 +2591,60 @@ public HookRegistry = fun R: Region -> Type.
             where
                 (GuestHookDispatch R).callGuest _ _ _ _ _ _ _ => /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
 
-private readPortable = fun T: Type, bytes: str $Rb -> T with [/mem/Read Rb, /ctrl/Err].
-    sz : USize = /refl/sizeOf T
-    when sz == 0.
-        v = T undefined
-        return v
-    /ctrl/assert 'HookPayloadSize (bytes.len >= sz). "hook input/output byte buffer shorter than expected type size"
-    val_box = local T undefined
-    dst = /unsafe/eraseAction. rawByteSlice @val_box sz
-    /mem/copy dst bytes[0 ..< sz]
-    val_box
-
-private writePortable = fun T: Type, value: T, out_buf: str $Ro -> U32 with [
-    /mem/ReadWrite Ro
-    /ctrl/Err
-].
-    sz : USize = /refl/sizeOf T
-    when sz == 0. return 0
-    /ctrl/assert 'HookPayloadSize (out_buf.len >= sz). "hook output byte buffer shorter than expected type size"
-    val_box = local value
-    src = /unsafe/eraseAction. rawByteSlice @val_box sz
-    /mem/copy out_buf[0 ..< sz] src
-    /instr/castWrap U32 sz
-
-private BeforeBox = fun In: Type -> Type.
-    struct {
-        .f: ptr 'Constant (fun In -> In with [/ctrl/Err])
-    }
-
-private BeforeCtxBox = fun R: Region, Ctx: Type, In: Type -> Type.
-    struct {
-        .ctx: ptr R Ctx
-        .f: ptr 'Constant (fun ptr R Ctx, In -> In with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err])
-    }
-
-private AroundBox = fun In: Type, Out: Type -> Type.
-    struct {
-        .f: ptr 'Constant (fun U32, In -> Out with [HookNext, /ctrl/Err])
-    }
-
-private AroundCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
-    struct {
-        .ctx: ptr R Ctx
-        .f: ptr 'Constant (fun ptr R Ctx, U32, In -> Out with [
-            /mem/ReadWrite R
-            /mem/Alloc R
-            HookNext
-            /ctrl/Err
-        ])
-    }
-
-private AfterBox = fun In: Type, Out: Type -> Type.
-    struct {
-        .f: ptr 'Constant (fun In, Out -> Out with [/ctrl/Err])
-    }
-
-private AfterCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
-    struct {
-        .ctx: ptr R Ctx
-        .f: ptr 'Constant (fun ptr R Ctx, In, Out -> Out with [
+        private collectPhaseSnaps = fun
+            self: ptr $Rs Self
+            point_id: HookPointId
+            phase: HookPhase
+        -> /mem/ArrayList R (HookSnap R) with [
+            /mem/Read Rs
             /mem/ReadWrite R
             /mem/Alloc R
             /ctrl/Err
-        ])
-    }
+        ].
+            out = local (/mem/ArrayList R (HookSnap R)).empty
+            unwind defer deinitSnapList @out
 
-private BaseBox = fun In: Type, Out: Type -> Type.
-    struct {
-        .f: ptr 'Constant (fun In -> Out with [/ctrl/Err])
-    }
+            i = local USize 0
 
-private BaseCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
-    struct {
-        .ctx: ptr R Ctx
-        .f: ptr 'Constant (fun ptr R Ctx, In -> Out with [
-            /mem/ReadWrite R
-            /mem/Alloc R
-            /ctrl/Err
-        ])
-    }
+            while i < self.entries.len ().
+                ep = self.entries.getPtr i catch unreachable
 
-private dropBox = fun R: Region, T: Type -> HookDropFn R.
-    ;; tess-lint: allow(unused_effect)
-    fun p: ptr R Opaque -> () with [/mem/ReadWrite R, /mem/Alloc R].
-        typed : ptr R T = /unsafe/eraseAction. /refl/bitCast (ptr R T) p
-        /mem/destroy typed
+                when ep.point_id == point_id, ep.phase == phase.
+                    eb = local dupBytes R (ep.export_name.slice ())
+                    unwind defer eb.deinit ()
+
+                    out.append (HookSnap R){
+                        .order = ep.order
+                        .kind = ep.kind
+                        .native_fn = ep.native_fn
+                        .user_ctx = ep.user_ctx
+                        .guest_id = ep.guest_id
+                        .export_name = eb
+                    }
+
+                i <- i + 1
+
+            sortHookSnaps (out.slice ())
+            out
+
+        private popChainToken = fun self: ptr $Rs Self, token: U32 -> ()
+            with [/mem/ReadWrite Rs, /mem/ReadWrite R, /mem/Alloc R].
+                i = local self.active_chains.len ()
+
+                while i > 0.
+                    i <- i - 1
+                    fp = self.active_chains.getPtr i catch unreachable
+
+                    when fp.token == token.
+                        fp.deinit ()
+                        last = self.active_chains.len () - 1
+
+                        when i < last.
+                            self.active_chains[i] <- self.active_chains[last]
+
+                        _ = self.active_chains.pop ()
+
+                        return
 
 ;;; Typed handle for a named Hook Chain point with portable input type `In` and output type `Out`.
 public HookPoint = fun In: Type, Out: Type -> Type.
@@ -2641,11 +2670,13 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (BeforeBox In)
             box.* <- (BeforeBox In){ .f = f }
+
             thunk : HookRawFn R = fun ctx, _tok, in_b, _ex, out_b.
                 bp : ptr R (BeforeBox In) = /unsafe/eraseAction. /refl/bitCast (ptr R (BeforeBox In)) (ctx orelse unreachable)
                 inp = readPortable In in_b
                 res = bp.f inp
                 writePortable In res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .before dep_rank priority thunk raw_ctx (dropBox R (BeforeBox In))
 
@@ -2665,11 +2696,13 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (BeforeCtxBox R Ctx In)
             box.* <- (BeforeCtxBox R Ctx In){ .ctx = ctx, .f = f }
+
             thunk : HookRawFn R = fun raw_c, _tok, in_b, _ex, out_b.
                 bp : ptr R (BeforeCtxBox R Ctx In) = /unsafe/eraseAction. /refl/bitCast (ptr R (BeforeCtxBox R Ctx In)) (raw_c orelse unreachable)
                 inp = readPortable In in_b
                 res = bp.f bp.ctx inp
                 writePortable In res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .before dep_rank priority thunk raw_ctx (dropBox R (BeforeCtxBox R Ctx In))
 
@@ -2684,11 +2717,13 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (AroundBox In Out)
             box.* <- (AroundBox In Out){ .f = f }
+
             thunk : HookRawFn R = fun ctx, tok, in_b, _ex, out_b.
                 bp : ptr R (AroundBox In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (AroundBox In Out)) (ctx orelse unreachable)
                 inp = readPortable In in_b
                 res = bp.f tok inp
                 writePortable Out res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .around dep_rank priority thunk raw_ctx (dropBox R (AroundBox In Out))
 
@@ -2709,11 +2744,13 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (AroundCtxBox R Ctx In Out)
             box.* <- (AroundCtxBox R Ctx In Out){ .ctx = ctx, .f = f }
+
             thunk : HookRawFn R = fun raw_c, tok, in_b, _ex, out_b.
                 bp : ptr R (AroundCtxBox R Ctx In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (AroundCtxBox R Ctx In Out)) (raw_c orelse unreachable)
                 inp = readPortable In in_b
                 res = bp.f bp.ctx tok inp
                 writePortable Out res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .around dep_rank priority thunk raw_ctx (dropBox R (AroundCtxBox R Ctx In Out))
 
@@ -2728,12 +2765,14 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (AfterBox In Out)
             box.* <- (AfterBox In Out){ .f = f }
+
             thunk : HookRawFn R = fun ctx, _tok, in_b, ex_b, out_b.
                 bp : ptr R (AfterBox In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (AfterBox In Out)) (ctx orelse unreachable)
                 inp = readPortable In in_b
                 cur = readPortable Out ex_b
                 res = bp.f inp cur
                 writePortable Out res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .after dep_rank priority thunk raw_ctx (dropBox R (AfterBox In Out))
 
@@ -2753,12 +2792,14 @@ public HookPoint = fun In: Type, Out: Type -> Type.
         -> HookHandle with [/mem/ReadWrite Rr, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
             box = /mem/create R (AfterCtxBox R Ctx In Out)
             box.* <- (AfterCtxBox R Ctx In Out){ .ctx = ctx, .f = f }
+
             thunk : HookRawFn R = fun raw_c, _tok, in_b, ex_b, out_b.
                 bp : ptr R (AfterCtxBox R Ctx In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (AfterCtxBox R Ctx In Out)) (raw_c orelse unreachable)
                 inp = readPortable In in_b
                 cur = readPortable Out ex_b
                 res = bp.f bp.ctx inp cur
                 writePortable Out res out_b
+
             raw_ctx : opt ptr R Opaque = box
             reg.registerNative self.id owner_id .after dep_rank priority thunk raw_ctx (dropBox R (AfterCtxBox R Ctx In Out))
 
@@ -2804,12 +2845,15 @@ public HookPoint = fun In: Type, Out: Type -> Type.
 
             bbox = /mem/create R (BaseBox In Out)
             defer /mem/destroy bbox
+
             bbox.* <- (BaseBox In Out){ .f = base_fn }
+
             bthunk : BaseRawFn R = fun raw_c, ib, ob.
                 bp : ptr R (BaseBox In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (BaseBox In Out)) (raw_c orelse unreachable)
                 inp = readPortable In ib
                 res = bp.f inp
                 writePortable Out res ob
+
             raw_ctx : opt ptr R Opaque = bbox
             _ = reg.invokeRawWithDispatch self.id bthunk raw_ctx in_sl out_sl
             out_box
@@ -2842,12 +2886,15 @@ public HookPoint = fun In: Type, Out: Type -> Type.
 
             bbox = /mem/create R (BaseCtxBox R Ctx In Out)
             defer /mem/destroy bbox
+
             bbox.* <- (BaseCtxBox R Ctx In Out){ .ctx = ctx, .f = base_fn }
+
             bthunk : BaseRawFn R = fun raw_c, ib, ob.
                 bp : ptr R (BaseCtxBox R Ctx In Out) = /unsafe/eraseAction. /refl/bitCast (ptr R (BaseCtxBox R Ctx In Out)) (raw_c orelse unreachable)
                 inp = readPortable In ib
                 res = bp.f bp.ctx inp
                 writePortable Out res ob
+
             raw_ctx : opt ptr R Opaque = bbox
             _ = reg.invokeRawWithDispatch self.id bthunk raw_ctx in_sl out_sl
             out_box
@@ -2880,3 +2927,350 @@ public HookPoint = fun In: Type, Out: Type -> Type.
                 self.invokeCtxWithDispatch reg ctx base_fn input
             where
                 (GuestHookDispatch R).callGuest _ _ _ _ _ _ _ => /ctrl/fail 'NoGuestDispatcher "guest hook encountered without an active GuestHookDispatch handler"
+
+private wasm_magic : array _ U8 = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+private max_hook_nesting_depth : U32 = 64
+
+private readUleb32Slice = fun
+    bytes: str $Rb
+    pos: ptr $Rp USize
+    limit: USize
+-> opt U32 with [/mem/Read Rb, /mem/ReadWrite Rp].
+    val_out = local U32 0
+    shift = local U32 0
+    count = local U32 0
+
+    while count < 5.
+        cur = pos.*
+
+        when cur >= limit. return null
+
+        b = bytes[cur]
+        pos.* <- cur + 1
+
+        when count == 4 and b band 0xF0 != 0. return null
+
+        val_out <- val_out bor (U32 (b band 0x7F) bshl shift)
+
+        when b band 0x80 == 0. return val_out
+
+        shift <- shift + 7
+        count <- count + 1
+
+    null
+
+private readU32Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U32 with [
+    /mem/Read Rw
+    /mem/ReadWrite Rp
+].
+    p = pos.*
+
+    when p + 4 > bytes.len. return null
+
+    v = /bits/readLeU32 bytes p
+    pos.* <- p + 4
+    v
+
+private readU64Le = fun bytes: str $Rw, pos: ptr $Rp USize -> opt U64 with [
+    /mem/Read Rw
+    /mem/ReadWrite Rp
+].
+    p = pos.*
+
+    when p + 8 > bytes.len. return null
+
+    v = /bits/readLeU64 bytes p
+    pos.* <- p + 8
+    v
+
+private dupBytes = fun
+    R: Region
+    src: str $Rs
+-> /mem/ArrayList R U8 with [/mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    (/mem/ArrayList R U8).fromSlice src
+
+private parseHexU64Prefixed = fun s: str $Rs -> U64 with [/mem/Read Rs, /ctrl/Err].
+    do
+        /str/parseHexU64Prefixed s
+    where
+        /ctrl/Reject => fun _ -> U64. /ctrl/fail 'AbiManifestInvalid "invalid hexadecimal U64 in ABI manifest"
+
+private requireStr = fun
+    doc: ptr $Rd (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    msg: str 'Constant
+-> str R with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
+    doc.requireStr obj key msg
+
+private requireU32 = fun
+    doc: ptr $Rd (/json/Document $R)
+    obj: /json/NodeId
+    key: str 'Constant
+    msg: str 'Constant
+-> U32 with [/mem/Read Rd, /mem/Read R, /ctrl/Err].
+    doc.requireU32 obj key msg
+
+private parseValTypeArray = fun
+    R: Region
+    doc: ptr $Rd (/json/Document $Rj)
+    arr: /json/NodeId
+-> /mem/ArrayList R ValType with [
+    /mem/Read Rd
+    /mem/Read Rj
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+].
+    out = local (/mem/ArrayList R ValType).empty
+    unwind defer out.deinit ()
+
+    n = doc.arrayLen arr
+    i = local USize 0
+
+    while i < n.
+        el = doc.arrayGet arr i
+        out.append (parseValType (doc.asStr el))
+        i <- i + 1
+
+    out
+
+private valTypeSlicesEql = fun a: ptr $Ra slice ValType, b: ptr $Rb slice ValType -> Bool
+    with [/mem/Read Ra, /mem/Read Rb].
+        when a.len != b.len. return false
+
+        i = local USize 0
+
+        while i < a.len.
+            when a[i] != b[i]. return false
+
+            i <- i + 1
+
+        true
+
+private formatModSym = fun
+    R: Region
+    mod_name: str $Rm
+    sym_name: str $Rs
+-> /mem/ArrayList R U8 with [/mem/Read Rm, /mem/Read Rs, /mem/ReadWrite R, /mem/Alloc R, /ctrl/Err].
+    out = local (/mem/ArrayList R U8).empty
+    unwind defer out.deinit ()
+
+    out.appendSlice mod_name
+    out.append (U8 '/')
+    out.appendSlice sym_name
+    out
+
+private rawByteSlice = fun p: ptr $R $T, len: USize -> str R with [/unsafe/Transmute].
+    buf : ptr R buffer U8 = /refl/bitCast (ptr R buffer U8) p
+    buf[0 ..< len]
+
+private HookPointMeta = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+
+    newtype struct {
+        .id: HookPointId = HookPointId 0
+        .name: ByteBuf = ByteBuf.empty
+        .in_size: U32 = 0
+        .out_size: U32 = 0
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.name.deinit ()
+
+private HookEntryKind = enum [/attr/backing U8] {
+    .native = 0
+    .guest = 1
+}
+
+private HookEntry = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+
+    newtype struct {
+        .handle: HookHandle = HookHandle 0
+        .point_id: HookPointId = HookPointId 0
+        .owner_id: U32 = 0
+        .phase: HookPhase = .before
+        .order: HookOrder = HookOrder{}
+        .kind: HookEntryKind = .native
+        .native_fn: opt HookRawFn R = null
+        .user_ctx: opt ptr R Opaque = null
+        .drop_fn: opt HookDropFn R = null
+        .guest_id: U32 = 0
+        .export_name: ByteBuf = ByteBuf.empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            when self.drop_fn is val df, self.user_ctx is val ctx.
+                df ctx
+                self.user_ctx <- null
+                self.drop_fn <- null
+
+            self.export_name.deinit ()
+
+private HookSnap = fun R: Region -> Type.
+    ByteBuf = /mem/ArrayList R U8
+
+    newtype struct {
+        .order: HookOrder = HookOrder{}
+        .kind: HookEntryKind = .native
+        .native_fn: opt HookRawFn R = null
+        .user_ctx: opt ptr R Opaque = null
+        .guest_id: U32 = 0
+        .export_name: ByteBuf = ByteBuf.empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/Alloc R
+        ].
+            self.export_name.deinit ()
+
+private ActiveChainFrame = fun R: Region -> Type.
+    SnapList = /mem/ArrayList R (HookSnap R)
+
+    newtype struct {
+        .token: U32 = 0
+        .point_id: HookPointId = HookPointId 0
+        .next_idx: USize = 0
+        .depth: U32 = 0
+        .base_fn: BaseRawFn R
+        .base_ctx: opt ptr R Opaque = null
+        .around: SnapList = SnapList.empty
+    } with
+        deinit = fun self: ptr $Rs Self -> () with [
+            /mem/ReadWrite Rs
+            /mem/ReadWrite R
+            /mem/Alloc R
+        ].
+            i = local USize 0
+
+            while i < self.around.len ().
+                p = self.around.getPtr i catch unreachable
+                p.deinit ()
+                i <- i + 1
+
+            self.around.deinit ()
+
+private sortHookSnaps = fun snaps: ptr $Rs slice (HookSnap $R) -> () with [/mem/ReadWrite Rs].
+    i = local USize 1
+
+    while i < snaps.len.
+        cur = snaps[i]
+        j = local i
+
+        while j > 0 and cur.order < snaps[j - 1].order.
+            snaps[j] <- snaps[j - 1]
+            j <- j - 1
+
+        snaps[j] <- cur
+        i <- i + 1
+
+private deinitSnapList = fun list: ptr $Rl (/mem/ArrayList $R (HookSnap R)) -> ()
+    with [/mem/ReadWrite Rl, /mem/ReadWrite R, /mem/Alloc R].
+        i = local USize 0
+
+        while i < list.len ().
+            p = list.getPtr i catch unreachable
+            p.deinit ()
+            i <- i + 1
+
+        list.deinit ()
+
+private readPortable = fun T: Type, bytes: str $Rb -> T with [/mem/Read Rb, /ctrl/Err].
+    sz : USize = /refl/sizeOf T
+
+    when sz == 0.
+        v = T undefined
+
+        return v
+
+    /ctrl/assert 'HookPayloadSize (bytes.len >= sz). "hook input/output byte buffer shorter than expected type size"
+    val_box = local T undefined
+    dst = /unsafe/eraseAction. rawByteSlice @val_box sz
+    /mem/copy dst bytes[0 ..< sz]
+    val_box
+
+private writePortable = fun T: Type, value: T, out_buf: str $Ro -> U32 with [
+    /mem/ReadWrite Ro
+    /ctrl/Err
+].
+    sz : USize = /refl/sizeOf T
+
+    when sz == 0. return 0
+
+    /ctrl/assert 'HookPayloadSize (out_buf.len >= sz). "hook output byte buffer shorter than expected type size"
+    val_box = local value
+    src = /unsafe/eraseAction. rawByteSlice @val_box sz
+    /mem/copy out_buf[0 ..< sz] src
+    /instr/castWrap U32 sz
+
+private BeforeBox = fun In: Type -> Type.
+    struct {
+        .f: ptr 'Constant (fun In -> In with [/ctrl/Err])
+    }
+
+private BeforeCtxBox = fun R: Region, Ctx: Type, In: Type -> Type.
+    struct {
+        .ctx: ptr R Ctx
+        .f: ptr 'Constant (fun ptr R Ctx, In -> In with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err])
+    }
+
+private AroundBox = fun In: Type, Out: Type -> Type.
+    struct {
+        .f: ptr 'Constant (fun U32, In -> Out with [HookNext, /ctrl/Err])
+    }
+
+private AroundCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
+    struct {
+        .ctx: ptr R Ctx
+
+        .f: ptr 'Constant (fun ptr R Ctx, U32, In -> Out with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            HookNext
+            /ctrl/Err
+        ])
+    }
+
+private AfterBox = fun In: Type, Out: Type -> Type.
+    struct {
+        .f: ptr 'Constant (fun In, Out -> Out with [/ctrl/Err])
+    }
+
+private AfterCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
+    struct {
+        .ctx: ptr R Ctx
+
+        .f: ptr 'Constant (fun ptr R Ctx, In, Out -> Out with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ])
+    }
+
+private BaseBox = fun In: Type, Out: Type -> Type.
+    struct {
+        .f: ptr 'Constant (fun In -> Out with [/ctrl/Err])
+    }
+
+private BaseCtxBox = fun R: Region, Ctx: Type, In: Type, Out: Type -> Type.
+    struct {
+        .ctx: ptr R Ctx
+
+        .f: ptr 'Constant (fun ptr R Ctx, In -> Out with [
+            /mem/ReadWrite R
+            /mem/Alloc R
+            /ctrl/Err
+        ])
+    }
+
+private dropBox = fun R: Region, T: Type -> HookDropFn R.
+    ;; tess-lint: allow(unused_effect)
+    fun p: ptr R Opaque -> () with [/mem/ReadWrite R, /mem/Alloc R].
+        typed : ptr R T = /unsafe/eraseAction. /refl/bitCast (ptr R T) p
+        /mem/destroy typed

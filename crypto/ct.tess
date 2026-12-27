@@ -31,11 +31,14 @@ public ctMaskFromBitU64 = fun bit: U64 -> U64.
 ;;; Constant-time byte-slice equality (returns `false` immediately only when lengths differ).
 public ctEq = fun a: str $Ra, b: str $Rb -> Bool with [/mem/Read Ra, /mem/Read Rb].
     when a.len != b.len. return false
+
     acc = local U32 0
     i = local USize 0
+
     while i < a.len.
         acc <- acc bor U32 (a[i] bxor b[i])
         i <- i + 1
+
     acc == 0
 
 ;;; Conditionally swap `a[0 ..< len]` and `b[0 ..< len]` when `swap_bit == 1` (branch-free).
@@ -47,6 +50,7 @@ public ctSwapBytes = fun
     n = /math/min a.len b.len
     mask : U8 = /instr/subWrap U8 0 (swap_bit band 1)
     i = local USize 0
+
     while i < n.
         t = mask band (a[i] bxor b[i])
         a[i] <- a[i] bxor t
@@ -57,12 +61,15 @@ public ctSwapBytes = fun
 public secureZero = fun buf: str $R -> () with [/mem/Write R].
     if /comptime/targetArch == .wasm32.
         i = local USize 0
+
         while i < buf.len.
             buf[i] <- 0
             i <- i + 1
     else
         i = local USize 0
+
         while i < buf.len.
             /instr/atomicStore U8 (@buf[i]) 0 0
             i <- i + 1
+
         /instr/atomicFence 4

@@ -2,6 +2,7 @@
 
 ;;; 64-bit FNV-1a offset basis (`0xcbf29ce484222325`).
 public fnv_offset : U64 = 14695981039346656037
+
 ;;; 64-bit FNV-1a prime (`0x100000001b3`).
 public fnv_prime : U64 = 1099511628211
 
@@ -28,22 +29,12 @@ public fnvMixU64 = fun h: U64, v: U64 -> U64.
 public fnv1aBytes = fun bytes: str $R -> U64 with [/mem/Read R].
     h = local fnv_offset
     i = local USize 0
+
     while i < bytes.len.
         h <- fnvMixByte h bytes[i]
         i <- i + 1
-    h
 
-private fnv1aConstStep = fun bytes: str 'Constant, i: USize, h: U64 -> U64.
-    if i + 4 <= bytes.len.
-        h1 = fnvMixByte h bytes[i]
-        h2 = fnvMixByte h1 bytes[i + 1]
-        h3 = fnvMixByte h2 bytes[i + 2]
-        h4 = fnvMixByte h3 bytes[i + 3]
-        fnv1aConstStep bytes (i + 4) h4
-    else if i < bytes.len.
-        fnv1aConstStep bytes (i + 1) (fnvMixByte h bytes[i])
-    else
-        h
+    h
 
 ;;; Pure compile-time and runtime 64-bit FNV-1a hash over a `'Constant` byte slice.
 public fnv1aConst = fun bytes: str 'Constant -> U64.
@@ -58,6 +49,7 @@ public uidFromLoc = fun loc: /comptime/SourceLoc -> U64.
     h3 = fnvMixU32 h2 loc.line
     h4 = fnvMixU32 h3 loc.column
     h5 = fnvMixU32 h4 loc.byte_offset
+
     if h5 == 0. U64 1 else h5
 
 ;;; Generate a unique deterministic non-zero 64-bit call-site UID using implicit `/comptime/SourceLoc`.
@@ -68,11 +60,13 @@ public uid = fun infer loc: /comptime/SourceLoc -> U64.
 ;;; Generate a deterministic non-zero 64-bit call-site UID mixed with a dynamic 64-bit `salt` (e.g. loop index).
 public uidWith = fun infer loc: /comptime/SourceLoc, salt: U64 -> U64.
     h = mixU64 (uidFromLoc loc) salt
+
     if h == 0. U64 1 else h
 
 ;;; Generate a deterministic non-zero 64-bit call-site UID mixed with a UTF-8 `label`.
 public uidLabel = fun infer loc: /comptime/SourceLoc, label: str $R -> U64 with [/mem/Read R].
     h = mixU64 (uidFromLoc loc) (fnv1aBytes label)
+
     if h == 0. U64 1 else h
 
 ;;; Compute the 64-bit FNV-1a hash over the raw bytes of a value `v` (suitable for scalars and padding-free structs).
@@ -83,14 +77,6 @@ public fnv1aValue = fun v: $T -> U64.
             p: ptr 'H buffer U8 = /refl/bitCast @loc
             p[0 ..< /refl/sizeOf T]
         fnv1aBytes sl
-
-private strBytesEql = fun a: str $R, b: str R -> Bool with [/mem/Read R].
-    when a.len != b.len. return false
-    i = local USize 0
-    while i < a.len.
-        when a[i] != b[i]. return false
-        i <- i + 1
-    true
 
 ;;; Hashing and key-equality interface required by `/mem/HashMap`.
 ;;; Default instances are provided for built-in integers (`U8`–`U64`, `I8`–`I64`, `USize`, `ISize`),
@@ -137,11 +123,15 @@ with
         deriveStruct = fun S: Type -> Hash S.
             instance Hash S with [...(/refl/mapRow (/refl/fields S) (fun f. Hash f.ty))].
                 Effects = /refl/mapRow (/refl/fields S) (fun f. (Hash f.ty).Effects)
+
                 hash = fun self.
                     h = local fnv_offset
+
                     erase while f in /refl/fields S.
                         h <- mixU64 h ((Hash f.ty).hash (/refl/field self f))
+
                     h
+
                 eql = fun a, b.
                     erase while f in /refl/fields S.
                         unless (Hash f.ty).eql (/refl/field a f) (/refl/field b f). break false
@@ -151,12 +141,14 @@ with
         deriveUnion = fun U: Type -> Hash U.
             instance Hash U with [...(/refl/mapRow (/refl/variants U) (fun v. Hash v.ty))].
                 Effects = /refl/mapRow (/refl/variants U) (fun v. (Hash v.ty).Effects)
+
                 hash = fun self.
                     erase while v in /refl/variants U.
                         when /refl/asVariant self v is val pv.
                             break (mixU64 (mixU64 fnv_offset (/instr/castWrap U64 v.discriminant)) ((Hash v.ty).hash pv))
                     else
                         fnv_offset
+
                 eql = fun a, b.
                     erase while v in /refl/variants U.
                         when /refl/asVariant a v is val va.
@@ -176,8 +168,10 @@ with
         deriveWrap = fun W: Type -> Hash W.
             instance Hash W with [Hash (/refl/underlying W)].
                 Effects = (Hash (/refl/underlying W)).Effects
+
                 hash = fun self.
                     (Hash (/refl/underlying W)).hash (/refl/convert (/refl/underlying W) self)
+
                 eql = fun a, b.
                     (Hash (/refl/underlying W)).eql (/refl/convert (/refl/underlying W) a) (/refl/convert (/refl/underlying W) b)
 
@@ -185,12 +179,14 @@ with
             .struct _ => deriveStruct T
             .union ui => if ui.is_tagged. deriveUnion T else undefined
             .enum _ => deriveEnum T
+
             .newtype ni => match /refl/typeInfo ni.underlying.
                 .struct _ => deriveStruct T
                 .union ui => if ui.is_tagged. deriveUnion T else undefined
                 .enum _ => deriveEnum T
                 .int _ | .bool _ | .unit _ | .ptr _ | .newtype _ => deriveWrap T
                 _ => undefined
+
             _ => undefined
 
 ;;; Alias for `/hash/Hash.derive`.
@@ -198,8 +194,196 @@ public deriveHash = Hash.derive
 
 ;;; 32-byte raw FIPS 180-4 SHA-256 digest (`array 32 U8`).
 public Sha256Digest = array 32 U8
+
 ;;; 64-byte lowercase hexadecimal SHA-256 digest string (`array 64 U8`).
 public Sha256Hex = array 64 U8
+
+;;; Streaming FIPS 180-4 SHA-256 cryptographic hasher.
+public Sha256 = newtype struct {
+    ;;; Internal 256-bit digest state words (`H0`..`H7`).
+    .state: array 8 U32 = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    ]
+
+    ;;; Pending 64-byte message block buffer.
+    .buf: array 64 U8 = [U8 0] ** 64
+    ;;; Number of buffered bytes currently stored in `.buf`.
+    .buf_len: USize = 0
+    ;;; Total message length in bytes fed to the hasher.
+    .total_bytes: U64 = 0
+} with
+    ;;; Create a new SHA-256 hasher initialized to the FIPS 180-4 IV.
+    init = fun -> Self. {}
+
+    ;;; Absorb a single byte `b` into the SHA-256 state.
+    updateByte = fun self: ptr $R Self, b: U8 -> () with [/mem/ReadWrite R].
+        self.buf[self.buf_len] <- b
+        self.buf_len <- self.buf_len + 1
+        self.total_bytes <- self.total_bytes + 1
+
+        when self.buf_len == 64.
+            shaCompressBlock @self.state self.buf[0 ..< 64]
+            self.buf_len <- 0
+
+    ;;; Absorb all bytes from `data` into the SHA-256 state.
+    update = fun self: ptr $R Self, data: str $Rd -> ()
+        with [/mem/ReadWrite R, /mem/Read Rd].
+            when data.len == 0. return
+
+            self.total_bytes <- self.total_bytes + U64 data.len
+            pos = local USize 0
+
+            ;; Complete a partially filled block first if one is pending.
+            when self.buf_len > 0.
+                need = 64 - self.buf_len
+
+                take = if data.len < need. data.len else need
+
+                ci = local USize 0
+
+                while ci < take.
+                    self.buf[self.buf_len + ci] <- data[ci]
+                    ci <- ci + 1
+
+                self.buf_len <- self.buf_len + take
+                pos <- take
+
+                when self.buf_len == 64.
+                    shaCompressBlock @self.state self.buf[0 ..< 64]
+                    self.buf_len <- 0
+
+            ;; Compress full 64-byte blocks directly from `data` without staging through `self.buf`.
+            while data.len - pos >= 64.
+                shaCompressBlock @self.state data[pos ..< pos + 64]
+                pos <- pos + 64
+
+            rem = data.len - pos
+
+            when rem > 0.
+                ri = local USize 0
+
+                while ri < rem.
+                    self.buf[ri] <- data[pos + ri]
+                    ri <- ri + 1
+
+                self.buf_len <- rem
+
+    ;;; Absorb a 32-bit unsigned integer in little-endian byte order.
+    updateU32Le = fun self: ptr $R Self, v: U32 -> () with [/mem/ReadWrite R].
+        self.updateByte (/instr/castWrap U8 (v band 0xff))
+        self.updateByte (/instr/castWrap U8 ((v bshr 8) band 0xff))
+        self.updateByte (/instr/castWrap U8 ((v bshr 16) band 0xff))
+        self.updateByte (/instr/castWrap U8 ((v bshr 24) band 0xff))
+
+    ;;; Absorb a length-prefixed byte slice field (`u32le(len) || data`) to prevent boundary collisions.
+    updateField = fun self: ptr $R Self, data: str $Rd -> ()
+        with [/mem/ReadWrite R, /mem/Read Rd].
+            self.updateU32Le (/instr/castWrap U32 data.len)
+            self.update data
+
+    ;;; Absorb an optional length-prefixed byte slice field (tagged with `1` for present or `0` for `null`).
+    updateOptField = fun self: ptr $R Self, opt_data: opt str $Rd -> ()
+        with [/mem/ReadWrite R, /mem/Read Rd].
+            match opt_data.
+                val d => do
+                    self.updateByte 1
+                    self.updateField d
+
+                null => self.updateByte 0
+
+    ;;; Finalize padding and return the raw 32-byte SHA-256 digest.
+    final = fun self: ptr $R Self -> Sha256Digest with [/mem/ReadWrite R].
+        total_bits = self.total_bytes * 8
+        self.buf[self.buf_len] <- 0x80
+        self.buf_len <- self.buf_len + 1
+
+        when self.buf_len > 56.
+            while self.buf_len < 64.
+                self.buf[self.buf_len] <- 0
+                self.buf_len <- self.buf_len + 1
+
+            shaCompressBlock @self.state self.buf[0 ..< 64]
+            self.buf_len <- 0
+
+        while self.buf_len < 56.
+            self.buf[self.buf_len] <- 0
+            self.buf_len <- self.buf_len + 1
+
+        self.buf[56] <- /instr/castWrap U8 ((total_bits bshr 56) band 0xff)
+        self.buf[57] <- /instr/castWrap U8 ((total_bits bshr 48) band 0xff)
+        self.buf[58] <- /instr/castWrap U8 ((total_bits bshr 40) band 0xff)
+        self.buf[59] <- /instr/castWrap U8 ((total_bits bshr 32) band 0xff)
+        self.buf[60] <- /instr/castWrap U8 ((total_bits bshr 24) band 0xff)
+        self.buf[61] <- /instr/castWrap U8 ((total_bits bshr 16) band 0xff)
+        self.buf[62] <- /instr/castWrap U8 ((total_bits bshr 8) band 0xff)
+        self.buf[63] <- /instr/castWrap U8 (total_bits band 0xff)
+        shaCompressBlock @self.state self.buf[0 ..< 64]
+        self.buf_len <- 0
+
+        out = local Sha256Digest ([U8 0] ** 32)
+        i = local USize 0
+
+        while i < 8.
+            v = self.state[i]
+            base = i * 4
+            out[base] <- /instr/castWrap U8 ((v bshr 24) band 0xff)
+            out[base + 1] <- /instr/castWrap U8 ((v bshr 16) band 0xff)
+            out[base + 2] <- /instr/castWrap U8 ((v bshr 8) band 0xff)
+            out[base + 3] <- /instr/castWrap U8 (v band 0xff)
+            i <- i + 1
+
+        out
+
+    ;;; Finalize padding and return the 64-byte lowercase hexadecimal SHA-256 digest.
+    finalHex = fun self: ptr $R Self -> Sha256Hex with [/mem/ReadWrite R].
+        dig = self.final ()
+        hex = local Sha256Hex ([U8 0] ** 64)
+        i = local USize 0
+
+        while i < 32.
+            b = dig[i]
+            hex[i * 2] <- shaHexChar (b bshr 4)
+            hex[i * 2 + 1] <- shaHexChar (b band 0x0f)
+            i <- i + 1
+
+        hex
+
+;;; Compute the 64-byte lowercase hexadecimal SHA-256 digest of a byte slice.
+public sha256Hex = fun data: str $Rd -> Sha256Hex with [/mem/Read Rd].
+    h = local Sha256.init ()
+    h.update data
+    h.finalHex ()
+
+;;; Compute the 32-byte raw SHA-256 digest of a byte slice.
+public sha256Bytes = fun data: str $Rd -> Sha256Digest with [/mem/Read Rd].
+    h = local Sha256.init ()
+    h.update data
+    h.final ()
+
+private fnv1aConstStep = fun bytes: str 'Constant, i: USize, h: U64 -> U64.
+    if i + 4 <= bytes.len.
+        h1 = fnvMixByte h bytes[i]
+        h2 = fnvMixByte h1 bytes[i + 1]
+        h3 = fnvMixByte h2 bytes[i + 2]
+        h4 = fnvMixByte h3 bytes[i + 3]
+        fnv1aConstStep bytes (i + 4) h4
+    else if i < bytes.len.
+        fnv1aConstStep bytes (i + 1) (fnvMixByte h bytes[i])
+    else
+        h
+
+private strBytesEql = fun a: str $R, b: str R -> Bool with [/mem/Read R].
+    when a.len != b.len. return false
+
+    i = local USize 0
+
+    while i < a.len.
+        when a[i] != b[i]. return false
+
+        i <- i + 1
+
+    true
 
 private sha256_k : array _ U32 = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
@@ -225,8 +409,10 @@ private shaHexChar = fun nib: U8 -> U8.
 private shaCompressBlock = fun state: ptr $Rs array 8 U32, block: str $Rb -> ()
     with [/mem/ReadWrite Rs, /mem/Read Rb].
         when block.len < 64. return
+
         w = local (array 64 U32) ([U32 0] ** 64)
         i = local USize 0
+
         while i < 16.
             base = i * 4
             b0 = U32 block[base]
@@ -254,6 +440,7 @@ private shaCompressBlock = fun state: ptr $Rs array 8 U32, block: str $Rb -> ()
         h = local state[7]
 
         r = local USize 0
+
         while r < 64.
             s1 = (shaRotr32 e 6) bxor (shaRotr32 e 11) bxor (shaRotr32 e 25)
             ch = (e band f) bxor (bnot e band g)
@@ -280,146 +467,3 @@ private shaCompressBlock = fun state: ptr $Rs array 8 U32, block: str $Rb -> ()
         state[5] <- shaAddW state[5] f
         state[6] <- shaAddW state[6] g
         state[7] <- shaAddW state[7] h
-
-;;; Streaming FIPS 180-4 SHA-256 cryptographic hasher.
-public Sha256 = newtype struct {
-    ;;; Internal 256-bit digest state words (`H0`..`H7`).
-    .state: array 8 U32 = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
-    ]
-    ;;; Pending 64-byte message block buffer.
-    .buf: array 64 U8 = [U8 0] ** 64
-    ;;; Number of buffered bytes currently stored in `.buf`.
-    .buf_len: USize = 0
-    ;;; Total message length in bytes fed to the hasher.
-    .total_bytes: U64 = 0
-} with
-    ;;; Create a new SHA-256 hasher initialized to the FIPS 180-4 IV.
-    init = fun -> Self. {}
-
-    ;;; Absorb a single byte `b` into the SHA-256 state.
-    updateByte = fun self: ptr $R Self, b: U8 -> () with [/mem/ReadWrite R].
-        self.buf[self.buf_len] <- b
-        self.buf_len <- self.buf_len + 1
-        self.total_bytes <- self.total_bytes + 1
-        when self.buf_len == 64.
-            shaCompressBlock @self.state self.buf[0 ..< 64]
-            self.buf_len <- 0
-
-    ;;; Absorb all bytes from `data` into the SHA-256 state.
-    update = fun self: ptr $R Self, data: str $Rd -> ()
-        with [/mem/ReadWrite R, /mem/Read Rd].
-            when data.len == 0. return
-            self.total_bytes <- self.total_bytes + U64 data.len
-            pos = local USize 0
-
-            ;; Complete a partially filled block first if one is pending.
-            when self.buf_len > 0.
-                need = 64 - self.buf_len
-                take = if data.len < need. data.len else need
-                ci = local USize 0
-                while ci < take.
-                    self.buf[self.buf_len + ci] <- data[ci]
-                    ci <- ci + 1
-                self.buf_len <- self.buf_len + take
-                pos <- take
-                when self.buf_len == 64.
-                    shaCompressBlock @self.state self.buf[0 ..< 64]
-                    self.buf_len <- 0
-
-            ;; Compress full 64-byte blocks directly from `data` without staging through `self.buf`.
-            while data.len - pos >= 64.
-                shaCompressBlock @self.state data[pos ..< pos + 64]
-                pos <- pos + 64
-
-            rem = data.len - pos
-            when rem > 0.
-                ri = local USize 0
-                while ri < rem.
-                    self.buf[ri] <- data[pos + ri]
-                    ri <- ri + 1
-                self.buf_len <- rem
-
-    ;;; Absorb a 32-bit unsigned integer in little-endian byte order.
-    updateU32Le = fun self: ptr $R Self, v: U32 -> () with [/mem/ReadWrite R].
-        self.updateByte (/instr/castWrap U8 (v band 0xff))
-        self.updateByte (/instr/castWrap U8 ((v bshr 8) band 0xff))
-        self.updateByte (/instr/castWrap U8 ((v bshr 16) band 0xff))
-        self.updateByte (/instr/castWrap U8 ((v bshr 24) band 0xff))
-
-    ;;; Absorb a length-prefixed byte slice field (`u32le(len) || data`) to prevent boundary collisions.
-    updateField = fun self: ptr $R Self, data: str $Rd -> ()
-        with [/mem/ReadWrite R, /mem/Read Rd].
-            self.updateU32Le (/instr/castWrap U32 data.len)
-            self.update data
-
-    ;;; Absorb an optional length-prefixed byte slice field (tagged with `1` for present or `0` for `null`).
-    updateOptField = fun self: ptr $R Self, opt_data: opt str $Rd -> ()
-        with [/mem/ReadWrite R, /mem/Read Rd].
-            match opt_data.
-                val d => do
-                    self.updateByte 1
-                    self.updateField d
-                null => self.updateByte 0
-
-    ;;; Finalize padding and return the raw 32-byte SHA-256 digest.
-    final = fun self: ptr $R Self -> Sha256Digest with [/mem/ReadWrite R].
-        total_bits = self.total_bytes * 8
-        self.buf[self.buf_len] <- 0x80
-        self.buf_len <- self.buf_len + 1
-        when self.buf_len > 56.
-            while self.buf_len < 64.
-                self.buf[self.buf_len] <- 0
-                self.buf_len <- self.buf_len + 1
-            shaCompressBlock @self.state self.buf[0 ..< 64]
-            self.buf_len <- 0
-        while self.buf_len < 56.
-            self.buf[self.buf_len] <- 0
-            self.buf_len <- self.buf_len + 1
-        self.buf[56] <- /instr/castWrap U8 ((total_bits bshr 56) band 0xff)
-        self.buf[57] <- /instr/castWrap U8 ((total_bits bshr 48) band 0xff)
-        self.buf[58] <- /instr/castWrap U8 ((total_bits bshr 40) band 0xff)
-        self.buf[59] <- /instr/castWrap U8 ((total_bits bshr 32) band 0xff)
-        self.buf[60] <- /instr/castWrap U8 ((total_bits bshr 24) band 0xff)
-        self.buf[61] <- /instr/castWrap U8 ((total_bits bshr 16) band 0xff)
-        self.buf[62] <- /instr/castWrap U8 ((total_bits bshr 8) band 0xff)
-        self.buf[63] <- /instr/castWrap U8 (total_bits band 0xff)
-        shaCompressBlock @self.state self.buf[0 ..< 64]
-        self.buf_len <- 0
-
-        out = local Sha256Digest ([U8 0] ** 32)
-        i = local USize 0
-        while i < 8.
-            v = self.state[i]
-            base = i * 4
-            out[base] <- /instr/castWrap U8 ((v bshr 24) band 0xff)
-            out[base + 1] <- /instr/castWrap U8 ((v bshr 16) band 0xff)
-            out[base + 2] <- /instr/castWrap U8 ((v bshr 8) band 0xff)
-            out[base + 3] <- /instr/castWrap U8 (v band 0xff)
-            i <- i + 1
-        out
-
-    ;;; Finalize padding and return the 64-byte lowercase hexadecimal SHA-256 digest.
-    finalHex = fun self: ptr $R Self -> Sha256Hex with [/mem/ReadWrite R].
-        dig = self.final ()
-        hex = local Sha256Hex ([U8 0] ** 64)
-        i = local USize 0
-        while i < 32.
-            b = dig[i]
-            hex[i * 2] <- shaHexChar (b bshr 4)
-            hex[i * 2 + 1] <- shaHexChar (b band 0x0f)
-            i <- i + 1
-        hex
-
-;;; Compute the 64-byte lowercase hexadecimal SHA-256 digest of a byte slice.
-public sha256Hex = fun data: str $Rd -> Sha256Hex with [/mem/Read Rd].
-    h = local Sha256.init ()
-    h.update data
-    h.finalHex ()
-
-;;; Compute the 32-byte raw SHA-256 digest of a byte slice.
-public sha256Bytes = fun data: str $Rd -> Sha256Digest with [/mem/Read Rd].
-    h = local Sha256.init ()
-    h.update data
-    h.final ()

@@ -12,31 +12,6 @@
 ;;;         xs.len ()
 ;;; ```
 
-private host_vmem_map =
-    external "tess_rt"/"vmem_map"
-        fun size: USize -> opt ptr 'Shared buffer U8
-        with [/host/Interop]
-
-private host_vmem_unmap =
-    external "tess_rt"/"vmem_unmap"
-        fun base: ptr 'Shared buffer U8, size: USize -> ()
-        with [/host/Interop]
-
-private host_vmem_protect =
-    external "tess_rt"/"vmem_protect"
-        fun base: ptr 'Shared buffer U8, size: USize, flags: U32 -> I32
-        with [/host/Interop]
-
-private host_rt_alloc =
-    external "tess_rt"/"alloc"
-        fun size: USize -> opt ptr 'C Opaque
-        with [/host/Interop]
-
-private host_rt_free =
-    external "tess_rt"/"free"
-        fun p: opt ptr 'C Opaque -> ()
-        with [/host/Interop]
-
 ;;; Virtual memory page protection flags (`read`, `write`, `exec`) for `/mem/Map.protect`.
 public ProtectFlags = struct {
     ;;; Allow reading from the mapped pages.
@@ -67,8 +42,10 @@ public Map = newtype () with
         r_bit : U32 = if flags.read. 1 else 0
         w_bit : U32 = if flags.write. 2 else 0
         x_bit : U32 = if flags.exec. 4 else 0
+
         bits : U32 = (r_bit bor w_bit) bor x_bit
         raw: ptr 'Shared buffer U8 = /unsafe/eraseAction (/refl/bitCast (ptr 'Shared buffer U8) mem.ptr)
+
         when host_vmem_protect raw (mem.len * elemStride T) bits != 0.
             /ctrl/fail 'OutOfMemory "failed to protect virtual memory"
 
@@ -117,6 +94,7 @@ public copyFromBytes = fun dst: ptr $Rd $T, src: str $Rs -> ()
     with [/mem/Write Rd, /mem/Read Rs, /ctrl/Err, /unsafe/Transmute].
         sz = /refl/sizeOf T
         /ctrl/assert 'InvalidArgument (src.len >= sz). "source byte slice smaller than target type"
+
         when sz > 0.
             dst_b: ptr Rd buffer U8 = /refl/bitCast dst
             /mem/move dst_b[0 ..< sz] src[0 ..< sz]
@@ -136,6 +114,7 @@ public emptySlice = fun R: Region, erase T: Type -> ptr R slice T.
     ;; Force concrete runtime `USize` representation before `/refl/bitCast`.
     ;; tess-lint: allow(unnecessary_local)
     a = local USize (/refl/alignOf T)
+
     /unsafe/eraseAction do
         p: ptr R buffer T = /refl/bitCast a
         p[0 ..< 0]
@@ -144,18 +123,21 @@ public emptySlice = fun R: Region, erase T: Type -> ptr R slice T.
 public getChecked = fun s: ptr $R slice $T, index: USize -> T
     with [/mem/Read R, /ctrl/Reject].
         when index >= s.len. unwind ()
+
         s[index]
 
 ;;; Return a pointer to element `index` of `s`, unwinding `/ctrl/Reject` if `index >= s.len`.
 public getPtrChecked = fun s: ptr $R slice $T, index: USize -> ptr R T
     with [/ctrl/Reject].
         when index >= s.len. unwind ()
+
         @s[index]
 
 ;;; Return the sub-slice `s[lo ..< hi]`, unwinding `/ctrl/Reject` if `lo > hi` or `hi > s.len`.
 public sliceChecked = fun s: ptr $R slice $T, lo: USize, hi: USize -> ptr R slice T
     with [/ctrl/Reject].
         when lo > hi or hi > s.len. unwind ()
+
         s[lo ..< hi]
 
 ;;; Copy elements from `src` into `dst` (handling overlap); traps in `.safe` mode if `dst.len < src.len`.
@@ -172,6 +154,7 @@ public copyChecked = fun dst: ptr $R_dst slice $T, src: ptr $R_src slice T -> ()
 public fill = fun dst: ptr $R slice $T, value: T -> ()
     with [/mem/Write R].
         i = local USize 0
+
         while i < dst.len.
             dst[i] <- value
             i <- i + 1
@@ -180,19 +163,26 @@ public fill = fun dst: ptr $R slice $T, value: T -> ()
 public eql = fun a: ptr $R1 slice $T, b: ptr $R2 slice T -> Bool
     with [/mem/Read R1, /mem/Read R2].
         when a.len != b.len. return false
+
         i = local USize 0
+
         while i < a.len.
             when a[i] != b[i]. return false
+
             i <- i + 1
+
         true
 
 ;;; Index of the first element equal to `needle` in `haystack`, or `null` if absent.
 public indexOf = fun haystack: ptr $R slice $T, needle: T -> opt USize
     with [/mem/Read R].
         i = local USize 0
+
         while i < haystack.len.
             when haystack[i] == needle. return i
+
             i <- i + 1
+
         null
 
 ;;; Returns `true` if `haystack` begins with the elements of `prefix`.
@@ -233,6 +223,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
         ;;; Append `item` to the end, unwinding `/ctrl/Reject` if already at capacity `N`.
         append = fun self: ptr $R Self, item: T -> () with [/mem/ReadWrite R, /ctrl/Reject].
             when self.count >= N. unwind ()
+
             idx = self.count
             self.buffer[idx] <- item
             self.count <- idx + 1
@@ -248,6 +239,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
         ;;; Return the element at `index`, unwinding `/ctrl/Reject` if out of bounds.
         getChecked = fun self: ptr $R Self, index: U32 -> T with [/mem/Read R, /ctrl/Reject].
             when index >= self.count. unwind ()
+
             self.buffer[index]
 
         ;;; Return a pointer to the element at `index`, unwinding `/ctrl/Reject` if out of bounds.
@@ -256,6 +248,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
             /ctrl/Reject
         ].
             when index >= self.count. unwind ()
+
             @self.buffer[index]
 
         ;;; Return the element at `index`, unwinding `/ctrl/Reject` if out of bounds.
@@ -268,6 +261,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
             /ctrl/Reject
         ].
             when index >= self.count. unwind ()
+
             self.buffer[index] <- item
 
         ;;; Return a slice over the initialized elements `buffer[0 ..< count]`.
@@ -282,6 +276,7 @@ public BoundedArray = fun T: Type, N: Nat -> Type.
 ;;; Virtual-memory backed dynamic array mapped into region `R` with maximum capacity `N`.
 public VArray = fun R: Region, T: Type, N: Nat -> Type.
     initial_capacity = if N >= 1024. 1024 else N
+
     total_mapped_size = /mem/Alignment/page.alignFwd (elemStride T * N)
     display_name = "varray " ++ /refl/strify T ++ " x " ++ /refl/strify N
 
@@ -289,6 +284,7 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
         ;;; Lazily reserved virtual address range backing the array elements.
         .mapped_memory: opt ptr R [/attr/align .page] array total_mapped_size U8 =
             null
+
         ;;; Number of initialized elements currently stored.
         .count: U32 = 0
         ;;; Number of element slots currently backed by read/write committed pages.
@@ -335,7 +331,9 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
 
                 max_cap = /instr/castWrap U32 N
                 new_cap = local /math/max self.committed (/instr/castWrap U32 initial_capacity)
+
                 when new_cap > max_cap. new_cap <- max_cap
+
                 while new_cap < req_cap.
                     new_cap <- if new_cap > max_cap / 2. max_cap else new_cap * 2
 
@@ -381,6 +379,7 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
                 self.ensureCapacity (self.count + count)
                 old_count = self.count
                 self.count <- self.count + count
+
                 when index == old_count. return
 
                 do
@@ -404,11 +403,13 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
 
                 old_count = self.count
                 new_count = old_count - count
+
                 when new_count != index.
                     /mem/move
                         self.get (index ..< new_count)
                         self.get (index + count ..< old_count)
                         catch unreachable
+
                 self.count <- new_count
 
         ;;; Insert `value` at `index`, shifting trailing elements right.
@@ -445,9 +446,11 @@ public VArray = fun R: Region, T: Type, N: Nat -> Type.
                 (Selection R T S).Result
             with [/mem/Read R2, /ctrl/Reject].
                 mm = self.mapped_memory.?
+
                 sl: ptr R slice T = /unsafe/eraseAction do
                     base: ptr R buffer T = /refl/bitCast mm
                     base[0 ..< self.count]
+
                 sl[sub_expr]
 
         ;;; Return a slice over all currently stored elements, unwinding `/ctrl/Reject` if unmapped.
@@ -469,10 +472,13 @@ public Alloc = effect R: Region.
 public alloc = fun R: Region, erase T: Type, count: USize -> ptr R slice T
     with [Alloc R, /ctrl/Err].
         when count == 0. return emptySlice R T
+
         byte_len = (/instr/mulChecked USize count (elemStride T))
             catch /ctrl/fail 'OutOfMemory "allocation byte size overflow"
+
         raw = (Alloc R).allocRaw byte_len (USize (/refl/alignOf T))
             orelse /ctrl/fail 'OutOfMemory "allocation failed"
+
         /unsafe/eraseAction do
             p: ptr R buffer T = /refl/bitCast raw.ptr
             p[0 ..< count]
@@ -481,7 +487,9 @@ public alloc = fun R: Region, erase T: Type, count: USize -> ptr R slice T
 public allocZeroed = fun R: Region, erase T: Type, count: USize -> ptr R slice T
     with [/mem/Write R, Alloc R, /ctrl/Err].
         sl = alloc R T count
+
         when count > 0. fill (/unsafe/eraseAction (sliceAsBytes sl)) 0
+
         sl
 
 ;;; Allocate a single value of type `T` in region `R` via `/mem/Alloc R`.
@@ -489,6 +497,7 @@ public create = fun R: Region, erase T: Type -> ptr R T
     with [Alloc R, /ctrl/Err].
         raw = (Alloc R).allocRaw (/refl/sizeOf T) (USize (/refl/alignOf T))
             orelse /ctrl/fail 'OutOfMemory "allocation failed"
+
         /unsafe/eraseAction (/refl/bitCast (ptr R T) raw.ptr)
 
 ;;; Allocate a zero-initialized value of type `T` in region `R` via `/mem/Alloc R`.
@@ -514,20 +523,28 @@ public realloc = fun old: ptr $R slice $T, new_count: USize -> ptr R slice T
     with [/mem/ReadWrite R, Alloc R, /ctrl/Err].
         when new_count == 0.
             free old
+
             return emptySlice R T
+
         when old.len == 0. return alloc R T new_count
+
         new_bytes = (/instr/mulChecked USize new_count (elemStride T))
             catch /ctrl/fail 'OutOfMemory "reallocation byte size overflow"
+
         al = USize (/refl/alignOf T)
         old_bytes = /unsafe/eraseAction (sliceAsBytes old)
+
         when (Alloc R).resizeRaw old_bytes al new_bytes.
             return /unsafe/eraseAction do
                 p: ptr R buffer T = /refl/bitCast old.ptr
                 p[0 ..< new_count]
+
         fresh = alloc R T new_count
         copy_n = /math/min old.len new_count
+
         when copy_n > 0.
             /mem/move fresh[0 ..< copy_n] old[0 ..< copy_n]
+
         (Alloc R).freeRaw old_bytes al
         fresh
 
@@ -559,13 +576,19 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
         allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str RBuf
             with [/mem/ReadWrite R2].
                 al: USize = if alignment == 0. 1 else alignment
+
                 when al band (al - 1) != 0. return null
+
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 cur_addr = (/instr/addChecked USize base_addr self.offset) catch return null
+
                 when cur_addr > (/math/maxInt USize) - (al - 1). return null
+
                 aligned_addr = alignForward cur_addr al
                 start = aligned_addr - base_addr
+
                 when start > self.buffer.len or byte_len > self.buffer.len - start. return null
+
                 end = start + byte_len
                 self.offset <- end
                 self.buffer[start ..< end]
@@ -575,12 +598,17 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                 when buf_addr + buf.len == base_addr + self.offset.
                     end = (buf_addr - base_addr) + new_len
+
                     when end <= self.buffer.len.
                         self.offset <- end
+
                         return true
+
                     return false
+
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the buffer.
@@ -588,6 +616,7 @@ public FixedBufferAllocator = fun RBuf: Region -> Type.
             with [/mem/ReadWrite R2].
                 base_addr = /unsafe/eraseAction (/refl/bitCast USize self.buffer.ptr)
                 buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                 when buf_addr + buf.len == base_addr + self.offset.
                     self.offset <- buf_addr - base_addr
 
@@ -623,8 +652,10 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
         deinit = fun self: ptr $R2 Self -> ()
             with [.../mem/ReadWrite R2, /mem/EndRegion R].
                 defer self.* <- undefined
+
                 when self.mapped_memory is val xs.
                     /unsafe/eraseAction Map.unmap xs
+
                 /mem/EndRegion/end ()
 
         ;;; Return the current bump offset as a rollback checkpoint.
@@ -646,8 +677,10 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 when req_cap > total_mapped_size. return false
 
                 new_cap = local /math/max self.capacity init_cap
+
                 while new_cap < req_cap.
                     next = new_cap * 2
+
                     new_cap <- if next > total_mapped_size or next < new_cap. total_mapped_size else next
 
                 do
@@ -672,15 +705,20 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
         allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str R
             with [/mem/ReadWrite R2].
                 al: USize = if alignment == 0. 1 else alignment
+
                 start = alignForward self.count al
                 end = start + byte_len
+
                 when end < start. return null
                 unless self.ensureCapacity end. return null
+
                 self.count <- end
+
                 when self.mapped_memory is val m.
                     return /unsafe/eraseAction do
                         base: ptr R buffer U8 = /refl/bitCast m
                         base[start ..< end]
+
                 null
 
         ;;; Resize `buf` in place when it is the top allocation or when shrinking.
@@ -689,13 +727,18 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                     when buf_addr + buf.len == base_addr + self.count.
                         start = buf_addr - base_addr
                         end = start + new_len
+
                         when end < start. return false
                         unless self.ensureCapacity end. return false
+
                         self.count <- end
+
                         return true
+
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation at the top of the arena.
@@ -704,6 +747,7 @@ public VArena = fun R: Region, max_capacity: Nat, initial_capacity: Nat -> Type.
                 when self.mapped_memory is val m.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize m)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                     when buf_addr + buf.len == base_addr + self.count.
                         self.count <- buf_addr - base_addr
 
@@ -729,6 +773,7 @@ public ArenaAllocator = fun R: Region -> Type.
         ;;; Number of bytes currently bumped inside this slab.
         .used: USize = 0
     }
+
     hdr_size = alignForward (/refl/sizeOf SlabHeader) (USize (/refl/alignOf SlabHeader))
     hdr_align = USize (/refl/alignOf SlabHeader)
     min_slab_size : USize = 4096
@@ -744,13 +789,17 @@ public ArenaAllocator = fun R: Region -> Type.
         deinit = fun self: ptr $R2 Self -> ()
             with [/mem/ReadWrite R2, /mem/Read R, Alloc R].
                 cur = local self.head
+
                 while cur is val h.
                     next = h.next
+
                     slab_sl: str R = /unsafe/eraseAction do
                         slab_bytes: ptr R buffer U8 = /refl/bitCast h
                         slab_bytes[0 ..< h.total_size]
+
                     (Alloc R).freeRaw slab_sl hdr_align
                     cur <- next
+
                 self.head <- null
 
         ;;; Free all extra slabs and rewind the first slab for reuse.
@@ -758,13 +807,17 @@ public ArenaAllocator = fun R: Region -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, Alloc R].
                 when self.head is val first.
                     cur = local first.next
+
                     while cur is val h.
                         next = h.next
+
                         slab_sl: str R = /unsafe/eraseAction do
                             slab_bytes: ptr R buffer U8 = /refl/bitCast h
                             slab_bytes[0 ..< h.total_size]
+
                         (Alloc R).freeRaw slab_sl hdr_align
                         cur <- next
+
                     first.next <- null
                     first.used <- hdr_size
 
@@ -772,24 +825,32 @@ public ArenaAllocator = fun R: Region -> Type.
         allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str R
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R].
                 al: USize = if alignment == 0. 1 else alignment
+
                 when al band (al - 1) != 0. return null
+
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
                     cur_addr = (/instr/addChecked USize base_addr h.used) catch return null
+
                     when cur_addr <= (/math/maxInt USize) - (al - 1).
                         aligned = alignForward cur_addr al
                         start = aligned - base_addr
+
                         when start <= h.total_size and byte_len <= h.total_size - start.
                             end = start + byte_len
                             h.used <- end
+
                             return /unsafe/eraseAction do
                                 buf: ptr R buffer U8 = /refl/bitCast h
                                 buf[start ..< end]
 
                 n1 = (/instr/addChecked USize hdr_size byte_len) catch return null
                 needed = (/instr/addChecked USize n1 al) catch return null
+
                 when needed > (/math/maxInt USize) - 4095. return null
+
                 slab_size = /math/max min_slab_size (alignForward needed 4096)
+
                 when (Alloc R).allocRaw slab_size hdr_align is val raw.
                     new_h: ptr R SlabHeader = /unsafe/eraseAction (/refl/bitCast (ptr R SlabHeader) raw.ptr)
                     new_h.next <- self.head
@@ -800,9 +861,11 @@ public ArenaAllocator = fun R: Region -> Type.
                     end = start + byte_len
                     new_h.used <- end
                     self.head <- new_h
+
                     return /unsafe/eraseAction do
                         buf: ptr R buffer U8 = /refl/bitCast new_h
                         buf[start ..< end]
+
                 null
 
         ;;; Resize `buf` in place when it is at the end of the active slab or when shrinking.
@@ -811,12 +874,17 @@ public ArenaAllocator = fun R: Region -> Type.
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                     when buf_addr + buf.len == base_addr + h.used.
                         end = (buf_addr - base_addr) + new_len
+
                         when end <= h.total_size.
                             h.used <- end
+
                             return true
+
                         return false
+
                 new_len <= buf.len
 
         ;;; Reclaim `buf` if it is the most recent allocation in the active slab.
@@ -825,6 +893,7 @@ public ArenaAllocator = fun R: Region -> Type.
                 when self.head is val h.
                     base_addr = /unsafe/eraseAction (/refl/bitCast USize h)
                     buf_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                     when buf_addr + buf.len == base_addr + h.used.
                         h.used <- buf_addr - base_addr
 
@@ -835,54 +904,6 @@ public ArenaAllocator = fun R: Region -> Type.
                     (Alloc R).allocRaw n al => self.allocRaw n al
                     (Alloc R).resizeRaw b al n => self.resizeRaw b al n
                     (Alloc R).freeRaw b al => self.freeRaw b al
-
-private RawGrowResult = fun R: Region -> Type.
-    struct {
-        .data: opt ptr R buffer U8 = null
-        .cap: USize = 0
-    }
-
-private arrayListEnsureCapRaw = fun
-    R: Region
-    cur_data: opt ptr R buffer U8
-    cur_cap: USize
-    needed: USize
-    elem_size: USize
-    elem_align: USize
--> RawGrowResult R with [/mem/ReadWrite R, Alloc R, /ctrl/Err].
-    max_u = /math/maxInt USize
-    new_cap = local USize (if cur_cap == 0. 16 else if cur_cap > max_u / 2. needed else cur_cap * 2)
-    while new_cap < needed.
-        new_cap <- if new_cap > max_u / 2. needed else new_cap * 2
-    when elem_size == 0.
-        out_p: opt ptr R buffer U8 = if cur_data is val _. cur_data else do
-            a = elem_align
-            /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) a)
-        return (RawGrowResult R){ .data = out_p, .cap = new_cap }
-    new_bytes = (/instr/mulChecked USize new_cap elem_size) catch /ctrl/fail 'OutOfMemory "allocation size overflow"
-    if cur_data is val old_buf, cur_cap > 0.
-        old_bytes = cur_cap * elem_size
-        old_sl = /unsafe/eraseAction old_buf[0 ..< old_bytes]
-        when (Alloc R).resizeRaw old_sl elem_align new_bytes.
-            return (RawGrowResult R){ .data = old_buf, .cap = new_cap }
-        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
-        copy_n = if old_bytes < new_bytes. old_bytes else new_bytes
-        when copy_n > 0. /mem/move fresh[0 ..< copy_n] old_sl[0 ..< copy_n]
-        (Alloc R).freeRaw old_sl elem_align
-        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
-    else
-        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
-        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
-
-private arrayListFreeRaw = fun
-    R: Region
-    buf: ptr R buffer U8
-    cap: USize
-    elem_size: USize
-    elem_align: USize
--> () with [Alloc R].
-    when cap > 0 and elem_size > 0.
-        (Alloc R).freeRaw (/unsafe/eraseAction buf[0 ..< cap * elem_size]) elem_align
 
 ;;; Unmanaged heap-backed growable array in region `R` using ambient `/mem/Alloc R` for growth and teardown.
 public ArrayList = fun R: Region, T: Type -> Type.
@@ -902,8 +923,10 @@ public ArrayList = fun R: Region, T: Type -> Type.
             with [/mem/Read R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 out = local empty
                 unwind defer out.deinit ()
+
                 when items.len > 0.
                     out.appendSlice items
+
                 out
 
         ;;; Return a shallow copy of this list backed by a fresh allocation in region `R`.
@@ -937,7 +960,9 @@ public ArrayList = fun R: Region, T: Type -> Type.
                 when self.data is val buf.
                     when self.capacity > 0.
                         arrayListFreeRaw R (/unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) buf)) self.capacity (elemStride T) (USize (/refl/alignOf T))
+
                     self.data <- null
+
                 self.count <- 0
                 self.capacity <- 0
 
@@ -945,15 +970,20 @@ public ArrayList = fun R: Region, T: Type -> Type.
         \slice = fun self: ptr $R2 Self -> ptr R slice T
             with [/mem/Read R2].
                 when self.data is val buf. return /unsafe/eraseAction buf[0 ..< self.count]
+
                 emptySlice R T
 
         ;;; Grow the backing buffer if needed to hold at least `needed` elements.
         ensureCapacity = fun self: ptr $R2 Self, needed: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when needed <= self.capacity. return
+
                 cur_raw: opt ptr R buffer U8 = if self.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) b) else null
+
                 res = arrayListEnsureCapRaw R cur_raw self.capacity needed (elemStride T) (USize (/refl/alignOf T))
+
                 self.data <- if res.data is val b. /unsafe/eraseAction (/refl/bitCast (ptr R buffer T) b) else null
+
                 self.capacity <- res.cap
 
         ;;; Resize the list to `new_len` elements, filling any newly added slots with `fill_val`.
@@ -961,38 +991,49 @@ public ArrayList = fun R: Region, T: Type -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when new_len <= self.count.
                     self.count <- new_len
+
                     return
+
                 self.ensureCapacity new_len
                 buf = self.data orelse unreachable
                 sl = /unsafe/eraseAction buf[0 ..< new_len]
                 i = local self.count
+
                 while i < new_len.
                     sl[i] <- fill_val
                     i <- i + 1
+
                 self.count <- new_len
 
         ;;; Append `item` to the end of the list, growing capacity as needed.
         append = fun self: ptr $R2 Self, item: T -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 idx = self.count
+
                 when idx >= self.capacity.
                     /ctrl/branchHint .unlikely
                     needed = (/instr/addChecked USize idx 1) catch /ctrl/fail 'OutOfMemory "ArrayList length overflow"
                     self.ensureCapacity needed
+
                 buf = self.data orelse unreachable
+
                 /unsafe/eraseAction do
                     buf[idx] <- item
+
                 self.count <- idx + 1
 
         ;;; Append all elements of `items` to the end of the list.
         appendSlice = fun self: ptr $R2 Self, items: ptr $R3 slice T -> ()
             with [/mem/ReadWrite R2, /mem/Read R3, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when items.len == 0. return
+
                 start = self.count
+
                 when items.len > self.capacity - start.
                     /ctrl/branchHint .unlikely
                     needed = (/instr/addChecked USize start items.len) catch /ctrl/fail 'OutOfMemory "ArrayList length overflow"
                     self.ensureCapacity needed
+
                 end = start + items.len
                 buf = self.data orelse unreachable
                 /mem/move (/unsafe/eraseAction buf[start ..< end]) items
@@ -1002,6 +1043,7 @@ public ArrayList = fun R: Region, T: Type -> Type.
         pop = fun self: ptr $R2 Self -> opt T
             with [/mem/ReadWrite R2, /mem/Read R].
                 when self.count == 0. return null
+
                 next = self.count - 1
                 self.count <- next
                 buf = self.data orelse unreachable
@@ -1011,6 +1053,7 @@ public ArrayList = fun R: Region, T: Type -> Type.
         getChecked = fun self: ptr $R2 Self, index: USize -> T
             with [/mem/Read R2, /mem/Read R, /ctrl/Reject].
                 when index >= self.count. unwind ()
+
                 buf = self.data orelse unreachable
                 /unsafe/eraseAction buf[index]
 
@@ -1018,6 +1061,7 @@ public ArrayList = fun R: Region, T: Type -> Type.
         getPtrChecked = fun self: ptr $R2 Self, index: USize -> ptr R T
             with [/mem/Read R2, /ctrl/Reject].
                 when index >= self.count. unwind ()
+
                 buf = self.data orelse unreachable
                 /unsafe/eraseAction @buf[index]
 
@@ -1035,7 +1079,9 @@ public ArrayList = fun R: Region, T: Type -> Type.
         set = fun self: ptr $R2 Self, index: USize, item: T -> ()
             with [/mem/Read R2, /mem/Write R, /ctrl/Reject].
                 when index >= self.count. unwind ()
+
                 buf = self.data orelse unreachable
+
                 /unsafe/eraseAction do
                     buf[index] <- item
 
@@ -1043,11 +1089,14 @@ public ArrayList = fun R: Region, T: Type -> Type.
         swapRemove = fun self: ptr $R2 Self, index: USize -> T
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /ctrl/Reject].
                 when index >= self.count. unwind ()
+
                 buf = self.data orelse unreachable
                 sl = /unsafe/eraseAction buf[0 ..< self.count]
                 removed = sl[index]
                 last_idx = self.count - 1
+
                 when index != last_idx. sl[index] <- sl[last_idx]
+
                 self.count <- last_idx
                 removed
 
@@ -1071,6 +1120,7 @@ public SlotMap = fun R: Region, T: Type -> Type.
         .alive: Bool = false
         .value: T = undefined
     }
+
     SlotList = ArrayList R SlotT
     FreeList = ArrayList R U32
 
@@ -1102,14 +1152,18 @@ public SlotMap = fun R: Region, T: Type -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when self.freelist.pop () is val reused.
                     return reused
+
                 idx: U32 = /refl/convert (self.slots.len ())
+
                 when max_cap is val limit.
                     /ctrl/assert 'OutOfMemory (idx < limit). "SlotMap reached maximum capacity"
+
                 self.slots.append {
                     .generation = 0
                     .alive = false
                     .value = undefined
                 }
+
                 idx
 
         ;;; Return a previously reserved but uncommitted slot index back to the freelist.
@@ -1122,11 +1176,13 @@ public SlotMap = fun R: Region, T: Type -> Type.
             with [/mem/Read R2, /mem/ReadWrite R].
                 slot_ptr = @self.slots[idx]
                 gen = slot_ptr.generation
+
                 slot_ptr.* <- {
                     .generation = gen
                     .alive = true
                     .value = value
                 }
+
                 SlotHandle{
                     .storage_index = idx
                     .generation = gen
@@ -1158,11 +1214,13 @@ public SlotMap = fun R: Region, T: Type -> Type.
                 slot_ptr = @self.slots[idx]
                 /ctrl/assert 'UseAfterFree (slot_ptr.alive and slot_ptr.generation == gen). "stale or freed handle"
                 out = slot_ptr.value
+
                 slot_ptr.* <- {
                     .generation = slot_ptr.generation + 1
                     .alive = false
                     .value = undefined
                 }
+
                 self.freelist.append idx
                 out
 
@@ -1186,12 +1244,14 @@ public HashMapCustom = fun
         ;;; Stored value associated with `key`.
         .value: V = undefined
     }
+
     GetOrPutResult = struct {
         ;;; Whether `key` was already present in the map.
         .found_existing: Bool
         ;;; Pointer to the entry's value slot in region `R`.
         .value_ptr: ptr R V
     }
+
     state_empty : U8 = 0
     state_occupied : U8 = 1
     state_tombstone : U8 = 2
@@ -1223,9 +1283,11 @@ public HashMapCustom = fun
                 when self.entries is val es_buf.
                     es = /unsafe/eraseAction es_buf[0 ..< self.capacity]
                     i = local USize 0
+
                     while i < self.capacity.
                         es[i].state <- state_empty
                         i <- i + 1
+
                 self.count <- 0
                 self.used <- 0
 
@@ -1234,7 +1296,9 @@ public HashMapCustom = fun
             with [/mem/ReadWrite R2, Alloc R].
                 when self.entries is val es.
                     when self.capacity > 0. free (/unsafe/eraseAction es[0 ..< self.capacity])
+
                     self.entries <- null
+
                 self.capacity <- 0
                 self.count <- 0
                 self.used <- 0
@@ -1243,6 +1307,7 @@ public HashMapCustom = fun
         clearScratch = fun self: ptr $R2 Self -> ()
             with [/mem/ReadWrite R2, /mem/Write R, Alloc R].
                 when self.count == 0 and self.used == 0. return
+
                 if self.capacity > 2048.
                     self.deinit ()
                 else
@@ -1253,22 +1318,30 @@ public HashMapCustom = fun
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 new_sl = alloc R Entry new_cap
                 zi = local USize 0
+
                 while zi < new_cap.
                     new_sl[zi].state <- state_empty
                     zi <- zi + 1
+
                 mask = new_cap - 1
 
                 when self.entries is val old_es_buf.
                     old_es = /unsafe/eraseAction old_es_buf[0 ..< self.capacity]
                     i = local USize 0
+
                     while i < self.capacity.
                         e = old_es[i]
+
                         when e.state == state_occupied.
                             slot = local (/instr/castWrap USize e.hash) band mask
+
                             while new_sl[slot].state == state_occupied.
                                 slot <- (slot + 1) band mask
+
                             new_sl[slot] <- e
+
                         i <- i + 1
+
                     when self.capacity > 0. free old_es
 
                 self.entries <- new_sl.ptr
@@ -1279,42 +1352,56 @@ public HashMapCustom = fun
         getPtr = fun self: ptr $R2 Self, key: K -> opt ptr R V
             with [/mem/Read R2, /mem/Read R, ...KeyEff].
                 cap = self.capacity
+
                 when cap == 0 or self.count == 0. return null
+
                 es_buf = self.entries orelse unreachable
                 es = /unsafe/eraseAction es_buf[0 ..< cap]
                 h = hashKey key
                 mask = cap - 1
                 slot = local (/instr/castWrap USize h) band mask
                 probe = local USize 0
+
                 while probe < cap.
                     ep = @es[slot]
                     st = ep.state
+
                     when st == state_empty. return null
+
                     when st == state_occupied, ep.hash == h, eqlKey ep.key key.
                         return @ep.value
+
                     slot <- (slot + 1) band mask
                     probe <- probe + 1
+
                 null
 
         ;;; Return a copy of the value stored for `key`, or `null` if absent.
         get = fun self: ptr $R2 Self, key: K -> opt V
             with [/mem/Read R2, /mem/Read R, ...KeyEff].
                 cap = self.capacity
+
                 when cap == 0 or self.count == 0. return null
+
                 es_buf = self.entries orelse unreachable
                 es = /unsafe/eraseAction es_buf[0 ..< cap]
                 h = hashKey key
                 mask = cap - 1
                 slot = local (/instr/castWrap USize h) band mask
                 probe = local USize 0
+
                 while probe < cap.
                     ep = @es[slot]
                     st = ep.state
+
                     when st == state_empty. return null
+
                     when st == state_occupied, ep.hash == h, eqlKey ep.key key.
                         return ep.value
+
                     slot <- (slot + 1) band mask
                     probe <- probe + 1
+
                 null
 
         ;;; Return `true` if `key` is present in the map.
@@ -1328,6 +1415,7 @@ public HashMapCustom = fun
                 ;; Overflow-safe 70% load threshold (works on 32-bit USize) and rehash-in-place on tombstone churn
                 when self.capacity == 0 or self.used + 1 >= self.capacity - self.capacity / 4.
                     /ctrl/branchHint .unlikely
+
                     if self.capacity == 0.
                         self.rehash 16
                     else
@@ -1335,6 +1423,7 @@ public HashMapCustom = fun
                             self.capacity
                         else
                             (/instr/mulChecked USize self.capacity 2) catch /ctrl/fail 'OutOfMemory "HashMap capacity overflow"
+
                         self.rehash next_cap
 
                 cap = self.capacity
@@ -1345,9 +1434,11 @@ public HashMapCustom = fun
                 slot = local (/instr/castWrap USize h) band mask
                 first_tomb = local (opt USize) null
                 probe = local USize 0
+
                 while probe < cap.
                     ep = @es[slot]
                     st = ep.state
+
                     when st == state_empty.
                         cur_slot: USize = slot
                         target = first_tomb orelse cur_slot
@@ -1356,18 +1447,23 @@ public HashMapCustom = fun
                         tp.hash <- h
                         tp.key <- key
                         self.count <- self.count + 1
+
                         when first_tomb == null. self.used <- self.used + 1
+
                         return {
                             .found_existing = false
                             .value_ptr = @tp.value
                         }
+
                     when st == state_tombstone, first_tomb == null.
                         first_tomb <- slot
+
                     when st == state_occupied, ep.hash == h, eqlKey ep.key key.
                         return {
                             .found_existing = true
                             .value_ptr = @ep.value
                         }
+
                     slot <- (slot + 1) band mask
                     probe <- probe + 1
 
@@ -1378,6 +1474,7 @@ public HashMapCustom = fun
                 tp.hash <- h
                 tp.key <- key
                 self.count <- self.count + 1
+
                 {
                     .found_existing = false
                     .value_ptr = @tp.value
@@ -1393,21 +1490,28 @@ public HashMapCustom = fun
         remove = fun self: ptr $R2 Self, key: K -> opt V
             with [/mem/ReadWrite R2, /mem/ReadWrite R, ...KeyEff].
                 when self.capacity == 0. return null
+
                 es_buf = self.entries orelse unreachable
                 es = /unsafe/eraseAction es_buf[0 ..< self.capacity]
                 h = hashKey key
                 mask = self.capacity - 1
                 slot = local (/instr/castWrap USize h) band mask
                 probe = local USize 0
+
                 while probe < self.capacity.
                     e = es[slot]
+
                     when e.state == state_empty. return null
+
                     when e.state == state_occupied, e.hash == h, eqlKey e.key key.
                         es[slot].state <- state_tombstone
                         self.count <- self.count - 1
+
                         return e.value
+
                     slot <- (slot + 1) band mask
                     probe <- probe + 1
+
                 null
 
 ;;; Interface-constrained open-addressing hash map keyed by any `K` implementing `/hash/Hash`.
@@ -1420,10 +1524,12 @@ public sort = fun
     less: fun a: T, b: T -> Bool with [...$Eff]
 -> () with [/mem/ReadWrite R, ...Eff].
     n = items.len
+
     when n < 2. return
 
     siftDown = fun start_idx: USize, count: USize -> () with [/mem/ReadWrite R, ...Eff].
         root = local start_idx
+
         loop do
             child = root * 2 + 1
             when child >= count. break
@@ -1439,11 +1545,13 @@ public sort = fun
             root <- swap_idx
 
     start = local n / 2
+
     while start > 0.
         start <- start - 1
         siftDown start n
 
     end = local n - 1
+
     while end > 0.
         tmp = items[0]
         items[0] <- items[end]
@@ -1482,14 +1590,18 @@ public BitSet = fun R: Region -> Type.
         ensureBits = fun self: ptr $R2 Self, n_bits: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 when n_bits == 0. return
+
                 need_words = (n_bits + 63) / 64
+
                 while self.words.len () < need_words.
                     self.words.append (U64 0)
 
         ;;; Return `true` if bit `bit` is set.
         isSet = fun self: ptr $R2 Self, bit: USize -> Bool with [/mem/Read R2, /mem/Read R].
             wi = bit / 64
+
             when wi >= self.words.len (). return false
+
             shift = /instr/castWrap U64 (bit % 64)
             mask = /instr/shlWrap U64 1 shift
             self.words[wi] band mask != 0
@@ -1498,8 +1610,10 @@ public BitSet = fun R: Region -> Type.
         set = fun self: ptr $R2 Self, bit: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 wi = bit / 64
+
                 when wi >= self.words.len ().
                     self.ensureBits (bit + 1)
+
                 shift = /instr/castWrap U64 (bit % 64)
                 mask = /instr/shlWrap U64 1 shift
                 self.words[wi] <- self.words[wi] bor mask
@@ -1507,7 +1621,9 @@ public BitSet = fun R: Region -> Type.
         ;;; Clear bit `bit` to `0` if within current capacity.
         unset = fun self: ptr $R2 Self, bit: USize -> () with [/mem/Read R2, /mem/ReadWrite R].
             wi = bit / 64
+
             when wi >= self.words.len (). return
+
             shift = /instr/castWrap U64 (bit % 64)
             mask = /instr/shlWrap U64 1 shift
             self.words[wi] <- self.words[wi] band bnot mask
@@ -1516,8 +1632,10 @@ public BitSet = fun R: Region -> Type.
         toggle = fun self: ptr $R2 Self, bit: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 wi = bit / 64
+
                 when wi >= self.words.len ().
                     self.ensureBits (bit + 1)
+
                 shift = /instr/castWrap U64 (bit % 64)
                 mask = /instr/shlWrap U64 1 shift
                 self.words[wi] <- self.words[wi] bxor mask
@@ -1527,18 +1645,23 @@ public BitSet = fun R: Region -> Type.
             total = local USize 0
             sl = self.words.slice ()
             i = local USize 0
+
             while i < sl.len.
                 total <- total + (/instr/castWrap USize (/instr/popcnt U64 sl[i]))
                 i <- i + 1
+
             total
 
         ;;; Update this bitset in place to the bitwise union with `other`.
         unionWith = fun self: ptr $R2 Self, other: ptr $R3 Self -> ()
             with [/mem/ReadWrite R2, /mem/Read R3, /mem/ReadWrite R, Alloc R, /ctrl/Err].
                 other_len = other.words.len ()
+
                 when other_len > self.words.len ().
                     self.ensureBits (other_len * 64)
+
                 i = local USize 0
+
                 while i < other_len.
                     self.words[i] <- self.words[i] bor other.words[i]
                     i <- i + 1
@@ -1549,11 +1672,13 @@ public BitSet = fun R: Region -> Type.
                 self_len = self.words.len ()
                 other_len = other.words.len ()
                 i = local USize 0
+
                 while i < self_len.
                     if i < other_len.
                         self.words[i] <- self.words[i] band other.words[i]
                     else
                         self.words[i] <- 0
+
                     i <- i + 1
 
 ;;; Interned string handle produced by `StringInterner R`.
@@ -1599,8 +1724,10 @@ public StringInterner = fun R: Region -> Type.
         deinit = fun self: ptr $R2 Self -> () with [/mem/ReadWrite R2, Alloc R].
             self.bytes.deinit ()
             self.spans.deinit ()
+
             when self.buckets is val bs.
                 free bs
+
             self.buckets <- null
             self.bucket_cap <- 0
 
@@ -1624,15 +1751,20 @@ public StringInterner = fun R: Region -> Type.
                 mask = new_cap - 1
                 n = self.spans.len ()
                 i = local USize 0
+
                 while i < n.
                     sp = self.spans[i]
                     slot = local (/instr/castWrap USize sp.hash) band mask
+
                     while new_bs[slot] != 0.
                         slot <- (slot + 1) band mask
+
                     new_bs[slot] <- /instr/castWrap U32 (i + 1)
                     i <- i + 1
+
                 when self.buckets is val old_bs.
                     free old_bs
+
                 self.buckets <- new_bs
                 self.bucket_cap <- new_cap
 
@@ -1640,23 +1772,31 @@ public StringInterner = fun R: Region -> Type.
         lookup = fun self: ptr $R2 Self, s: str $RS -> opt InternId
             with [/mem/Read R2, /mem/Read R, /mem/Read RS].
                 when self.bucket_cap == 0. return null
+
                 bs = self.buckets orelse unreachable
                 h = /hash/fnv1aBytes s
                 mask = self.bucket_cap - 1
                 slot = local (/instr/castWrap USize h) band mask
                 probe = local USize 0
+
                 while probe < self.bucket_cap.
                     entry = bs[slot]
+
                     when entry == 0. return null
+
                     id_idx = /instr/castWrap USize (entry - 1)
                     sp = self.spans[id_idx]
+
                     when sp.hash == h, /instr/castWrap USize sp.len == s.len.
                         start = /instr/castWrap USize sp.start
                         existing = (self.bytes.slice ())[start ..< start + s.len]
+
                         when eql existing s.
                             return InternId (entry - 1)
+
                     slot <- (slot + 1) band mask
                     probe <- probe + 1
+
                 null
 
         ;;; Return the existing `InternId` for `s`, or copy and intern `s` into the arena.
@@ -1664,6 +1804,7 @@ public StringInterner = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R, /mem/Read RS, Alloc R, /ctrl/Err].
                 when self.lookup s is val existing.
                     return existing
+
                 if self.bucket_cap == 0.
                     self.rehash 32
                 else when self.spans.len () + 1 >= self.bucket_cap - self.bucket_cap / 4.
@@ -1672,22 +1813,27 @@ public StringInterner = fun R: Region -> Type.
 
                 /ctrl/assert 'OutOfMemory (U64 (self.bytes.len ()) <= U64 0xFFFF_FFFF and U64 s.len <= U64 0xFFFF_FFFF and U64 (self.spans.len ()) < U64 0xFFFF_FFFF).
                     "StringInterner exceeded U32 index capacity"
+
                 h = /hash/fnv1aBytes s
                 start_u32 = /instr/castWrap U32 (self.bytes.len ())
                 len_u32 = /instr/castWrap U32 s.len
                 self.bytes.appendSlice s
                 self.bytes.append 0
                 new_idx = self.spans.len ()
+
                 self.spans.append {
                     .start = start_u32
                     .len = len_u32
                     .hash = h
                 }
+
                 bs = self.buckets orelse unreachable
                 mask = self.bucket_cap - 1
                 slot = local (/instr/castWrap USize h) band mask
+
                 while bs[slot] != 0.
                     slot <- (slot + 1) band mask
+
                 bs[slot] <- /instr/castWrap U32 (new_idx + 1)
                 InternId (/instr/castWrap U32 new_idx)
 
@@ -1757,15 +1903,19 @@ public FreeListAllocator = fun R: Region -> Type.
                 b = binIndex sz
                 prev_b = readWord (blk + word)
                 next_b = readWord (blk + word * 2)
+
                 if prev_b != 0.
                     writeWord (prev_b + word * 2) next_b
                 else
                     self.bins[b] <- next_b
+
                     when next_b == 0.
                         bit = U32 1 bshl (/instr/castWrap U32 b)
                         self.bin_bitmap <- self.bin_bitmap band bnot bit
+
                 when next_b != 0.
                     writeWord (next_b + word) prev_b
+
                 writeWord (blk + word) 0
                 writeWord (blk + word * 2) 0
 
@@ -1776,8 +1926,10 @@ public FreeListAllocator = fun R: Region -> Type.
                 head = self.bins[b]
                 writeWord (blk + word) 0
                 writeWord (blk + word * 2) head
+
                 when head != 0.
                     writeWord (head + word) blk
+
                 self.bins[b] <- blk
                 bit = U32 1 bshl (/instr/castWrap U32 b)
                 self.bin_bitmap <- self.bin_bitmap bor bit
@@ -1810,6 +1962,7 @@ public FreeListAllocator = fun R: Region -> Type.
 
                 next_blk = blk + sz
                 next_hdr = readWord next_blk
+
                 when next_hdr band flag_used == 0.
                     next_sz = next_hdr band size_mask
                     self.unlinkFree next_blk next_sz
@@ -1827,14 +1980,18 @@ public FreeListAllocator = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 s = alignForward start_addr 16
                 e = alignBackward end_addr 16
+
                 when e < s + min_block + 16. return false
+
                 self.heap_start <- s
                 self.heap_end <- e
                 self.bin_bitmap <- 0
                 i = local USize 0
+
                 while i < num_bins.
                     self.bins[i] <- 0
                     i <- i + 1
+
                 epi = e - 16
                 ;; epilogue sentinel marked used; prev_used cleared by writeFreeBlock
                 writeWord epi flag_used
@@ -1851,7 +2008,9 @@ public FreeListAllocator = fun R: Region -> Type.
         extendRegion = fun self: ptr $R2 Self, new_end_addr: USize -> Bool
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 e = alignBackward new_end_addr 16
+
                 when self.heap_end == 0 or e < self.heap_end + min_block. return false
+
                 old_epi = self.heap_end - 16
                 old_epi_hdr = readWord old_epi
                 prev_used = old_epi_hdr band flag_prev_used
@@ -1868,21 +2027,29 @@ public FreeListAllocator = fun R: Region -> Type.
                 when byte_len == 0. return emptySlice R U8
                 when self.heap_end == 0. return null
                 when byte_len > 0x70000000. return null
+
                 eff_al : USize = if alignment < 16. USize 16 else alignment
+
                 when eff_al > 0x10000000. return null
+
                 min_need = alignForward (16 + byte_len) 16
+
                 min_sz : USize = if min_need < min_block. min_block else min_need
 
                 start_bin = binIndex min_sz
                 b = local start_bin
+
                 while b < num_bins.
                     mask = (bnot U32 0) bshl (/instr/castWrap U32 b)
                     avail = self.bin_bitmap band mask
+
                     when avail == 0. return null
+
                     next_b = /instr/castWrap USize (/instr/ctz U32 avail)
                     b <- next_b
 
                     cur = local self.bins[next_b]
+
                     while cur != 0.
                         blk : USize = cur
                         hdr = readWord blk
@@ -1891,6 +2058,7 @@ public FreeListAllocator = fun R: Region -> Type.
 
                         user_addr = alignForward (blk + 16) eff_al
                         req_end_raw = alignForward (user_addr + byte_len) 16
+
                         req_end : USize = if req_end_raw < blk + min_block. blk + min_block else req_end_raw
 
                         when req_end <= blk + sz.
@@ -1910,12 +2078,15 @@ public FreeListAllocator = fun R: Region -> Type.
 
                             ;; record block header address immediately before `user_addr`
                             writeWord (user_addr - word) blk
+
                             return /unsafe/eraseAction do
                                 raw_buf: ptr R buffer U8 = /refl/bitCast user_addr
                                 raw_buf[0 ..< byte_len]
 
                         cur <- next_c
+
                     b <- next_b + 1
+
                 null
 
         ;;; Resize `buf` in place by shrinking or absorbing an immediately following free block.
@@ -1923,6 +2094,7 @@ public FreeListAllocator = fun R: Region -> Type.
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return false
                 when new_len > 0x70000000. return false
+
                 user_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
                 blk = readWord (user_addr - word)
                 hdr = readWord blk
@@ -1933,24 +2105,33 @@ public FreeListAllocator = fun R: Region -> Type.
 
                 when new_len <= avail.
                     new_end_raw = alignForward (user_addr + new_len) 16
+
                     new_end : USize = if new_end_raw < blk + min_block. blk + min_block else new_end_raw
+
                     rem = blk_end - new_end
+
                     when rem >= min_block.
                         new_sz = new_end - blk
                         writeWord blk (new_sz bor flag_used bor prev_used)
                         self.coalesceAndInsert new_end rem flag_prev_used
+
                     return true
 
                 ;; try expanding into an immediately following free block
                 next_hdr = readWord blk_end
+
                 when next_hdr band flag_used == 0.
                     next_sz = next_hdr band size_mask
                     comb_end = blk_end + next_sz
+
                     when comb_end - user_addr >= new_len.
                         self.unlinkFree blk_end next_sz
                         new_end_raw = alignForward (user_addr + new_len) 16
+
                         new_end : USize = if new_end_raw < blk + min_block. blk + min_block else new_end_raw
+
                         rem = comb_end - new_end
+
                         if rem >= min_block.
                             new_sz = new_end - blk
                             writeWord blk (new_sz bor flag_used bor prev_used)
@@ -1960,13 +2141,16 @@ public FreeListAllocator = fun R: Region -> Type.
                             writeWord blk (comb_sz bor flag_used bor prev_used)
                             after_hdr = readWord comb_end
                             writeWord comb_end (after_hdr bor flag_prev_used)
+
                         return true
+
                 false
 
         ;;; Free a previously allocated slice and coalesce it with adjacent free blocks.
         freeRaw = fun self: ptr $R2 Self, buf: str R, _alignment: USize -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite R].
                 when self.heap_end == 0 or buf.len == 0. return
+
                 user_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
                 blk = readWord (user_addr - word)
                 hdr = readWord blk
@@ -1996,16 +2180,21 @@ public WasmAllocator = newtype struct {
     ensureInit = fun self: ptr $R2 Self -> Bool
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared].
             when self.heap.isInitialized (). return true
+
             base = alignForward (/instr/wasmHeapBase ()) 16
             pages = local /instr/wasmMemorySize ()
             mem_end = local pages * 65536
+
             when mem_end < base + 65536.
                 need_bytes = (base + 65536) - mem_end
                 delta = (need_bytes + 65535) / 65536
                 prev = /instr/wasmMemoryGrow delta
+
                 when prev < 0. return false
+
                 pages <- /instr/wasmMemorySize ()
                 mem_end <- pages * 65536
+
             end_snap : USize = mem_end
             self.heap.initRegion base end_snap
 
@@ -2013,28 +2202,36 @@ public WasmAllocator = newtype struct {
     allocRaw = fun self: ptr $R2 Self, byte_len: USize, alignment: USize -> opt str 'Shared
         with [/mem/ReadWrite R2, /mem/ReadWrite 'Shared].
             unless self.ensureInit (). return null
+
             when self.heap.allocRaw byte_len alignment is val sl.
                 return sl
 
             when byte_len > 0x70000000. return null
+
             eff_al : USize = if alignment < 16. USize 16 else alignment
+
             when eff_al > 0x10000000. return null
+
             min_bytes = alignForward (byte_len + eff_al + 64) 65536
             min_pages = min_bytes / 65536
             cur_pages = /instr/wasmMemorySize ()
             extra = /math/min (cur_pages / 2) (USize 256)
             grow_pages = local /math/max min_pages extra
             prev = local /instr/wasmMemoryGrow grow_pages
+
             when prev < 0 and grow_pages > min_pages.
                 grow_pages <- min_pages
                 prev <- /instr/wasmMemoryGrow min_pages
+
             when prev < 0. return null
 
             gp_snap : USize = grow_pages
             prev_u = /instr/castWrap USize prev
             total_pages = (/instr/addChecked USize prev_u gp_snap) catch return null
             new_end = (/instr/mulChecked USize total_pages 65536) catch return null
+
             unless self.heap.extendRegion new_end. return null
+
             self.heap.allocRaw byte_len alignment
 
     ;;; Attempt to resize `buf` in place within Wasm linear memory.
@@ -2065,19 +2262,26 @@ public SystemAllocator = fun R: Region -> Type.
         allocRaw = fun self: Self, byte_len: USize, alignment: USize -> opt str R with [/host/Interop].
             when byte_len == 0.
                 return emptySlice R U8
+
             when alignment <= 16.
                 when host_rt_alloc byte_len is val ptr_raw.
                     return /unsafe/eraseAction do
                         buf: ptr R buffer U8 = /refl/bitCast ptr_raw
                         buf[0 ..< byte_len]
+
                 return null
+
             when alignment band (alignment - 1) != 0. return null
+
             word = /refl/sizeOf USize
             extra = alignment + word
+
             when byte_len > (/math/maxInt USize) - extra. return null
+
             if host_rt_alloc (byte_len + extra) is val ptr_raw.
                 raw_addr = /unsafe/eraseAction (/refl/bitCast USize ptr_raw)
                 user_addr = alignForward (raw_addr + word) alignment
+
                 /unsafe/eraseAction do
                     slot_ptr: ptr 'Shared USize = /refl/bitCast (user_addr - word)
                     slot_ptr.* <- raw_addr
@@ -2097,9 +2301,11 @@ public SystemAllocator = fun R: Region -> Type.
                 else
                     word = /refl/sizeOf USize
                     user_addr = /unsafe/eraseAction (/refl/bitCast USize buf.ptr)
+
                     raw_addr = /unsafe/eraseAction do
                         slot_ptr: ptr 'Shared USize = /refl/bitCast (user_addr - word)
                         slot_ptr.*
+
                     host_rt_free (/unsafe/eraseAction (/refl/bitCast (opt ptr 'C Opaque) raw_addr))
 
         ;;; Execute `body` with `/mem/Alloc R` discharged by this freestanding system allocator.
@@ -2124,3 +2330,86 @@ public rtAllocRaw = fun size: USize -> opt ptr 'C Opaque with [/host/Interop].
 ;;; Release a raw pointer previously returned by `rtAllocRaw`.
 public rtFreeRaw = fun p: opt ptr 'C Opaque -> () with [/host/Interop].
     host_rt_free p
+
+private host_vmem_map =
+    external "tess_rt"/"vmem_map"
+        fun size: USize -> opt ptr 'Shared buffer U8
+        with [/host/Interop]
+
+private host_vmem_unmap =
+    external "tess_rt"/"vmem_unmap"
+        fun base: ptr 'Shared buffer U8, size: USize -> ()
+        with [/host/Interop]
+
+private host_vmem_protect =
+    external "tess_rt"/"vmem_protect"
+        fun base: ptr 'Shared buffer U8, size: USize, flags: U32 -> I32
+        with [/host/Interop]
+
+private host_rt_alloc =
+    external "tess_rt"/"alloc"
+        fun size: USize -> opt ptr 'C Opaque
+        with [/host/Interop]
+
+private host_rt_free =
+    external "tess_rt"/"free"
+        fun p: opt ptr 'C Opaque -> ()
+        with [/host/Interop]
+
+private RawGrowResult = fun R: Region -> Type.
+    struct {
+        .data: opt ptr R buffer U8 = null
+        .cap: USize = 0
+    }
+
+private arrayListEnsureCapRaw = fun
+    R: Region
+    cur_data: opt ptr R buffer U8
+    cur_cap: USize
+    needed: USize
+    elem_size: USize
+    elem_align: USize
+-> RawGrowResult R with [/mem/ReadWrite R, Alloc R, /ctrl/Err].
+    max_u = /math/maxInt USize
+    new_cap = local USize (if cur_cap == 0. 16 else if cur_cap > max_u / 2. needed else cur_cap * 2)
+
+    while new_cap < needed.
+        new_cap <- if new_cap > max_u / 2. needed else new_cap * 2
+
+    when elem_size == 0.
+        out_p: opt ptr R buffer U8 = if cur_data is val _. cur_data else do
+            a = elem_align
+            /unsafe/eraseAction (/refl/bitCast (ptr R buffer U8) a)
+
+        return (RawGrowResult R){ .data = out_p, .cap = new_cap }
+
+    new_bytes = (/instr/mulChecked USize new_cap elem_size) catch /ctrl/fail 'OutOfMemory "allocation size overflow"
+
+    if cur_data is val old_buf, cur_cap > 0.
+        old_bytes = cur_cap * elem_size
+        old_sl = /unsafe/eraseAction old_buf[0 ..< old_bytes]
+
+        when (Alloc R).resizeRaw old_sl elem_align new_bytes.
+            return (RawGrowResult R){ .data = old_buf, .cap = new_cap }
+
+        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
+
+        copy_n = if old_bytes < new_bytes. old_bytes else new_bytes
+
+        when copy_n > 0. /mem/move fresh[0 ..< copy_n] old_sl[0 ..< copy_n]
+
+        (Alloc R).freeRaw old_sl elem_align
+        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
+    else
+        fresh = (Alloc R).allocRaw new_bytes elem_align orelse /ctrl/fail 'OutOfMemory "allocator returned null"
+        (RawGrowResult R){ .data = fresh.ptr, .cap = new_cap }
+
+private arrayListFreeRaw = fun
+    R: Region
+    buf: ptr R buffer U8
+    cap: USize
+    elem_size: USize
+    elem_align: USize
+-> () with [Alloc R].
+    when cap > 0 and elem_size > 0.
+        (Alloc R).freeRaw (/unsafe/eraseAction buf[0 ..< cap * elem_size]) elem_align

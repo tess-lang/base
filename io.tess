@@ -15,16 +15,6 @@
 ;;;     /testing/expect. /str/eql (stream.getWritten ()) "hello, tess #1"
 ;;; ```
 
-private host_stdout_write =
-    external "tess_rt"/"stdout_write"
-        fun data: ptr $R buffer U8, len: USize -> ()
-        with [/mem/Read R, /host/Interop]
-
-private host_stderr_write =
-    external "tess_rt"/"stderr_write"
-        fun data: ptr $R buffer U8, len: USize -> ()
-        with [/mem/Read R, /host/Interop]
-
 ;;; Fixed-size stack byte chunk allowing region-agnostic `In Tag` / `Out Tag` effect operations.
 public Chunk = struct {
     ;;; Fixed-capacity 64-byte payload storage.
@@ -47,6 +37,7 @@ public Out = effect Tag: Symbol.
 public write = fun Tag: Symbol, s: str $R -> ()
     with [/mem/Read R, Out Tag].
         pos = local USize 0
+
         while pos < s.len.
             n = /math/min (s.len - pos) 64
             ch = local Chunk{}
@@ -101,6 +92,7 @@ public writeF64 = fun Tag: Symbol, v: F64 -> ()
 public writeRepeat = fun Tag: Symbol, b: U8, count: USize -> ()
     with [Out Tag].
         rem = local count
+
         while rem > 0.
             n = /math/min rem 64
             ch = local Chunk{ .len = /instr/castWrap U8 n }
@@ -117,21 +109,28 @@ public writeSpaces = fun Tag: Symbol, count: USize -> ()
 public read = fun Tag: Symbol, dst: str $R -> USize
     with [/mem/Write R, In Tag].
         when dst.len == 0. return 0
+
         want = /instr/castWrap U8 (/math/min dst.len 64)
         ch = local (In Tag).readChunk want
         n = /math/min (USize ch.len) dst.len
+
         when n > 0.
             /mem/move dst[0 ..< n] ch.data[0 ..< n]
+
         n
 
 ;;; Read until `dst` is full or ambient `In Tag` reaches EOF; returns total bytes read.
 public readAll = fun Tag: Symbol, dst: str $R -> USize
     with [/mem/Write R, In Tag].
         total = local USize 0
+
         while total < dst.len.
             n = read Tag dst[total ..< dst.len]
+
             when n == 0. break
+
             total <- total + n
+
         total
 
 ;;; Read exactly `dst.len` bytes from ambient `In Tag`, unwinding `/ctrl/Reject` on premature EOF.
@@ -143,6 +142,7 @@ public readNoEof = fun Tag: Symbol, dst: str $R -> ()
 public readByte = fun Tag: Symbol -> opt U8
     with [In Tag].
         ch = (In Tag).readChunk 1
+
         if ch.len == 0. null else ch.data[0]
 
 ;;; Drain ambient `In Tag` to EOF into a newly allocated slice in region `R` via `/mem/Alloc R`.
@@ -150,44 +150,20 @@ public readAllAlloc = fun R: Region, Tag: Symbol -> str R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, In Tag].
         out = local (/mem/ArrayList R U8).empty
         defer out.deinit ()
+
         chunk = local [U8 0] ** 1024
+
         loop do
             n = read Tag chunk[0 ..< 1024]
             when n == 0. break
             out.appendSlice chunk[0 ..< n]
+
         res = /mem/alloc R U8 (out.len ())
+
         when res.len > 0.
             /mem/move res (out.slice ())
+
         res
-
-private fmtInt = fun v: I64 -> () with [Out 'Fmt].
-    writeInt 'Fmt v
-
-private fmtUInt = fun v: U64 -> () with [Out 'Fmt].
-    writeUInt 'Fmt v
-
-private fmtI256 = fun v: I256 -> () with [Out 'Fmt].
-    buf = local [U8 0] ** 80
-    out = /str/formatI256 buf[0 ..< 80] v catch unreachable
-    write 'Fmt out
-
-private fmtU256 = fun v: U256 -> () with [Out 'Fmt].
-    buf = local [U8 0] ** 80
-    out = /str/formatU256 buf[0 ..< 80] v catch unreachable
-    write 'Fmt out
-
-private fmtF64 = fun v: F64 -> () with [Out 'Fmt].
-    writeF64 'Fmt v
-
-private fmtPtrHex = fun addr: USize -> () with [Out 'Fmt].
-    write 'Fmt "0x"
-    writeHex 'Fmt (U64 addr)
-
-private isByteSeqType = fun erase P: Type -> Bool.
-    match /refl/typeInfo P.
-        .slice si => si.elem == U8
-        .array ai => ai.elem == U8
-        _ => false
 
 ;;; Zero-allocation value formatting interface emitting UTF-8 bytes to ambient `Out 'Fmt`.
 public Format = interface.
@@ -255,40 +231,50 @@ with
         format = fun self. fmtF64 (/refl/convert F64 self)
     instance Format ptr $R $P.
         Effects = [/mem/Read R]
+
         format = fun self.
             match /refl/typeInfo P.
                 .slice si => if si.elem == U8.
                     i = local USize 0
+
                     while i < self.len.
                         ch = local Chunk{}
                         n = /math/min (self.len - i) 64
                         j = local USize 0
+
                         while j < n.
                             ch.data[j] <- self[i + j]
                             j <- j + 1
+
                         ch.len <- /instr/castWrap U8 n
                         (Out 'Fmt).writeChunk ch
                         i <- i + n
                 else
                     fmtPtrHex (/unsafe/eraseAction (/refl/bitCast USize self.ptr))
+
                 .array ai => if ai.elem == U8.
                     n_total = /instr/castWrap USize ai.len
                     i = local USize 0
+
                     while i < n_total.
                         ch = local Chunk{}
                         n = /math/min (n_total - i) 64
                         j = local USize 0
+
                         while j < n.
                             ch.data[j] <- self[i + j]
                             j <- j + 1
+
                         ch.len <- /instr/castWrap U8 n
                         (Out 'Fmt).writeChunk ch
                         i <- i + n
                 else
                     fmtPtrHex (/unsafe/eraseAction (/refl/bitCast USize self))
+
                 _ => fmtPtrHex (/unsafe/eraseAction (/refl/bitCast USize self))
     instance Format opt $T with [Format T].
         Effects = (Format T).Effects
+
         format = fun self.
             match self.
                 null => write 'Fmt "null"
@@ -299,32 +285,40 @@ with
         deriveStruct = fun S: Type, show_name: Bool -> Format S.
             instance Format S with [...(/refl/mapRow (/refl/fields S) (fun f. Format f.ty))].
                 Effects = /refl/mapRow (/refl/fields S) (fun f. (Format f.ty).Effects)
+
                 format = fun self.
                     when show_name.
                         write 'Fmt (/refl/typeName S)
                         write 'Fmt " "
+
                     write 'Fmt "{ "
                     first = local true
+
                     erase while f in /refl/fields S.
                         unless first. write 'Fmt ", "
+
                         first <- false
                         write 'Fmt "."
                         write 'Fmt (/refl/strify f.name)
                         write 'Fmt " = "
                         (Format f.ty).format (/refl/field self f)
+
                     write 'Fmt " }"
 
         deriveUnion = fun U: Type -> Format U.
             instance Format U with [...(/refl/mapRow (/refl/variants U) (fun v. Format v.ty))].
                 Effects = /refl/mapRow (/refl/variants U) (fun v. (Format v.ty).Effects)
+
                 format = fun self.
                     erase while v in /refl/variants U.
                         when /refl/asVariant self v is val pv.
                             write 'Fmt "."
                             write 'Fmt (/refl/strify v.name)
+
                             when v.ty != (() : Type).
                                 write 'Fmt " "
                                 (Format v.ty).format pv
+
                             break
 
         deriveEnum = fun E: Type -> Format E.
@@ -336,6 +330,7 @@ with
         deriveWrap = fun W: Type -> Format W.
             instance Format W with [Format (/refl/underlying W)].
                 Effects = (Format (/refl/underlying W)).Effects
+
                 format = fun self.
                     write 'Fmt (/refl/typeName W)
                     write 'Fmt "("
@@ -346,12 +341,14 @@ with
             .struct _ => deriveStruct T false
             .union ui => if ui.is_tagged. deriveUnion T else undefined
             .enum _ => deriveEnum T
+
             .newtype ni => match /refl/typeInfo ni.underlying.
                 .struct _ => deriveStruct T true
                 .union ui => if ui.is_tagged. deriveUnion T else undefined
                 .enum _ => deriveEnum T
                 .int _ | .float _ | .bool _ | .unit _ | .ptr _ | .opt _ | .newtype _ => deriveWrap T
                 _ => undefined
+
             _ => undefined
 
 ;;; Alias for `/io/Format.derive`.
@@ -568,15 +565,20 @@ public Stdin = newtype () with
     readAll = fun self: Self, buf: str $R -> USize
         with [/mem/ReadWrite R, /host/Interop].
             total = local USize 0
+
             while total < buf.len.
                 n = self.read buf[total ..< buf.len]
+
                 when n == 0. break
+
                 total <- total + n
+
             total
 
     ;;; Read a single byte directly from host `stdin`, returning `null` at EOF.
     readByte = fun self: Self -> opt U8 with [/host/Interop].
         tmp = local [U8 0]
+
         if self.read tmp[0 ..< 1] == 0. null else tmp[0]
 
     ;;; Discharge ambient `In Tag` by reading chunks directly from host `stdin`.
@@ -593,8 +595,10 @@ public Stdin = newtype () with
 
 ;;; Pre-instantiated direct host `stdout` handle.
 public stdout : Stdout = Stdout ()
+
 ;;; Pre-instantiated direct host `stderr` handle.
 public stderr : Stderr = Stderr ()
+
 ;;; Pre-instantiated direct host `stdin` handle.
 public stdin : Stdin = Stdin ()
 
@@ -646,9 +650,11 @@ public FixedBufferStream = fun RBuf: Region -> Type.
             with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs].
                 avail = self.buffer.len - self.pos
                 n = /math/min avail bytes.len
+
                 when n > 0.
                     /mem/move self.buffer[self.pos ..< self.pos + n] bytes[0 ..< n]
                     self.pos <- self.pos + n
+
                 n
 
         ;;; Write bytes from `bytes` up to remaining buffer capacity, silently truncating on overflow.
@@ -660,9 +666,12 @@ public FixedBufferStream = fun RBuf: Region -> Type.
         writeAllChecked = fun self: ptr $R2 Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R2, /mem/Write RBuf, /mem/Read Rs, /ctrl/Err].
                 written = local USize 0
+
                 while written < bytes.len.
                     n = self.write bytes[written ..< bytes.len]
+
                     when n == 0. /ctrl/fail 'WriteZero "fixed buffer stream is full"
+
                     written <- written + n
 
         ;;; Write a single byte `b` if buffer space remains.
@@ -676,9 +685,11 @@ public FixedBufferStream = fun RBuf: Region -> Type.
             with [/mem/ReadWrite R2, /mem/Read RBuf, /mem/Write Ro].
                 avail = self.buffer.len - self.pos
                 n = /math/min avail out_buf.len
+
                 when n > 0.
                     /mem/move out_buf[0 ..< n] self.buffer[self.pos ..< self.pos + n]
                     self.pos <- self.pos + n
+
                 n
 
         ;;; Read unread bytes into `out_buf` until full or buffer end, returning total bytes read.
@@ -695,6 +706,7 @@ public FixedBufferStream = fun RBuf: Region -> Type.
         readByte = fun self: ptr $R2 Self -> opt U8
             with [/mem/ReadWrite R2, /mem/Read RBuf].
                 when self.pos >= self.buffer.len. return null
+
                 b = self.buffer[self.pos]
                 self.pos <- self.pos + 1
                 b
@@ -807,6 +819,7 @@ public ArrayListWriter = fun RList: Region, RPtr: Region -> Type.
         writeRepeat = fun self: Self, b: U8, count: USize -> ()
             with [/mem/ReadWrite RPtr, /mem/ReadWrite RList, /mem/Alloc RList, /ctrl/Err].
                 i = local USize 0
+
                 while i < count.
                     self.list.append b
                     i <- i + 1
@@ -889,14 +902,14 @@ public toStringAlloc = fun R: Region, v: (T: impl Format) -> str R
     with [/mem/ReadWrite R, /mem/Alloc R, /ctrl/Err, ...(Format T).Effects].
         out = local (/mem/ArrayList R U8).empty
         defer out.deinit ()
+
         withArrayListOut 'Fmt @out fun. v.format ()
         res = /mem/alloc R U8 (out.len ())
+
         when res.len > 0.
             /mem/move res (out.slice ())
-        res
 
-private writeAmbient = write
-private readAmbient = read
+        res
 
 ;;; Buffered output adapter batching writes into a caller-provided slice `ptr RBuf slice U8`
 ;;; before flushing to ambient `Out Tag`.
@@ -926,17 +939,25 @@ public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
         writeAll = fun self: ptr $R2 Self, bytes: str $Rs -> ()
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Read Rs, Out Tag].
                 when bytes.len == 0. return
+
                 when self.buf.len == 0.
                     writeAmbient Tag bytes
+
                     return
+
                 when bytes.len <= self.buf.len - self.pos.
                     /mem/move self.buf[self.pos ..< self.pos + bytes.len] bytes
                     self.pos <- self.pos + bytes.len
+
                     return
+
                 self.flush ()
+
                 when bytes.len >= self.buf.len.
                     writeAmbient Tag bytes
+
                     return
+
                 /mem/move self.buf[0 ..< bytes.len] bytes
                 self.pos <- bytes.len
 
@@ -947,6 +968,7 @@ public BufWriter = fun RBuf: Region, Tag: Symbol -> Type.
         ] -> O
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, Out Tag, ...Rest].
                 defer self.flush ()
+
                 body () where
                     (Out InnerTag).writeChunk ch => do
                         c = local ch
@@ -980,6 +1002,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
         fill = fun self: ptr $R2 Self -> USize
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, In Tag].
                 when self.start < self.end. return self.end - self.start
+
                 self.start <- 0
                 n = readAmbient Tag self.buf
                 self.end <- n
@@ -989,15 +1012,21 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
         read = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
                 when out_buf.len == 0. return 0
+
                 when self.start < self.end.
                     n = /math/min (self.end - self.start) out_buf.len
                     /mem/move out_buf[0 ..< n] self.buf[self.start ..< self.start + n]
                     self.start <- self.start + n
+
                     return n
+
                 when self.buf.len == 0 or out_buf.len >= self.buf.len.
                     return readAmbient Tag out_buf
+
                 filled = self.fill ()
+
                 when filled == 0. return 0
+
                 n = /math/min filled out_buf.len
                 /mem/move out_buf[0 ..< n] self.buf[0 ..< n]
                 self.start <- n
@@ -1007,10 +1036,14 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
         readAll = fun self: ptr $R2 Self, out_buf: str $Ro -> USize
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, /mem/Write Ro, In Tag].
                 total = local USize 0
+
                 while total < out_buf.len.
                     n = self.read out_buf[total ..< out_buf.len]
+
                     when n == 0. break
+
                     total <- total + n
+
                 total
 
         ;;; Read exactly `out_buf.len` bytes, unwinding `/ctrl/Reject` on premature EOF.
@@ -1022,6 +1055,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
         readByte = fun self: ptr $R2 Self -> opt U8
             with [/mem/ReadWrite R2, /mem/ReadWrite RBuf, In Tag].
                 tmp = local [U8 0]
+
                 if self.read tmp[0 ..< 1] == 0. null else tmp[0]
 
         ;;; Read one line (up to `\n`, stripping trailing `\n` and `\r\n`) into `dst`;
@@ -1037,23 +1071,29 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 out_len = local USize 0
                 saw_any = local false
                 pending_cr = local false
+
                 loop do
                     when self.start >= self.end.
                         when self.fill () == 0.
                             unless saw_any. return null
+
                             when pending_cr.
                                 when out_len >= dst.len. unwind ()
+
                                 dst[out_len] <- '\r'
                                 out_len <- out_len + 1
+
                             break
                     saw_any <- true
                     b = self.buf[self.start]
                     self.start <- self.start + 1
                     when b == '\n'.
                         pending_cr <- false
+
                         break
                     when pending_cr.
                         when out_len >= dst.len. unwind ()
+
                         dst[out_len] <- '\r'
                         out_len <- out_len + 1
                         pending_cr <- false
@@ -1061,8 +1101,10 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                         pending_cr <- true
                     else
                         when out_len >= dst.len. unwind ()
+
                         dst[out_len] <- b
                         out_len <- out_len + 1
+
                 dst[0 ..< out_len]
 
         ;;; Discharge ambient `In InnerTag` by reading chunks through this buffered reader.
@@ -1107,10 +1149,217 @@ public HostStdin = newtype () with
 
 ;;; Pre-instantiated `HostStdout` handler.
 public host_stdout : HostStdout = HostStdout ()
+
 ;;; Pre-instantiated `HostStderr` handler.
 public host_stderr : HostStderr = HostStderr ()
+
 ;;; Pre-instantiated `HostStdin` handler.
 public host_stdin : HostStdin = HostStdin ()
+
+;;; Format `fmt_str` with compile-time-checked arguments into ambient `Out Tag`.
+;;;
+;;; Supports `{{`/`}}` literal braces, `{}` sequential and `{0}` positional placeholders,
+;;; and `[[fill]align][sign][#][0][width][.precision][type]` specifiers (`d`, `x`, `X`, `b`,
+;;; `o`, `f`, `e`, `E`, `c`, `p`, `s`), validated at compile time via `/comptime/compileError`.
+public fmt = fun
+    Tag: Symbol
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> () with [
+    Out Tag
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    erase steps = parseFmt fmt_str
+
+    erase while si in 0 ..< /refl/packLen steps.
+        erase st = fmtStepAt steps si
+
+        if st.is_lit.
+            write Tag st.lit
+        else
+            formatArgWithSpec Tag st.spec args[st.arg_idx]
+
+;;; Format `fmt_str` with compile-time-checked arguments followed by `\n` into ambient `Out Tag`.
+public fmtLine = fun
+    Tag: Symbol
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> () with [
+    Out Tag
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    fmt Tag fmt_str args...
+    write Tag "\n"
+
+;;; Format `fmt_str` with compile-time-checked arguments into caller-provided `buf`, truncating on overflow
+;;; and returning the written sub-slice without allocating.
+public bufFmt = fun
+    buf: str $RBuf
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> str RBuf with [
+    /mem/ReadWrite RBuf
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    fbs = local fixedBufferStream buf
+
+    fbs.runOut 'Fmt fun.
+        fmt 'Fmt fmt_str args...
+
+    fbs.getWritten ()
+
+;;; Format `fmt_str` with compile-time-checked arguments into caller-provided `buf`, unwinding `/ctrl/Reject`
+;;; if the formatted output exceeds `buf.len`.
+public bufFmtChecked = fun
+    buf: str $RBuf
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> str RBuf with [
+    /mem/ReadWrite RBuf
+    /ctrl/Reject
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    pos = local USize 0
+
+    do
+        fmt 'Fmt fmt_str args... where
+            (Out 'Fmt).writeChunk ch => do
+                c = local ch
+                n = /math/min (USize c.len) 64
+                when n > 0.
+                    when pos + n > buf.len. unwind ()
+
+                    /mem/move buf[pos ..< pos + n] c.data[0 ..< n]
+                    pos <- pos + n
+
+    buf[0 ..< pos]
+
+;;; Format `fmt_str` with compile-time-checked arguments into a newly allocated byte slice in region `R`.
+public allocFmt = fun
+    R: Region
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> str R with [
+    /mem/ReadWrite R
+    /mem/Alloc R
+    /ctrl/Err
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    out = local (/mem/ArrayList R U8).empty
+    defer out.deinit ()
+
+    withArrayListOut 'Fmt @out fun.
+        fmt 'Fmt fmt_str args...
+
+    res = /mem/alloc R U8 (out.len ())
+
+    when res.len > 0.
+        /mem/move res (out.slice ())
+
+    res
+
+;;; Append `fmt_str` formatted with compile-time-checked arguments into `list`.
+public appendFmt = fun
+    list: ptr $RPtr (/mem/ArrayList $RList U8)
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> () with [
+    /mem/ReadWrite RPtr
+    /mem/ReadWrite RList
+    /mem/Alloc RList
+    /ctrl/Err
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    withArrayListOut 'Fmt list fun.
+        fmt 'Fmt fmt_str args...
+
+;;; Format `fmt_str` with compile-time-checked arguments directly to host `stdout`.
+public printFmt = fun
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> () with [
+    /host/Interop
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    stdout.runOut 'Fmt fun.
+        fmt 'Fmt fmt_str args...
+
+;;; Format `fmt_str` with compile-time-checked arguments followed by `\n` directly to host `stdout`.
+public printlnFmt = fun
+    erase fmt_str: str 'Constant
+    $I: Pack
+    ...args: I
+-> () with [
+    /host/Interop
+    validateFmt fmt_str I
+    ...(/refl/mapRow I (fun T: Type. Format T))
+    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
+].
+    stdout.runOut 'Fmt fun.
+        fmtLine 'Fmt fmt_str args...
+
+private host_stdout_write =
+    external "tess_rt"/"stdout_write"
+        fun data: ptr $R buffer U8, len: USize -> ()
+        with [/mem/Read R, /host/Interop]
+
+private host_stderr_write =
+    external "tess_rt"/"stderr_write"
+        fun data: ptr $R buffer U8, len: USize -> ()
+        with [/mem/Read R, /host/Interop]
+
+private fmtInt = fun v: I64 -> () with [Out 'Fmt].
+    writeInt 'Fmt v
+
+private fmtUInt = fun v: U64 -> () with [Out 'Fmt].
+    writeUInt 'Fmt v
+
+private fmtI256 = fun v: I256 -> () with [Out 'Fmt].
+    buf = local [U8 0] ** 80
+    out = /str/formatI256 buf[0 ..< 80] v catch unreachable
+    write 'Fmt out
+
+private fmtU256 = fun v: U256 -> () with [Out 'Fmt].
+    buf = local [U8 0] ** 80
+    out = /str/formatU256 buf[0 ..< 80] v catch unreachable
+    write 'Fmt out
+
+private fmtF64 = fun v: F64 -> () with [Out 'Fmt].
+    writeF64 'Fmt v
+
+private fmtPtrHex = fun addr: USize -> () with [Out 'Fmt].
+    write 'Fmt "0x"
+    writeHex 'Fmt (U64 addr)
+
+private isByteSeqType = fun erase P: Type -> Bool.
+    match /refl/typeInfo P.
+        .slice si => si.elem == U8
+        .array ai => ai.elem == U8
+        _ => false
+
+private writeAmbient = write
+private readAmbient = read
 
 private FmtAlign = enum {
     .none
@@ -1194,6 +1443,7 @@ private fmtParseUintRange = fun erase s: str 'Constant, erase pos: USize, erase 
 
 private fmtParseArgIndex = fun erase s: str 'Constant, erase start: USize, erase end: USize -> USize.
     erase r = fmtParseUintRange s start end 0
+
     if r.1 != end.
         /comptime/compileError ("invalid placeholder argument index '" ++ s[start ..< end] ++ "' at byte " ++ /refl/strify start)
     else
@@ -1232,8 +1482,10 @@ private fmtParseSpecTail = fun
     erase wr = fmtParseUintRange s p end 0
     erase has_width = wr.1 > p
     erase p5 = wr.1
+
     if p5 < end and s[p5] == '.'.
         erase pr = fmtParseUintRange s (p5 + 1) end 0
+
         if pr.1 == p5 + 1.
             /comptime/compileError ("expected precision digits after '.' in format specifier at byte " ++ /refl/strify p5)
         else
@@ -1330,9 +1582,11 @@ private parseFmtNonEmpty = fun erase s: str 'Constant, erase pos: USize, erase n
             erase has_explicit = idx_end > pos + 1
             erase idx = if has_explicit. fmtParseArgIndex s (pos + 1) idx_end else next_arg
             erase next_arg2 = if has_explicit. next_arg else next_arg + 1
+
             erase spec = match colon_opt.
                 val cp => fmtParseSpec s (cp + 1) close_pos
                 null => FmtSpec{}
+
             parseFmtLoop s (close_pos + 1) next_arg2 (acc ++ [FmtStep{ .is_lit = false, .arg_idx = idx, .spec = spec }])
     else if s[pos] == '}'.
         if pos + 1 < s.len and s[pos + 1] == '}'.
@@ -1380,35 +1634,50 @@ private validateSpecForType = fun erase spec: FmtSpec, erase T: Type -> Bool.
         spec.kind != .oct
     .
         /comptime/compileError "alternate form '#' in format specifier requires ':x', ':X', ':b', or ':o'"
+
     when spec.plus and not fmtIsIntType T and not fmtIsFloatType T.
         /comptime/compileError ("sign flag '+' requires a numeric type, got " ++ /refl/typeName T)
+
     when spec.zero_pad and not fmtIsIntType T and not fmtIsFloatType T.
         /comptime/compileError ("zero-padding '0' requires a numeric type, got " ++ /refl/typeName T)
+
     match spec.kind.
         .default => when spec.has_precision and not fmtIsFloatType T and not fmtIsStrType T.
             /comptime/compileError ("precision specifier requires a floating-point or string type, got " ++ /refl/typeName T)
+
         .dec => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':d' requires an integer type, got " ++ /refl/typeName T)
+
         .hex_lo => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':x' requires an integer type, got " ++ /refl/typeName T)
+
         .hex_hi => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':X' requires an integer type, got " ++ /refl/typeName T)
+
         .bin => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':b' requires an integer type, got " ++ /refl/typeName T)
+
         .oct => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':o' requires an integer type, got " ++ /refl/typeName T)
+
         .fixed => unless fmtIsFloatType T.
             /comptime/compileError ("format specifier ':f' requires a floating-point type, got " ++ /refl/typeName T)
+
         .exp_lo => unless fmtIsFloatType T.
             /comptime/compileError ("format specifier ':e' requires a floating-point type, got " ++ /refl/typeName T)
+
         .exp_hi => unless fmtIsFloatType T.
             /comptime/compileError ("format specifier ':E' requires a floating-point type, got " ++ /refl/typeName T)
+
         .char => unless fmtIsIntType T.
             /comptime/compileError ("format specifier ':c' requires an integer codepoint type, got " ++ /refl/typeName T)
+
         .ptr => unless fmtIsPtrType T.
             /comptime/compileError ("format specifier ':p' requires a pointer type, got " ++ /refl/typeName T)
+
         .str => unless fmtIsStrType T.
             /comptime/compileError ("format specifier ':s' requires a string type, got " ++ /refl/typeName T)
+
     true
 
 private fmtStepUsesArg = fun erase steps: Pack, erase idx: USize -> Bool.
@@ -1426,6 +1695,7 @@ private fmtCheckAllArgsUsed = fun erase steps: Pack, erase idx: USize, erase arg
 private validateFmt = fun erase fmt_str: str 'Constant, erase I: Pack -> Bool.
     erase steps = parseFmt fmt_str
     erase argc = /refl/packLen I
+
     erase ok = /refl/packFold steps true (fun acc: Bool, _, st: FmtStep.
         if st.is_lit.
             acc
@@ -1434,6 +1704,7 @@ private validateFmt = fun erase fmt_str: str 'Constant, erase I: Pack -> Bool.
         else
             acc and validateSpecForType st.spec (/refl/packGet I st.arg_idx)
     )
+
     ok and fmtCheckAllArgsUsed steps 0 argc
 
 private writePaddedSlice = fun
@@ -1444,28 +1715,39 @@ private writePaddedSlice = fun
     default_right: Bool
 -> () with [/mem/Read Rp, /mem/Read Rb, Out Tag].
     total_len = prefix.len + body.len
+
     when not spec.has_width or total_len >= spec.width.
         when prefix.len > 0. write Tag prefix
         when body.len > 0. write Tag body
+
         return
+
     pad = spec.width - total_len
+
     when spec.zero_pad and spec.align == .none.
         when prefix.len > 0. write Tag prefix
+
         writeRepeat Tag '0' pad
+
         when body.len > 0. write Tag body
+
         return
+
     eff_align : FmtAlign = if spec.align != .none. spec.align
         else if default_right. .right
         else .left
+
     match eff_align.
         .left | .none => do
             when prefix.len > 0. write Tag prefix
             when body.len > 0. write Tag body
             writeRepeat Tag spec.fill pad
+
         .right => do
             writeRepeat Tag spec.fill pad
             when prefix.len > 0. write Tag prefix
             when body.len > 0. write Tag body
+
         .center => do
             left_pad = pad / 2
             right_pad = pad - left_pad
@@ -1476,14 +1758,19 @@ private writePaddedSlice = fun
 
 private parseDecimalU256 = fun s: str $Rs -> (Bool, U256) with [/mem/Read Rs].
     when s.len == 0. return (false, U256 0)
+
     neg = s[0] == '-'
     i = local if neg. USize 1 else USize 0
     acc = local U256 0
+
     while i < s.len.
         b = s[i]
+
         when b >= '0' and b <= '9'.
             acc <- acc * U256 10 + U256 (b - '0')
+
         i <- i + 1
+
     (neg, acc)
 
 private formatIntMagSpec = fun
@@ -1497,44 +1784,54 @@ private formatIntMagSpec = fun
         .bin => 2
         .oct => 8
         _ => 10
+
     upper = spec.kind == .hex_hi
 
     pbuf = local [U8 0] ** 4
     plen = local USize 0
+
     if neg.
         pbuf[plen] <- '-'
         plen <- plen + 1
     else when spec.plus.
         pbuf[plen] <- '+'
         plen <- plen + 1
+
     when spec.alt.
         pbuf[plen] <- '0'
         plen <- plen + 1
+
         pbuf[plen] <- match spec.kind.
             .hex_lo => 'x'
             .hex_hi => 'X'
             .bin => 'b'
             .oct => 'o'
             _ => '0'
+
         plen <- plen + 1
 
     dbuf = local [U8 0] ** 256
+
     digits = if mag <= U256 18446744073709551615.
         /str/formatRadixU64 dbuf[0 ..< 64] (/instr/castWrap U64 mag) radix upper catch unreachable
     else
         /str/formatRadixU256 dbuf[0 ..< 256] mag radix upper catch unreachable
+
     writePaddedSlice Tag pbuf[0 ..< plen] digits spec true
 
 private formatF64Spec = fun Tag: Symbol, fv: F64, erase spec: FmtSpec -> () with [Out Tag].
     raw_buf = local [U8 0] ** 384
+
     raw = match spec.kind.
         .fixed => /str/formatF64Fixed raw_buf[0 ..< 384] fv (if spec.has_precision. spec.precision else 6) catch unreachable
         .exp_lo => /str/formatF64Exp raw_buf[0 ..< 384] fv (if spec.has_precision. spec.precision else 6) false catch unreachable
         .exp_hi => /str/formatF64Exp raw_buf[0 ..< 384] fv (if spec.has_precision. spec.precision else 6) true catch unreachable
+
         _ => if spec.has_precision.
             /str/formatF64Fixed raw_buf[0 ..< 384] fv spec.precision catch unreachable
         else
             /str/formatF64 raw_buf[0 ..< 64] fv catch unreachable
+
     if raw.len > 0 and raw[0] == '-'.
         writePaddedSlice Tag "-" raw[1 ..< raw.len] spec true
     else if spec.plus.
@@ -1562,35 +1859,49 @@ private formatAnyIntViaFormat = fun
     else if T == I8.
         iv = I64 v
         neg = iv < 0
+
         mag = if neg. /instr/subWrap U64 0 (/instr/castWrap U64 iv) else /instr/castWrap U64 iv
+
         formatIntMagSpec Tag neg (U256 mag) spec
     else if T == I16.
         iv = I64 v
         neg = iv < 0
+
         mag = if neg. /instr/subWrap U64 0 (/instr/castWrap U64 iv) else /instr/castWrap U64 iv
+
         formatIntMagSpec Tag neg (U256 mag) spec
     else if T == I32.
         iv = I64 v
         neg = iv < 0
+
         mag = if neg. /instr/subWrap U64 0 (/instr/castWrap U64 iv) else /instr/castWrap U64 iv
+
         formatIntMagSpec Tag neg (U256 mag) spec
     else if T == I64.
         neg = v < 0
+
         mag = if neg. /instr/subWrap U64 0 (/instr/castWrap U64 v) else /instr/castWrap U64 v
+
         formatIntMagSpec Tag neg (U256 mag) spec
     else if T == ISize.
         iv = I64 v
         neg = iv < 0
+
         mag = if neg. /instr/subWrap U64 0 (/instr/castWrap U64 iv) else /instr/castWrap U64 iv
+
         formatIntMagSpec Tag neg (U256 mag) spec
     else if T == I128.
         iv = I256 v
         neg = iv < I256 0
+
         mag = if neg. /instr/subWrap U256 (U256 0) (/instr/castWrap U256 iv) else /instr/castWrap U256 iv
+
         formatIntMagSpec Tag neg mag spec
     else if T == I256.
         neg = v < I256 0
+
         mag = if neg. /instr/subWrap U256 (U256 0) (/instr/castWrap U256 v) else /instr/castWrap U256 v
+
         formatIntMagSpec Tag neg mag spec
     else
         tmp = local [U8 0] ** 84
@@ -1663,12 +1974,17 @@ private formatGeneralPadded = fun
 -> () with [Out Tag, ...(Format T).Effects].
     ;; Optional byte truncation (used for `{:.Ns}` / `{:.N}` on strings) and 2-pass width padding.
     max_bytes : USize = if spec.has_precision. spec.precision else USize 0
+
     has_cap = spec.has_precision
+
     unless spec.has_width.
         unless has_cap.
             printVal Tag v
+
             return
+
         emitted = local USize 0
+
         do
             v.format () where
                 (Out 'Fmt).writeChunk ch => do
@@ -1676,27 +1992,36 @@ private formatGeneralPadded = fun
                         c = local ch
                         rem = max_bytes - emitted
                         n = /math/min (USize c.len) rem
+
                         when n > 0.
                             write Tag c.data[0 ..< n]
                             emitted <- emitted + n
+
         return
 
     measured = local USize 0
+
     do
         v.format () where
             (Out 'Fmt).writeChunk ch => do
                 n = /math/min (USize ch.len) 64
                 measured <- measured + n
+
     eff_len = if has_cap. /math/min measured max_bytes else measured
     pad = if eff_len < spec.width. spec.width - eff_len else USize 0
+
     left_pad : USize = match spec.align.
         .right => pad
         .center => pad / 2
         _ => USize 0
+
     right_pad = pad - left_pad
+
     when left_pad > 0. writeRepeat Tag spec.fill left_pad
+
     if has_cap.
         emitted = local USize 0
+
         do
             v.format () where
                 (Out 'Fmt).writeChunk ch => do
@@ -1704,11 +2029,13 @@ private formatGeneralPadded = fun
                         c = local ch
                         rem = max_bytes - emitted
                         n = /math/min (USize c.len) rem
+
                         when n > 0.
                             write Tag c.data[0 ..< n]
                             emitted <- emitted + n
     else
         printVal Tag v
+
     when right_pad > 0. writeRepeat Tag spec.fill right_pad
 
 private formatArgWithSpec = fun
@@ -1740,155 +2067,3 @@ private fmtStepAt = fun erase steps: Pack, erase idx: USize -> FmtStep.
     /refl/packFold steps FmtStep{} (fun acc: FmtStep, i: USize, st: FmtStep.
         if i == idx. st else acc
     )
-
-;;; Format `fmt_str` with compile-time-checked arguments into ambient `Out Tag`.
-;;;
-;;; Supports `{{`/`}}` literal braces, `{}` sequential and `{0}` positional placeholders,
-;;; and `[[fill]align][sign][#][0][width][.precision][type]` specifiers (`d`, `x`, `X`, `b`,
-;;; `o`, `f`, `e`, `E`, `c`, `p`, `s`), validated at compile time via `/comptime/compileError`.
-public fmt = fun
-    Tag: Symbol
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> () with [
-    Out Tag
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    erase steps = parseFmt fmt_str
-    erase while si in 0 ..< /refl/packLen steps.
-        erase st = fmtStepAt steps si
-        if st.is_lit.
-            write Tag st.lit
-        else
-            formatArgWithSpec Tag st.spec args[st.arg_idx]
-
-;;; Format `fmt_str` with compile-time-checked arguments followed by `\n` into ambient `Out Tag`.
-public fmtLine = fun
-    Tag: Symbol
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> () with [
-    Out Tag
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    fmt Tag fmt_str args...
-    write Tag "\n"
-
-;;; Format `fmt_str` with compile-time-checked arguments into caller-provided `buf`, truncating on overflow
-;;; and returning the written sub-slice without allocating.
-public bufFmt = fun
-    buf: str $RBuf
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> str RBuf with [
-    /mem/ReadWrite RBuf
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    fbs = local fixedBufferStream buf
-    fbs.runOut 'Fmt fun.
-        fmt 'Fmt fmt_str args...
-    fbs.getWritten ()
-
-;;; Format `fmt_str` with compile-time-checked arguments into caller-provided `buf`, unwinding `/ctrl/Reject`
-;;; if the formatted output exceeds `buf.len`.
-public bufFmtChecked = fun
-    buf: str $RBuf
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> str RBuf with [
-    /mem/ReadWrite RBuf
-    /ctrl/Reject
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    pos = local USize 0
-    do
-        fmt 'Fmt fmt_str args... where
-            (Out 'Fmt).writeChunk ch => do
-                c = local ch
-                n = /math/min (USize c.len) 64
-                when n > 0.
-                    when pos + n > buf.len. unwind ()
-                    /mem/move buf[pos ..< pos + n] c.data[0 ..< n]
-                    pos <- pos + n
-    buf[0 ..< pos]
-
-;;; Format `fmt_str` with compile-time-checked arguments into a newly allocated byte slice in region `R`.
-public allocFmt = fun
-    R: Region
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> str R with [
-    /mem/ReadWrite R
-    /mem/Alloc R
-    /ctrl/Err
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    out = local (/mem/ArrayList R U8).empty
-    defer out.deinit ()
-    withArrayListOut 'Fmt @out fun.
-        fmt 'Fmt fmt_str args...
-    res = /mem/alloc R U8 (out.len ())
-    when res.len > 0.
-        /mem/move res (out.slice ())
-    res
-
-;;; Append `fmt_str` formatted with compile-time-checked arguments into `list`.
-public appendFmt = fun
-    list: ptr $RPtr (/mem/ArrayList $RList U8)
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> () with [
-    /mem/ReadWrite RPtr
-    /mem/ReadWrite RList
-    /mem/Alloc RList
-    /ctrl/Err
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    withArrayListOut 'Fmt list fun.
-        fmt 'Fmt fmt_str args...
-
-;;; Format `fmt_str` with compile-time-checked arguments directly to host `stdout`.
-public printFmt = fun
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> () with [
-    /host/Interop
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    stdout.runOut 'Fmt fun.
-        fmt 'Fmt fmt_str args...
-
-;;; Format `fmt_str` with compile-time-checked arguments followed by `\n` directly to host `stdout`.
-public printlnFmt = fun
-    erase fmt_str: str 'Constant
-    $I: Pack
-    ...args: I
--> () with [
-    /host/Interop
-    validateFmt fmt_str I
-    ...(/refl/mapRow I (fun T: Type. Format T))
-    ...(/refl/mapRow I (fun T: Type. (Format T).Effects))
-].
-    stdout.runOut 'Fmt fun.
-        fmtLine 'Fmt fmt_str args...

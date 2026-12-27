@@ -1,6 +1,260 @@
 ;;; Host runtime primitives: CLI args, process exit, monotonic/wall clocks, stdin,
 ;;; native sandbox capability checks, and capability-gated environment/filesystem access.
 
+;;; Read up to `buf.len` bytes from host stdin; return bytes read (`0` on EOF).
+public stdinRead = fun buf: str $R -> USize with [/mem/ReadWrite R, /host/Interop].
+    host_stdin_read buf.ptr buf.len
+
+;;; Return the number of CLI passthrough arguments supplied after `--`.
+public argsCount = fun -> USize with [/host/Interop].
+    host_args_count ()
+
+;;; Return the `idx`-th CLI passthrough argument (empty slice if out of bounds).
+public arg = fun idx: USize -> str 'Constant with [/host/Interop].
+    out_len = local USize 0
+
+    match host_args_get idx @out_len.
+        val bp => /unsafe/eraseAction bp[0 ..< out_len]
+        null => /mem/emptySlice 'Constant U8
+
+;;; Return the raw `argv[0]` executable invocation name.
+public argv0 = fun -> str 'Constant with [/host/Interop].
+    out_len = local USize 0
+
+    match host_argv0 @out_len.
+        val bp => /unsafe/eraseAction bp[0 ..< out_len]
+        null => /mem/emptySlice 'Constant U8
+
+;;; Host operating system family returned by `/host/os`.
+public HostOs = enum {
+    ;;; Unrecognized operating system.
+    .unknown
+    ;;; Linux operating system.
+    .linux
+    ;;; macOS (Darwin) operating system.
+    .macos
+    ;;; Microsoft Windows operating system.
+    .windows
+}
+
+;;; Host CPU architecture returned by `/host/arch`.
+public HostArch = enum {
+    ;;; Unrecognized CPU architecture.
+    .unknown
+    ;;; 64-bit x86 (`amd64`).
+    .x86_64
+    ;;; 64-bit ARM (`arm64`).
+    .aarch64
+    ;;; 64-bit RISC-V (`rv64`).
+    .riscv64
+}
+
+;;; Return the host operating system.
+public os = fun -> HostOs with [/host/Interop].
+    c = host_os_raw ()
+
+    if c == 1. .linux
+    else if c == 2. .macos
+    else if c == 3. .windows
+    else .unknown
+
+;;; Return the host CPU architecture.
+public arch = fun -> HostArch with [/host/Interop].
+    c = host_arch_raw ()
+
+    if c == 1. .x86_64
+    else if c == 2. .aarch64
+    else if c == 3. .riscv64
+    else .unknown
+
+;;; Return the number of logical CPU cores available on the host (at least `1`).
+public cpuCount = fun -> USize with [/host/Interop].
+    c = host_cpu_count ()
+
+    if c > 0. USize c else USize 1
+
+;;; Terminate execution cleanly with host exit code `code & 0xFF`.
+public exit = fun code: I32 -> () with [/host/Interop].
+    host_exit code
+
+;;; Monotonic clock timestamp in nanoseconds (`I64`, wrapping after ~292 years).
+public clockNow = fun -> I64 with [/host/Interop].
+    host_clock_now ()
+
+;;; Monotonic clock timestamp in signed 128-bit nanoseconds with zero overflow UB.
+public clockNow128 = fun -> I128 with [/host/Interop].
+    sec = local I64 0
+    nsec = local U32 0
+    host_clock_now_parts @sec @nsec
+    I128 sec * I128 1_000_000_000 + I128 nsec
+
+;;; Wall-clock UTC timestamp in nanoseconds since Unix epoch (`I64`, overflows in year 2262).
+public clockWallNs = fun -> I64 with [/host/Interop].
+    host_clock_wall_ns ()
+
+;;; Wall-clock UTC timestamp in signed 128-bit nanoseconds since Unix epoch (1970-01-01T00:00:00Z).
+public clockWallNs128 = fun -> I128 with [/host/Interop].
+    sec = local I64 0
+    nsec = local U32 0
+    host_clock_wall_parts @sec @nsec
+    I128 sec * I128 1_000_000_000 + I128 nsec
+
+;;; Sleep for at least `ms` milliseconds.
+public sleepMs = fun ms: U64 -> () with [/host/Interop].
+    host_sleep_ms ms
+
+;;; Return `true` when standard file descriptor (`0`=stdin, `1`=stdout, `2`=stderr) is an interactive TTY.
+public isTty = fun fd: I32 -> Bool with [/host/Interop].
+    host_isatty fd
+
+;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading `path`.
+public sandboxCanRead = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
+    unless sbActive (). return true
+    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_READ_ALL". return true
+
+    match rawEnvSlice "TESS_ALLOW_READ_PATHS".
+        val list => sbPathAllowed path list
+        null => false
+
+;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits writing `path`.
+public sandboxCanWrite = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
+    unless sbActive (). return true
+    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_WRITE_ALL". return true
+
+    match rawEnvSlice "TESS_ALLOW_WRITE_PATHS".
+        val list => sbPathAllowed path list
+        null => false
+
+;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading environment variable `key`.
+public sandboxCanEnv = fun key: str $Rk -> Bool with [/mem/Read Rk, /host/Interop].
+    unless sbActive (). return true
+    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_ENV_ALL". return true
+    when key.len == 0. return false
+
+    list = rawEnvSlice "TESS_ALLOW_ENV_KEYS" orelse return false
+    cur = local USize 0
+
+    while cur < list.len.
+        start: USize = cur
+
+        while cur < list.len and list[cur] != 0x1F. cur <- cur + 1
+
+        elen = cur - start
+
+        when elen == key.len and /mem/eql list[start ..< start + elen] key. return true
+        when cur < list.len. cur <- cur + 1
+
+    false
+
+;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits spawning subprocesses.
+public sandboxCanRun = fun -> Bool with [/host/Interop].
+    unless sbActive (). return true
+
+    envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_RUN"
+
+;;; Read an environment variable (requires `--allow-env` when sandboxed).
+;;; Unwinds `/ctrl/Error` (`'NotFound` or `'PermissionDenied`).
+public envGet = fun key: str $R -> str 'Constant with [
+    /mem/Read R
+    /host/Interop
+    /ctrl/Err
+].
+    unless sandboxCanEnv key.
+        /ctrl/fail 'PermissionDenied "env access denied (pass --allow-env)"
+
+    out_ptr = local (opt ptr 'Constant buffer U8) null
+    out_len = local USize 0
+    rc = host_env_get key.ptr key.len @out_ptr @out_len
+
+    if rc == 0.
+        match out_ptr.
+            val bp => /unsafe/eraseAction bp[0 ..< out_len]
+            null => /mem/emptySlice 'Constant U8
+    else if rc == 2. /ctrl/fail 'PermissionDenied "env access denied (pass --allow-env)"
+    else /ctrl/fail 'NotFound "environment variable not found"
+
+;;; Read a file's contents (requires `--allow-read` when sandboxed).
+;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
+public readFile = fun path: str $R -> str 'Constant with [
+    /mem/Read R
+    /host/Interop
+    /ctrl/Err
+].
+    unless sandboxCanRead path.
+        /ctrl/fail 'PermissionDenied "filesystem read denied (pass --allow-read)"
+
+    out_ptr = local (opt ptr 'Constant buffer U8) null
+    out_len = local USize 0
+    rc = host_fs_read_file path.ptr path.len @out_ptr @out_len
+
+    if rc == 0.
+        match out_ptr.
+            val bp => /unsafe/eraseAction bp[0 ..< out_len]
+            null => /mem/emptySlice 'Constant U8
+    else if rc == 2. /ctrl/fail 'PermissionDenied "filesystem read denied (pass --allow-read)"
+    else /ctrl/fail 'IoError "failed to read file"
+
+;;; Write bytes to a file (requires `--allow-write` when sandboxed).
+;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
+public writeFile = fun path: str $R1, data: str $R2 -> () with [
+    /mem/Read R1
+    /mem/Read R2
+    /host/Interop
+    /ctrl/Err
+].
+    unless sandboxCanWrite path.
+        /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
+
+    h = local U32 0
+    rc = host_fs_open_write path.ptr path.len @h
+
+    when rc == 2. /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
+    when rc != 0. /ctrl/fail 'IoError "failed to write file"
+
+    defer host_fs_close h
+
+    off = local USize 0
+
+    while off < data.len.
+        wrote = local USize 0
+        rem = data[off ..< data.len]
+        wrc = host_fs_write h rem.ptr rem.len @wrote
+
+        when wrc != 0 or wrote == 0. /ctrl/fail 'IoError "failed to write file"
+
+        off <- off + wrote
+
+;;; Opaque handle to a dynamically loaded native shared library (`.so`, `.dylib`, or `.dll`).
+public DynLibHandle = opt ptr 'C Opaque
+
+;;; Load a native shared library at `path` via `dlopen` (POSIX) or `LoadLibraryA` (Windows).
+;;; Returns `null` if sandbox permissions deny reading `path` or if loading fails (inspect `dlError`).
+public dlOpen = fun path: str $R -> DynLibHandle with [/mem/Read R, /host/Interop].
+    when path.len == 0 or not sandboxCanRead path. return null
+
+    host_dl_open path.ptr path.len
+
+;;; Resolve exported symbol `symbol` from a loaded dynamic library handle, or return `null`.
+public dlSym = fun handle: DynLibHandle, symbol: str $R -> opt ptr 'C Opaque
+    with [/mem/Read R, /host/Interop].
+        when handle == null or symbol.len == 0. return null
+
+        host_dl_sym handle symbol.ptr symbol.len
+
+;;; Unload a dynamic library handle previously returned by `dlOpen`, returning `true` on success.
+public dlClose = fun handle: DynLibHandle -> Bool with [/host/Interop].
+    when handle == null. return true
+
+    host_dl_close handle == 0
+
+;;; Copy the most recent thread-local dynamic-loader error message into `dst`, returning bytes written.
+public dlError = fun dst: str $R -> USize with [/mem/Write R, /host/Interop].
+    when dst.len == 0. return 0
+
+    out_len = local USize 0
+    _ = host_dl_error dst.ptr dst.len @out_len
+    out_len
+
 private host_stdin_read =
     external "tess_rt"/"stdin_read"
         fun buf: ptr $R buffer U8, len: USize -> USize
@@ -148,112 +402,13 @@ private host_dl_error =
         fun dst_ptr: ptr $R buffer U8, dst_len: USize, out_len: ptr $R2 USize -> I32
         with [/mem/Write R, /mem/Write R2, /host/Interop]
 
-;;; Read up to `buf.len` bytes from host stdin; return bytes read (`0` on EOF).
-public stdinRead = fun buf: str $R -> USize with [/mem/ReadWrite R, /host/Interop].
-    host_stdin_read buf.ptr buf.len
-
-;;; Return the number of CLI passthrough arguments supplied after `--`.
-public argsCount = fun -> USize with [/host/Interop].
-    host_args_count ()
-
-;;; Return the `idx`-th CLI passthrough argument (empty slice if out of bounds).
-public arg = fun idx: USize -> str 'Constant with [/host/Interop].
-    out_len = local USize 0
-    match host_args_get idx @out_len.
-        val bp => /unsafe/eraseAction bp[0 ..< out_len]
-        null => /mem/emptySlice 'Constant U8
-
-;;; Return the raw `argv[0]` executable invocation name.
-public argv0 = fun -> str 'Constant with [/host/Interop].
-    out_len = local USize 0
-    match host_argv0 @out_len.
-        val bp => /unsafe/eraseAction bp[0 ..< out_len]
-        null => /mem/emptySlice 'Constant U8
-
-;;; Host operating system family returned by `/host/os`.
-public HostOs = enum {
-    ;;; Unrecognized operating system.
-    .unknown
-    ;;; Linux operating system.
-    .linux
-    ;;; macOS (Darwin) operating system.
-    .macos
-    ;;; Microsoft Windows operating system.
-    .windows
-}
-
-;;; Host CPU architecture returned by `/host/arch`.
-public HostArch = enum {
-    ;;; Unrecognized CPU architecture.
-    .unknown
-    ;;; 64-bit x86 (`amd64`).
-    .x86_64
-    ;;; 64-bit ARM (`arm64`).
-    .aarch64
-    ;;; 64-bit RISC-V (`rv64`).
-    .riscv64
-}
-
-;;; Return the host operating system.
-public os = fun -> HostOs with [/host/Interop].
-    c = host_os_raw ()
-    if c == 1. .linux
-    else if c == 2. .macos
-    else if c == 3. .windows
-    else .unknown
-
-;;; Return the host CPU architecture.
-public arch = fun -> HostArch with [/host/Interop].
-    c = host_arch_raw ()
-    if c == 1. .x86_64
-    else if c == 2. .aarch64
-    else if c == 3. .riscv64
-    else .unknown
-
-;;; Return the number of logical CPU cores available on the host (at least `1`).
-public cpuCount = fun -> USize with [/host/Interop].
-    c = host_cpu_count ()
-    if c > 0. USize c else USize 1
-
-;;; Terminate execution cleanly with host exit code `code & 0xFF`.
-public exit = fun code: I32 -> () with [/host/Interop].
-    host_exit code
-
-;;; Monotonic clock timestamp in nanoseconds (`I64`, wrapping after ~292 years).
-public clockNow = fun -> I64 with [/host/Interop].
-    host_clock_now ()
-
-;;; Monotonic clock timestamp in signed 128-bit nanoseconds with zero overflow UB.
-public clockNow128 = fun -> I128 with [/host/Interop].
-    sec = local I64 0
-    nsec = local U32 0
-    host_clock_now_parts @sec @nsec
-    I128 sec * I128 1_000_000_000 + I128 nsec
-
-;;; Wall-clock UTC timestamp in nanoseconds since Unix epoch (`I64`, overflows in year 2262).
-public clockWallNs = fun -> I64 with [/host/Interop].
-    host_clock_wall_ns ()
-
-;;; Wall-clock UTC timestamp in signed 128-bit nanoseconds since Unix epoch (1970-01-01T00:00:00Z).
-public clockWallNs128 = fun -> I128 with [/host/Interop].
-    sec = local I64 0
-    nsec = local U32 0
-    host_clock_wall_parts @sec @nsec
-    I128 sec * I128 1_000_000_000 + I128 nsec
-
-;;; Sleep for at least `ms` milliseconds.
-public sleepMs = fun ms: U64 -> () with [/host/Interop].
-    host_sleep_ms ms
-
-;;; Return `true` when standard file descriptor (`0`=stdin, `1`=stdout, `2`=stderr) is an interactive TTY.
-public isTty = fun fd: I32 -> Bool with [/host/Interop].
-    host_isatty fd
-
 private rawEnvSlice = fun key: str 'Constant -> opt str 'Constant with [/host/Interop].
     out_ptr = local (opt ptr 'Constant buffer U8) null
     out_len = local USize 0
     rc = host_env_get key.ptr key.len @out_ptr @out_len
+
     when rc != 0. return null
+
     match out_ptr.
         val bp => /unsafe/eraseAction bp[0 ..< out_len]
         null => /mem/emptySlice 'Constant U8
@@ -274,10 +429,13 @@ private sbNormPath = fun
     out_buf: str $Ro
 -> opt USize with [/mem/Read Rr, /mem/ReadWrite Ro, /host/Interop].
     when raw_in.len == 0 or raw_in.len > 4096 or out_buf.len < 4096. return null
+
     ;; Fast path: direct canonical resolution for existing paths.
     direct_len = local USize 0
+
     when host_fs_realpath raw_in.ptr raw_in.len out_buf.ptr out_buf.len @direct_len == 0.
         return direct_len
+
     when os () == .windows. return null
 
     cur = local [U8 0] ** 4096
@@ -293,23 +451,28 @@ private sbNormPath = fun
         ;; Try direct realpath on each symlink expansion step.
         when depth > 0.
             dlen = local USize 0
+
             when host_fs_realpath cur[0 ..< cur_len].ptr cur_len out_buf.ptr out_buf.len @dlen == 0.
                 return dlen
 
         ;; Build absolute lexical work buffer anchored at canonical CWD when relative.
         work_len = local USize 0
+
         cur_has_drive = cur_len >= 3
             and ((cur[0] >= 'A' and cur[0] <= 'Z') or (cur[0] >= 'a' and cur[0] <= 'z'))
             and cur[1] == ':'
             and sbIsSep cur[2]
+
         if cur_len > 0 and (sbIsSep cur[0] or cur_has_drive).
             /mem/move work[0 ..< cur_len] cur[0 ..< cur_len]
             work_len <- cur_len
         else
             dot = "."
             cwd_len = local USize 0
+
             when host_fs_realpath dot.ptr dot.len work[0 ..< 4096].ptr 4096 @cwd_len != 0. return null
             when cwd_len + 1 + cur_len > 4096. return null
+
             work[cwd_len] <- '/'
             /mem/move work[cwd_len + 1 ..< cwd_len + 1 + cur_len] cur[0 ..< cur_len]
             work_len <- cwd_len + 1 + cur_len
@@ -318,8 +481,10 @@ private sbNormPath = fun
             and ((work[0] >= 'A' and work[0] <= 'Z') or (work[0] >= 'a' and work[0] <= 'z'))
             and work[1] == ':'
             and sbIsSep work[2]
+
         root_len = local USize 1
         p = local USize 0
+
         if work_has_drive.
             acc[0] <- work[0]
             acc[1] <- ':'
@@ -328,72 +493,104 @@ private sbNormPath = fun
             p <- 3
         else
             acc[0] <- '/'
+
         acc_len = local root_len
         restarted = local false
 
         while p < work_len.
             while p < work_len and sbIsSep work[p]. p <- p + 1
+
             when p >= work_len. break
+
             start: USize = p
+
             while p < work_len and not sbIsSep work[p]. p <- p + 1
+
             slen = p - start
+
             when slen == 1 and work[start] == '.'. continue
+
             when slen == 2 and work[start] == '.' and work[start + 1] == '.'.
                 when acc_len > root_len.
                     while acc_len > root_len and acc[acc_len - 1] != '/'. acc_len <- acc_len - 1
+
                     when acc_len > root_len. acc_len <- acc_len - 1
+
                 continue
 
             need = acc_len + (if acc_len > root_len. USize 1 else USize 0) + slen
+
             when need > 4096. return null
+
             when acc_len > root_len.
                 acc[acc_len] <- '/'
                 acc_len <- acc_len + 1
+
             /mem/move acc[acc_len ..< acc_len + slen] work[start ..< start + slen]
             acc_len <- acc_len + slen
 
             st = local SbRawStat{}
+
             when host_fs_lstat acc[0 ..< acc_len].ptr acc_len @st == 0 and st.kind == 3.
                 llen = local USize 0
+
                 when host_fs_readlink acc[0 ..< acc_len].ptr acc_len link_buf[0 ..< 4096].ptr 4096 @llen != 0 or llen == 0.
                     return null
+
                 rem_len = work_len - p
+
                 link_has_drive = llen >= 3
                     and ((link_buf[0] >= 'A' and link_buf[0] <= 'Z') or (link_buf[0] >= 'a' and link_buf[0] <= 'z'))
                     and link_buf[1] == ':'
                     and sbIsSep link_buf[2]
+
                 if sbIsSep link_buf[0] or link_has_drive.
                     when llen + rem_len > 4096. return null
+
                     /mem/move cur[0 ..< llen] link_buf[0 ..< llen]
+
                     when rem_len > 0.
                         /mem/move cur[llen ..< llen + rem_len] work[p ..< work_len]
+
                     cur_len <- llen + rem_len
                 else
                     parent_len = local USize acc_len
+
                     while
                         parent_len > root_len
                         acc[parent_len - 1] != '/'
                     .
                         parent_len <- parent_len - 1
+
                     need_sep = parent_len > root_len and acc[parent_len - 1] != '/'
                     pos = local USize parent_len
+
                     extra = if need_sep. USize 1 else USize 0
+
                     when parent_len + extra + llen + rem_len > 4096. return null
+
                     /mem/move cur[0 ..< parent_len] acc[0 ..< parent_len]
+
                     when need_sep.
                         cur[pos] <- '/'
                         pos <- pos + 1
+
                     /mem/move cur[pos ..< pos + llen] link_buf[0 ..< llen]
                     pos <- pos + llen
+
                     when rem_len > 0.
                         /mem/move cur[pos ..< pos + rem_len] work[p ..< work_len]
+
                     cur_len <- pos + rem_len
+
                 depth <- depth + 1
                 restarted <- true
+
                 break
 
         unless restarted.
             /mem/move out_buf[0 ..< acc_len] acc[0 ..< acc_len]
+
             return acc_len
 
     null
@@ -401,147 +598,32 @@ private sbNormPath = fun
 private sbPathAllowed = fun path: str $Rp, allow_list: str 'Constant -> Bool
     with [/mem/Read Rp, /host/Interop].
         when path.len == 0 or allow_list.len == 0. return false
+
         np_buf = local [U8 0] ** 4096
         np_len = sbNormPath path np_buf[0 ..< 4096] orelse return false
         np = np_buf[0 ..< np_len]
 
         pref_buf = local [U8 0] ** 4096
         cur = local USize 0
+
         while cur < allow_list.len.
             start: USize = cur
+
             while cur < allow_list.len and allow_list[cur] != 0x1F. cur <- cur + 1
+
             plen = cur - start
+
             when cur < allow_list.len. cur <- cur + 1
+
             when plen > 0.
                 when sbNormPath allow_list[start ..< start + plen] pref_buf[0 ..< 4096] is val raw_pref_len.
                     pref_len = local USize raw_pref_len
+
                     while pref_len > 1 and sbIsSep pref_buf[pref_len - 1]. pref_len <- pref_len - 1
+
                     if pref_len == 1 and sbIsSep pref_buf[0].
                         when np_len >= 1 and sbIsSep np[0]. return true
                     else when np_len >= pref_len and /mem/eql np[0 ..< pref_len] pref_buf[0 ..< pref_len].
                         when np_len == pref_len or sbIsSep np[pref_len]. return true
+
         false
-
-;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading `path`.
-public sandboxCanRead = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
-    unless sbActive (). return true
-    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_READ_ALL". return true
-    match rawEnvSlice "TESS_ALLOW_READ_PATHS".
-        val list => sbPathAllowed path list
-        null => false
-
-;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits writing `path`.
-public sandboxCanWrite = fun path: str $Rp -> Bool with [/mem/Read Rp, /host/Interop].
-    unless sbActive (). return true
-    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_WRITE_ALL". return true
-    match rawEnvSlice "TESS_ALLOW_WRITE_PATHS".
-        val list => sbPathAllowed path list
-        null => false
-
-;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits reading environment variable `key`.
-public sandboxCanEnv = fun key: str $Rk -> Bool with [/mem/Read Rk, /host/Interop].
-    unless sbActive (). return true
-    when envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_ENV_ALL". return true
-    when key.len == 0. return false
-    list = rawEnvSlice "TESS_ALLOW_ENV_KEYS" orelse return false
-    cur = local USize 0
-    while cur < list.len.
-        start: USize = cur
-        while cur < list.len and list[cur] != 0x1F. cur <- cur + 1
-        elen = cur - start
-        when elen == key.len and /mem/eql list[start ..< start + elen] key. return true
-        when cur < list.len. cur <- cur + 1
-    false
-
-;;; Return `true` when the native sandbox (`TESS_SANDBOX_MODE=1`) permits spawning subprocesses.
-public sandboxCanRun = fun -> Bool with [/host/Interop].
-    unless sbActive (). return true
-    envFlagEq1 "TESS_ALLOW_ALL" or envFlagEq1 "TESS_ALLOW_RUN"
-
-;;; Read an environment variable (requires `--allow-env` when sandboxed).
-;;; Unwinds `/ctrl/Error` (`'NotFound` or `'PermissionDenied`).
-public envGet = fun key: str $R -> str 'Constant with [
-    /mem/Read R
-    /host/Interop
-    /ctrl/Err
-].
-    unless sandboxCanEnv key.
-        /ctrl/fail 'PermissionDenied "env access denied (pass --allow-env)"
-    out_ptr = local (opt ptr 'Constant buffer U8) null
-    out_len = local USize 0
-    rc = host_env_get key.ptr key.len @out_ptr @out_len
-    if rc == 0.
-        match out_ptr.
-            val bp => /unsafe/eraseAction bp[0 ..< out_len]
-            null => /mem/emptySlice 'Constant U8
-    else if rc == 2. /ctrl/fail 'PermissionDenied "env access denied (pass --allow-env)"
-    else /ctrl/fail 'NotFound "environment variable not found"
-
-;;; Read a file's contents (requires `--allow-read` when sandboxed).
-;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
-public readFile = fun path: str $R -> str 'Constant with [
-    /mem/Read R
-    /host/Interop
-    /ctrl/Err
-].
-    unless sandboxCanRead path.
-        /ctrl/fail 'PermissionDenied "filesystem read denied (pass --allow-read)"
-    out_ptr = local (opt ptr 'Constant buffer U8) null
-    out_len = local USize 0
-    rc = host_fs_read_file path.ptr path.len @out_ptr @out_len
-    if rc == 0.
-        match out_ptr.
-            val bp => /unsafe/eraseAction bp[0 ..< out_len]
-            null => /mem/emptySlice 'Constant U8
-    else if rc == 2. /ctrl/fail 'PermissionDenied "filesystem read denied (pass --allow-read)"
-    else /ctrl/fail 'IoError "failed to read file"
-
-;;; Write bytes to a file (requires `--allow-write` when sandboxed).
-;;; Unwinds `/ctrl/Error` (`'IoError` or `'PermissionDenied`).
-public writeFile = fun path: str $R1, data: str $R2 -> () with [
-    /mem/Read R1
-    /mem/Read R2
-    /host/Interop
-    /ctrl/Err
-].
-    unless sandboxCanWrite path.
-        /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
-    h = local U32 0
-    rc = host_fs_open_write path.ptr path.len @h
-    when rc == 2. /ctrl/fail 'PermissionDenied "filesystem write denied (pass --allow-write)"
-    when rc != 0. /ctrl/fail 'IoError "failed to write file"
-    defer host_fs_close h
-    off = local USize 0
-    while off < data.len.
-        wrote = local USize 0
-        rem = data[off ..< data.len]
-        wrc = host_fs_write h rem.ptr rem.len @wrote
-        when wrc != 0 or wrote == 0. /ctrl/fail 'IoError "failed to write file"
-        off <- off + wrote
-
-;;; Opaque handle to a dynamically loaded native shared library (`.so`, `.dylib`, or `.dll`).
-public DynLibHandle = opt ptr 'C Opaque
-
-;;; Load a native shared library at `path` via `dlopen` (POSIX) or `LoadLibraryA` (Windows).
-;;; Returns `null` if sandbox permissions deny reading `path` or if loading fails (inspect `dlError`).
-public dlOpen = fun path: str $R -> DynLibHandle with [/mem/Read R, /host/Interop].
-    when path.len == 0 or not sandboxCanRead path. return null
-    host_dl_open path.ptr path.len
-
-;;; Resolve exported symbol `symbol` from a loaded dynamic library handle, or return `null`.
-public dlSym = fun handle: DynLibHandle, symbol: str $R -> opt ptr 'C Opaque
-    with [/mem/Read R, /host/Interop].
-        when handle == null or symbol.len == 0. return null
-        host_dl_sym handle symbol.ptr symbol.len
-
-;;; Unload a dynamic library handle previously returned by `dlOpen`, returning `true` on success.
-public dlClose = fun handle: DynLibHandle -> Bool with [/host/Interop].
-    when handle == null. return true
-    host_dl_close handle == 0
-
-;;; Copy the most recent thread-local dynamic-loader error message into `dst`, returning bytes written.
-public dlError = fun dst: str $R -> USize with [/mem/Write R, /host/Interop].
-    when dst.len == 0. return 0
-    out_len = local USize 0
-    _ = host_dl_error dst.ptr dst.len @out_len
-    out_len
