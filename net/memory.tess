@@ -125,7 +125,9 @@ public MemoryNet = fun R: Region -> Type.
                         null => nt/NetAddrResult{ .status = .invalid_arg }
                 (nt/Net Rb).setOptRaw h _ _ => if self.validIdx h != null. .ok else .invalid_arg
                 (nt/Net Rb).pollFdRaw _ => null
-                nt/Dns.resolveRaw host => self.opResolve host
+                nt/Dns.resolveRaw host => do
+                    hl = local host
+                    self.opResolve @hl
 
         private allocPort = fun self: ptr $Rs Self, family: U8, kind: U8 -> U16 with [
             /mem/ReadWrite Rs
@@ -599,12 +601,12 @@ public MemoryNet = fun R: Region -> Type.
 
             .ok
 
-        private opResolve = fun self: ptr $Rs Self, host: nt/HostBuf -> nt/DnsResolveResult with [
+        private opResolve = fun self: ptr $Rs Self, host: ptr $Rh nt/HostBuf -> nt/DnsResolveResult with [
             /mem/Read Rs
+            /mem/Read Rh
             /mem/Read R
         ].
-            hl = local host
-            hs = hl.slice ()
+            hs = host.slice ()
             res = local nt/DnsResolveResult{ .status = .ok }
 
             when addr/IpAddr.parse hs is val ip.

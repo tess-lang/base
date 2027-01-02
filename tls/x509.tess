@@ -121,8 +121,11 @@ public parseCertificate = fun der_bytes: str $R -> Certificate R with [/mem/Read
                 br = local (der/DerReader R).init eval
                 bseq = local br.readSeq ()
 
-                when bseq.readOptTag der/TAG_BOOL is val ca_el.
-                    when ca_el.val_bytes.len == 1 and ca_el.val_bytes[0] != 0.
+                when
+                    bseq.readOptTag der/TAG_BOOL is val ca_el
+                    ca_el.val_bytes.len == 1
+                    ca_el.val_bytes[0] != 0
+                .
                         is_ca <- true
 
                 when not bseq.isEmpty () and bseq.peekTag () == val der/TAG_INT.
@@ -471,9 +474,12 @@ public TrustStore = fun R: Region -> Type.
                     when r_opt is val rc_val.
                         rc = local rc_val
 
-                        when /mem/eql cur.issuer_raw rc.subject_raw.
-                            when now_unix_sec >= rc.not_before and now_unix_sec <= rc.not_after.
-                                when verifyCertSignature @cur (@rc.pub_key).
+                        when
+                            /mem/eql cur.issuer_raw rc.subject_raw
+                            now_unix_sec >= rc.not_before
+                            now_unix_sec <= rc.not_after
+                            verifyCertSignature @cur (@rc.pub_key)
+                        .
                                     return leaf
 
                     ri <- ri + 1

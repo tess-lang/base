@@ -615,15 +615,16 @@ private sbPathAllowed = fun path: str $Rp, allow_list: str 'Constant -> Bool
 
             when cur < allow_list.len. cur <- cur + 1
 
-            when plen > 0.
-                when sbNormPath allow_list[start ..< start + plen] pref_buf[0 ..< 4096] is val raw_pref_len.
+            when
+                plen > 0
+                sbNormPath allow_list[start ..< start + plen] pref_buf[0 ..< 4096] is val raw_pref_len
+            .
                     pref_len = local USize raw_pref_len
 
                     while pref_len > 1 and sbIsSep pref_buf[pref_len - 1]. pref_len <- pref_len - 1
 
                     if pref_len == 1 and sbIsSep pref_buf[0].
                         when np_len >= 1 and sbIsSep np[0]. return true
-                    else when np_len >= pref_len and /mem/eql np[0 ..< pref_len] pref_buf[0 ..< pref_len].
-                        when np_len == pref_len or sbIsSep np[pref_len]. return true
+                    else when np_len >= pref_len and /mem/eql np[0 ..< pref_len] pref_buf[0 ..< pref_len], np_len == pref_len or sbIsSep np[pref_len]. return true
 
         false

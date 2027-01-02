@@ -272,8 +272,11 @@ public decodeUtf16 = fun units: ptr $R slice U16, pos: USize -> opt DecodedCp wi
     unless isSurrogate u0.
         return DecodedCp{ .cp = U32 u0, .len = 1 }
 
-    when isHighSurrogate u0 and pos + 1 < units.len.
-        when decodeSurrogatePair u0 units[pos + 1] is val cp.
+    when
+        isHighSurrogate u0
+        pos + 1 < units.len
+        decodeSurrogatePair u0 units[pos + 1] is val cp
+    .
             return DecodedCp{ .cp = cp, .len = 2 }
 
     null
@@ -748,9 +751,11 @@ public normalizeNfc = fun
             cc = combiningClass ch
             composed = local false
 
-            when starter_idx is val si.
-                when last_cc == 0 or last_cc < cc.
-                    when lookupComposePair sl[si] ch is val comp_cp.
+            when
+                starter_idx is val si
+                last_cc == 0 or last_cc < cc
+                lookupComposePair sl[si] ch is val comp_cp
+            .
                         sl[si] <- comp_cp
                         composed <- true
 

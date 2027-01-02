@@ -135,8 +135,7 @@ public rsaVerifyPss = fun
     unless rsaModExp sig exp_be mod_be raw_em[0 ..< k]. return false
 
     ;; If `em_len == k - 1`, leading byte must be zero.
-    when em_len < k.
-        when k - em_len != 1 or raw_em[0] != 0. return false
+    when em_len < k, k - em_len != 1 or raw_em[0] != 0. return false
 
     em_off = k - em_len
     em = local [U8 0] ** 512

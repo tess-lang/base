@@ -32,8 +32,10 @@ public readCustomSection = fun
         when sec_id == 0.
             name_pos = local pos
 
-            when readUleb32Slice wasm_bytes @name_pos sec_end is val name_len.
-                when USize name_len <= sec_end - name_pos.
+            when
+                readUleb32Slice wasm_bytes @name_pos sec_end is val name_len
+                USize name_len <= sec_end - name_pos
+            .
                     nm = wasm_bytes[name_pos ..< name_pos + USize name_len]
 
                     when /str/eql nm section_name.

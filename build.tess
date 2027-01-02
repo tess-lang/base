@@ -225,8 +225,7 @@ public BuildCtx = fun R: Region -> Type.
 
         ;;; Return the active build mode (`-Dmode=...` overrides `--mode`).
         mode = fun self: ptr $R2 Self -> str R with [/mem/Read R2, /mem/Read R].
-            when self.option "mode" is val m.
-                when m.len > 0. return m
+            when self.option "mode" is val m, m.len > 0. return m
 
             self.build_mode.slice ()
 
@@ -332,8 +331,7 @@ public BuildCtx = fun R: Region -> Type.
                 while i < inputs.len.
                     in_st_opt : opt /fs/FileStat = (/fs/stat R inputs[i]) catch null
 
-                    when in_st_opt is val in_st.
-                        when in_st.mtime_ns > out_st.mtime_ns. return true
+                    when in_st_opt is val in_st, in_st.mtime_ns > out_st.mtime_ns. return true
 
                     i <- i + 1
 

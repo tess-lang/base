@@ -12,7 +12,9 @@ public p256PublicKey = fun secret_be: str $Rs -> array 65 U8 with [/mem/Read Rs,
     when u256IsZero k or u256Gte k p256_n != 0.
         /ctrl/fail 'InvalidKey "P-256 private scalar out of range"
 
-    p256EncodeUncompressed (p256ScalarMul k (p256Base ())) orelse /ctrl/fail 'InvalidKey "point at infinity"
+    base_pt = local p256Base ()
+    pub_pt = local p256ScalarMul k @base_pt
+    p256EncodeUncompressed @pub_pt orelse /ctrl/fail 'InvalidKey "point at infinity"
 
 ;;; Compute the 32-byte P-256 ECDHE shared secret (`x` coordinate) with a 65-byte uncompressed peer public key.
 public p256Ecdhe = fun secret_be: str $Rs, peer_pub: str $Rp -> array 32 U8 with [
@@ -27,8 +29,8 @@ public p256Ecdhe = fun secret_be: str $Rs, peer_pub: str $Rp -> array 32 U8 with
     when u256IsZero k or u256Gte k p256_n != 0.
         /ctrl/fail 'InvalidKey "P-256 private scalar out of range"
 
-    peer_pt = p256DecodeUncompressed peer_pub orelse /ctrl/fail 'InvalidKeyShare "invalid P-256 peer public key"
-    shared_pt = p256ScalarMul k peer_pt
+    peer_pt = local p256DecodeUncompressed peer_pub orelse /ctrl/fail 'InvalidKeyShare "invalid P-256 peer public key"
+    shared_pt = p256ScalarMul k @peer_pt
 
     when u256IsZero shared_pt.z. /ctrl/fail 'InvalidKeyShare "P-256 shared point at infinity"
 
@@ -166,7 +168,11 @@ public p256VerifyRaw = fun pub_key: str $Rp, msg: str $Rm, r_be: str $Rr, s_be: 
     u1 = fn256FromMont (fn256Mul (fn256ToMont e) w)
     u2 = fn256FromMont (fn256Mul (fn256ToMont r) w)
 
-    pt = p256Add (p256ScalarMul u1 (p256Base ())) (p256ScalarMul u2 q_pt) (fp256ToMont p256_p_b)
+    g_pt = local p256Base ()
+    q_pt_loc = local q_pt
+    pt1 = local p256ScalarMul u1 @g_pt
+    pt2 = local p256ScalarMul u2 @q_pt_loc
+    pt = p256Add @pt1 @pt2 (fp256ToMont p256_p_b)
 
     when u256IsZero pt.z. return false
 
@@ -231,7 +237,8 @@ public p256SignRaw = fun secret_be: str $Rs, msg: str $Rm -> array 64 U8 with [
         v <- sha/hmacSha256 key_k[..] v[..]
         k = u256FromBe v[..]
         when not u256IsZero k and u256Gte k p256_n == 0.
-            pt = p256ScalarMul k (p256Base ())
+            base_pt = local p256Base ()
+            pt = p256ScalarMul k @base_pt
 
             unless u256IsZero pt.z.
                 zi = fp256Inv pt.z
@@ -305,9 +312,11 @@ public p384VerifyRaw = fun pub_key: str $Rp, msg: str $Rm, r_be: str $Rr, s_be: 
     u1 = fn384Mul (fn384Mul (fn384Mul e p384_n_r2) w) (u384One ())
     u2 = fn384Mul (fn384Mul (fn384Mul r p384_n_r2) w) (u384One ())
 
-    g_pt = P384Point{ .x = fp384Mul p384_gx p384_p_r2, .y = fp384Mul p384_gy p384_p_r2, .z = p384_p_r }
-    q_pt = P384Point{ .x = xm, .y = ym, .z = p384_p_r }
-    pt = p384Add (p384ScalarMul u1 g_pt bm) (p384ScalarMul u2 q_pt bm) bm
+    g_pt = local P384Point{ .x = fp384Mul p384_gx p384_p_r2, .y = fp384Mul p384_gy p384_p_r2, .z = p384_p_r }
+    q_pt = local P384Point{ .x = xm, .y = ym, .z = p384_p_r }
+    pt1 = local p384ScalarMul u1 @g_pt bm
+    pt2 = local p384ScalarMul u2 @q_pt bm
+    pt = p384Add @pt1 @pt2 bm
 
     when u384IsZero pt.z. return false
 
@@ -572,7 +581,10 @@ private p256Base = fun -> P256Point.
     P256Point{ .x = fp256ToMont p256_gx, .y = fp256ToMont p256_gy, .z = p256_p_r }
 
 ;;; Complete projective point addition for short Weierstrass curves with `a = -3` (Renes-Costello-Batina Alg. 4).
-private p256Add = fun p: P256Point, q: P256Point, bm: U256 -> P256Point.
+private p256Add = fun p: ptr $Rp P256Point, q: ptr $Rq P256Point, bm: U256 -> P256Point with [
+    /mem/Read Rp
+    /mem/Read Rq
+].
     t0 = fp256Mul p.x q.x
     t1 = fp256Mul p.y q.y
     t2 = fp256Mul p.z q.z
@@ -618,7 +630,10 @@ private p256Add = fun p: P256Point, q: P256Point, bm: U256 -> P256Point.
     z3_4 = fp256Add z3_3 t1f
     P256Point{ .x = x3_8, .y = y3_8, .z = z3_4 }
 
-private p256Select = fun mask: U64, a: P256Point, b: P256Point -> P256Point.
+private p256Select = fun mask: U64, a: ptr $Ra P256Point, b: ptr $Rb P256Point -> P256Point with [
+    /mem/Read Ra
+    /mem/Read Rb
+].
     out = local P256Point{}
     i = local USize 0
 
@@ -630,17 +645,17 @@ private p256Select = fun mask: U64, a: P256Point, b: P256Point -> P256Point.
 
     out
 
-private p256ScalarMul = fun k: U256, base: P256Point -> P256Point.
+private p256ScalarMul = fun k: U256, base: ptr $Rb P256Point -> P256Point with [/mem/Read Rb].
     bm = fp256ToMont p256_p_b
     acc = local p256Identity ()
     bit = local I32 255
 
     while bit >= 0.
-        acc <- p256Add acc acc bm
+        acc <- p256Add @acc @acc bm
         bu = /instr/castWrap USize bit
         kb = (k[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1
-        sum = p256Add acc base bm
-        acc <- p256Select (ct/ctMaskFromBitU64 kb) sum acc
+        sum = local p256Add @acc base bm
+        acc <- p256Select (ct/ctMaskFromBitU64 kb) @sum @acc
         bit <- bit - 1
 
     acc
@@ -669,7 +684,7 @@ private p256DecodeUncompressed = fun pub_bytes: str $Rp -> opt P256Point with [/
 
     P256Point{ .x = xm, .y = ym, .z = p256_p_r }
 
-private p256EncodeUncompressed = fun pt: P256Point -> opt array 65 U8.
+private p256EncodeUncompressed = fun pt: ptr $Rp P256Point -> opt array 65 U8 with [/mem/Read Rp].
     when u256IsZero pt.z. return null
 
     zi = fp256Inv pt.z
@@ -938,7 +953,10 @@ private P384Point = struct {
     .z: U384 = [U64 0] ** 6
 }
 
-private p384Add = fun p: P384Point, q: P384Point, bm: U384 -> P384Point.
+private p384Add = fun p: ptr $Rp P384Point, q: ptr $Rq P384Point, bm: U384 -> P384Point with [
+    /mem/Read Rp
+    /mem/Read Rq
+].
     t0 = fp384Mul p.x q.x
     t1 = fp384Mul p.y q.y
     t2 = fp384Mul p.z q.z
@@ -965,16 +983,16 @@ private p384Add = fun p: P384Point, q: P384Point, bm: U384 -> P384Point.
     z3_2 = fp384Add (fp384Mul t4b z3_1) (fp384Mul t3b t0b)
     P384Point{ .x = x3_4, .y = y3_4, .z = z3_2 }
 
-private p384ScalarMul = fun k: U384, base: P384Point, bm: U384 -> P384Point.
+private p384ScalarMul = fun k: U384, base: ptr $Rb P384Point, bm: U384 -> P384Point with [/mem/Read Rb].
     acc = local P384Point{ .x = u384Zero (), .y = p384_p_r, .z = u384Zero () }
     bit = local I32 383
 
     while bit >= 0.
-        acc <- p384Add acc acc bm
+        acc <- p384Add @acc @acc bm
         bu = /instr/castWrap USize bit
 
         when (k[bu / 64] bshr /instr/castWrap U32 (bu % 64)) band 1 != 0.
-            acc <- p384Add acc base bm
+            acc <- p384Add @acc base bm
 
         bit <- bit - 1
 

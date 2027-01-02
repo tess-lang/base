@@ -1894,8 +1894,7 @@ private extractInlinePlainText = fun
                     extractInlinePlainText st text[i ..< cl] out
                     i <- cl + 2
                     consumed <- true
-            else when (c == '*' or c == '_') and rlen == 1 and canOpenDelim text r_start 1 c.
-                when findDelimClose text i c 1 is val cl.
+            else when (c == '*' or c == '_') and rlen == 1 and canOpenDelim text r_start 1 c, findDelimClose text i c 1 is val cl.
                     extractInlinePlainText st text[i ..< cl] out
                     i <- cl + 1
                     consumed <- true
@@ -2145,16 +2144,14 @@ private renderInline = fun
             consumed = local false
 
             when canOpenDelim text r_start rlen c.
-                when rlen >= 3.
-                    when findDelimClose text i c 3 is val cl.
+                when rlen >= 3, findDelimClose text i c 3 is val cl.
                         out.appendSlice "<em><strong>"
                         renderInline st text[i ..< cl] out strip_links
                         out.appendSlice "</strong></em>"
                         i <- cl + 3
                         consumed <- true
 
-                when not consumed and rlen >= 2.
-                    when findDelimClose text i c 2 is val cl.
+                when not consumed and rlen >= 2, findDelimClose text i c 2 is val cl.
                         ;; Keep any extra leading delimiter chars literal outside `<strong>`.
                         when rlen > 2. out.appendSlice text[r_start ..< (i - 2)]
 
@@ -2164,8 +2161,7 @@ private renderInline = fun
                         i <- cl + 2
                         consumed <- true
 
-                when not consumed and rlen >= 1.
-                    when findDelimClose text i c 1 is val cl.
+                when not consumed and rlen >= 1, findDelimClose text i c 1 is val cl.
                         when rlen > 1. out.appendSlice text[r_start ..< (i - 1)]
 
                         out.appendSlice "<em>"
@@ -2249,8 +2245,7 @@ private canInterruptParagraph = fun
 
     lm = matchListMarker ln
 
-    when lm.ok and not lm.empty_after.
-        when not lm.ordered or lm.start_num == 1. return true
+    when lm.ok and not lm.empty_after, not lm.ordered or lm.start_num == 1. return true
 
     when idx + 1 < lines.len ().
         nxt = lineSlice text (lines.get (idx + 1) catch unreachable)

@@ -493,8 +493,7 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
         do
             r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_a ra.arg
-            when r_opt is val v.
-                when s.winner.tryCompareExchange 0 1 .acq_rel .relaxed.
+            when r_opt is val v, s.winner.tryCompareExchange 0 1 .acq_rel .relaxed.
                     s.res_a <- v
                     signalWake @s.shared
         where
@@ -506,8 +505,7 @@ with [/mem/ReadWrite 'C, /host/Interop, /ctrl/Err].
         do
             r_opt = runCancellable (@s.shared.cancel) s.shared.wake_read_fd fun.
                 task_b rb.arg
-            when r_opt is val v.
-                when s.winner.tryCompareExchange 0 2 .acq_rel .relaxed.
+            when r_opt is val v, s.winner.tryCompareExchange 0 2 .acq_rel .relaxed.
                     s.res_b <- v
                     signalWake @s.shared
         where

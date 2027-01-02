@@ -740,8 +740,7 @@ public JoinHandle = fun Ret: Type -> Type.
             when self.detached_ptr is val dp.
                 prev = dp.swap 1 .acq_rel
 
-                when prev == 2.
-                    when self.pkt is val raw. /mem/rtFreeRaw raw
+                when prev == 2, self.pkt is val raw. /mem/rtFreeRaw raw
 
             rc = rt_thread_detach self.handle
             self.done <- true

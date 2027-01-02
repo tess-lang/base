@@ -1073,8 +1073,7 @@ public BufReader = fun RBuf: Region, Tag: Symbol -> Type.
                 pending_cr = local false
 
                 loop do
-                    when self.start >= self.end.
-                        when self.fill () == 0.
+                    when self.start >= self.end, self.fill () == 0.
                             unless saw_any. return null
 
                             when pending_cr.

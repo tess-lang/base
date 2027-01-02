@@ -76,7 +76,9 @@ public ed25519PublicKey = fun seed: ptr $Rs array 32 U8 -> array 32 U8 with [/me
     /mem/move a[..] h[0 ..< 32]
     a[0] <- a[0] band 248
     a[31] <- (a[31] band 127) bor 64
-    pub_k = edEncode (edScalarMul @a (edBase ()))
+    base_pt = local edBase ()
+    pub_pt = local edScalarMul @a @base_pt
+    pub_k = edEncode @pub_pt
     ct/secureZero h[..]
     ct/secureZero a[..]
     pub_k
@@ -91,14 +93,17 @@ public ed25519Sign = fun seed: ptr $Rs array 32 U8, msg: str $Rm -> array 64 U8 
     /mem/move a[..] h[0 ..< 32]
     a[0] <- a[0] band 248
     a[31] <- (a[31] band 127) bor 64
-    pub_k = edEncode (edScalarMul @a (edBase ()))
+    base_pt = local edBase ()
+    pub_pt = local edScalarMul @a @base_pt
+    pub_k = edEncode @pub_pt
 
     hr = local sha/Sha512{}
     hr.update h[32 ..< 64]
     hr.update msg
     r_full = hr.finalize ()
     r = local scReduce64 r_full[..]
-    r_enc = edEncode (edScalarMul @r (edBase ()))
+    r_pt_s = local edScalarMul @r @base_pt
+    r_enc = edEncode @r_pt_s
 
     hk = local sha/Sha512{}
     hk.update r_enc[..]
@@ -125,8 +130,8 @@ public ed25519Verify = fun pub_key: str $Rp, msg: str $Rm, sig: str $Rs -> Bool 
     when pub_key.len != 32 or sig.len != 64. return false
     unless scLessThanL sig[32 ..< 64]. return false
 
-    a_pt = edDecode pub_key orelse return false
-    r_pt = edDecode sig[0 ..< 32] orelse return false
+    a_pt = local edDecode pub_key orelse return false
+    r_pt = local edDecode sig[0 ..< 32] orelse return false
 
     hk = local sha/Sha512{}
     hk.update sig[0 ..< 32]
@@ -137,8 +142,12 @@ public ed25519Verify = fun pub_key: str $Rp, msg: str $Rm, sig: str $Rs -> Bool 
     s_arr = local [U8 0] ** 32
     /mem/move s_arr[..] sig[32 ..< 64]
 
-    lhs = edEncode (edScalarMul @s_arr (edBase ()))
-    rhs = edEncode (edAdd r_pt (edScalarMul @k a_pt))
+    base_pt = local edBase ()
+    lhs_pt = local edScalarMul @s_arr @base_pt
+    lhs = edEncode @lhs_pt
+    ka_pt = local edScalarMul @k @a_pt
+    rhs_pt = local edAdd @r_pt @ka_pt
+    rhs = edEncode @rhs_pt
     ct/ctEq lhs[..] rhs[..]
 
 private Fe = array 5 U64
@@ -517,7 +526,10 @@ private edIdentity = fun -> EdPoint. EdPoint{}
 private edBase = fun -> EdPoint.
     EdPoint{ .x = ed_bx, .y = ed_by, .z = feOne (), .t = feMul ed_bx ed_by }
 
-private edAdd = fun p: EdPoint, q: EdPoint -> EdPoint.
+private edAdd = fun p: ptr $Rp EdPoint, q: ptr $Rq EdPoint -> EdPoint with [
+    /mem/Read Rp
+    /mem/Read Rq
+].
     a = feMul (feSub p.y p.x) (feSub q.y q.x)
     b = feMul (feAdd p.y p.x) (feAdd q.y q.x)
     c = feMul (feMul p.t q.t) fe_2d
@@ -535,7 +547,7 @@ private edAdd = fun p: EdPoint, q: EdPoint -> EdPoint.
         .t = feMul e h
     }
 
-private edDouble = fun p: EdPoint -> EdPoint.
+private edDouble = fun p: ptr $Rp EdPoint -> EdPoint with [/mem/Read Rp].
     a = feSq p.x
     b = feSq p.y
     c0 = feSq p.z
@@ -552,15 +564,18 @@ private edDouble = fun p: EdPoint -> EdPoint.
         .t = feMul e h
     }
 
-private edScalarMul = fun s: ptr $Rs array 32 U8, base: EdPoint -> EdPoint with [/mem/Read Rs].
+private edScalarMul = fun s: ptr $Rs array 32 U8, base: ptr $Rb EdPoint -> EdPoint with [
+    /mem/Read Rs
+    /mem/Read Rb
+].
     ;; Constant-time double-and-add (Montgomery/conditional-select over 256 bits).
     acc = local edIdentity ()
-    cur = local base
+    cur = local base.*
     i = local USize 0
 
     while i < 256.
         bit = U64 ((s[i / 8] bshr /instr/castWrap U32 (i % 8)) band 1)
-        sum = edAdd acc cur
+        sum = edAdd @acc @cur
         m = ct/ctMaskFromBitU64 bit
         k = local USize 0
 
@@ -571,12 +586,12 @@ private edScalarMul = fun s: ptr $Rs array 32 U8, base: EdPoint -> EdPoint with 
             acc.t[k] <- ct/ctSelectU64 m sum.t[k] acc.t[k]
             k <- k + 1
 
-        cur <- edDouble cur
+        cur <- edDouble @cur
         i <- i + 1
 
     acc
 
-private edEncode = fun p: EdPoint -> array 32 U8.
+private edEncode = fun p: ptr $Rp EdPoint -> array 32 U8 with [/mem/Read Rp].
     zi = feInv p.z
     x = feMul p.x zi
     y = feMul p.y zi
